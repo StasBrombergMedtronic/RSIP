@@ -33,7 +33,7 @@ class CTVolumeDataLoader():
                         voxel_size = tuple([float(dimsa[i]) for i in [3,2,1]])
                     if ("ORIGIN" in cur_line):
                         dimsa = cur_line.split(' ')
-                        origin = tuple([float(dimsa[1]), float(dimsa[2]), float(dimsa[3])])
+                        origin = tuple([float(dimsa[i]) for i in [3,2,1]])
                     if ("LOOKUP_TABLE default" in cur_line):
                         data_idx = i+1
                         break

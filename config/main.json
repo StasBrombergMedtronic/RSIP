@@ -1,0 +1,62 @@
+{
+    "data": {
+        "segmentation_fnames": ["lung_tissue_seg.nii.gz", "vessels_seg.nii.gz", "AirwaysSegmentation.nii.gz", "lesions_seg.nii.gz"],
+        "orientation": "RAS",
+        "patch_overlap": null,
+        "num_patches_per_label": {"lung_tissue_seg.nii.gz": 1, "vessels_seg.nii.gz": 0, "AirwaysSegmentation.nii.gz": 0, "lesions_seg.nii.gz": 8},
+        "num_bg_patches": 1,
+        "num_offline_augs": 0,
+        "minimal_segmentation_percentage_in_patch": 0.005,
+        "input_seg": false,
+        "localization_experiment_name": "roi after annotations fixed norm spacing 70 train cases",
+        "patch_size": [
+            192,
+            192,
+            192
+        ],
+        "spacing": null
+    },
+    "net": {
+        "res_block": true,
+        "filters": [
+            16,
+            32,
+            64,
+            128,
+            256,
+            512
+        ],
+        "deep_supervision_weight_mode": null
+    },
+    "train": {
+        "max_num_train_cases": null,
+        "max_epochs": 150,
+        "train_ratio": 0.9,
+        "lr": 0.01,
+        "batch_size": 16,
+        "use_offline_augs": false,
+        "ignore_empty_channels": true,
+        
+        "augmentations": [
+            [
+                0.0, ["src.data", "reduce_vessel_contrast", {"resize_factor": 8, "mask_density": 0.1, "local_mean_kernel_size": 5, "power_factor": 0.35}]
+            ],
+            [
+                0.0, ["src.data", "subvoxel_translation", {}]
+            ]
+        ],
+        "losses": [
+            [
+                [0.5, 0.5, 0.5 ,0.5, 1.0], ["monai.losses", "DiceLoss", {"include_background": true, "reduction": "none"}]
+            ],
+            [
+                [0.5, 0.5, 0.5 ,0.5, 1.0], ["monai.losses", "FocalLoss", {"include_background": true, "use_softmax": true, "reduction": "none"}]
+            ]
+        ]
+    },
+    "infer": {
+        "use_sliding_window": true,
+        "min_blob_size_mmc": null,
+        "background_down_weight_factor": 2.0
+    }
+}

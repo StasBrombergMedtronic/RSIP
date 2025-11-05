@@ -1,0 +1,339 @@
+{
+  "$defs": {
+    "DataConfig": {
+      "properties": {
+        "segmentation_fnames": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Segmentation Fnames",
+          "type": "array"
+        },
+        "orientation": {
+          "title": "Orientation",
+          "type": "string"
+        },
+        "patch_size": {
+          "maxItems": 3,
+          "minItems": 3,
+          "prefixItems": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "integer"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "Patch Size",
+          "type": "array"
+        },
+        "spacing": {
+          "anyOf": [
+            {
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Spacing"
+        },
+        "patch_overlap": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Patch Overlap"
+        },
+        "num_patches_per_label": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "integer"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Num Patches Per Label"
+        },
+        "num_bg_patches": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Num Bg Patches"
+        },
+        "num_offline_augs": {
+          "title": "Num Offline Augs",
+          "type": "integer"
+        },
+        "minimal_segmentation_percentage_in_patch": {
+          "title": "Minimal Segmentation Percentage In Patch",
+          "type": "number"
+        },
+        "input_seg": {
+          "title": "Input Seg",
+          "type": "boolean"
+        },
+        "localization_experiment_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Localization Experiment Name"
+        }
+      },
+      "required": [
+        "segmentation_fnames",
+        "orientation",
+        "patch_size",
+        "spacing",
+        "patch_overlap",
+        "num_patches_per_label",
+        "num_bg_patches",
+        "num_offline_augs",
+        "minimal_segmentation_percentage_in_patch",
+        "input_seg",
+        "localization_experiment_name"
+      ],
+      "title": "DataConfig",
+      "type": "object"
+    },
+    "InferenceConfig": {
+      "properties": {
+        "use_sliding_window": {
+          "title": "Use Sliding Window",
+          "type": "boolean"
+        },
+        "min_blob_size_mmc": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Min Blob Size Mmc"
+        },
+        "background_down_weight_factor": {
+          "default": 1.0,
+          "title": "Background Down Weight Factor",
+          "type": "number"
+        }
+      },
+      "required": [
+        "use_sliding_window"
+      ],
+      "title": "InferenceConfig",
+      "type": "object"
+    },
+    "NetConfig": {
+      "properties": {
+        "filters": {
+          "items": {
+            "type": "integer"
+          },
+          "title": "Filters",
+          "type": "array"
+        },
+        "deep_supervision_weight_mode": {
+          "anyOf": [
+            {
+              "enum": [
+                "same",
+                "exp",
+                "two"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Deep Supervision Weight Mode"
+        },
+        "res_block": {
+          "title": "Res Block",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "filters",
+        "deep_supervision_weight_mode",
+        "res_block"
+      ],
+      "title": "NetConfig",
+      "type": "object"
+    },
+    "TrainConfig": {
+      "properties": {
+        "max_num_train_cases": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Max Num Train Cases"
+        },
+        "max_epochs": {
+          "title": "Max Epochs",
+          "type": "integer"
+        },
+        "train_ratio": {
+          "title": "Train Ratio",
+          "type": "number"
+        },
+        "lr": {
+          "title": "Lr",
+          "type": "number"
+        },
+        "batch_size": {
+          "title": "Batch Size",
+          "type": "integer"
+        },
+        "use_offline_augs": {
+          "title": "Use Offline Augs",
+          "type": "boolean"
+        },
+        "ignore_empty_channels": {
+          "title": "Ignore Empty Channels",
+          "type": "boolean"
+        },
+        "augmentations": {
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "type": "number"
+              },
+              {
+                "maxItems": 3,
+                "minItems": 3,
+                "prefixItems": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "object"
+                  }
+                ],
+                "type": "array"
+              }
+            ],
+            "type": "array"
+          },
+          "title": "Augmentations",
+          "type": "array"
+        },
+        "losses": {
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "items": {
+                  "type": "number"
+                },
+                "type": "array"
+              },
+              {
+                "maxItems": 3,
+                "minItems": 3,
+                "prefixItems": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "object"
+                  }
+                ],
+                "type": "array"
+              }
+            ],
+            "type": "array"
+          },
+          "title": "Losses",
+          "type": "array"
+        }
+      },
+      "required": [
+        "max_num_train_cases",
+        "max_epochs",
+        "train_ratio",
+        "lr",
+        "batch_size",
+        "use_offline_augs",
+        "ignore_empty_channels",
+        "augmentations",
+        "losses"
+      ],
+      "title": "TrainConfig",
+      "type": "object"
+    }
+  },
+  "properties": {
+    "data": {
+      "$ref": "#/$defs/DataConfig"
+    },
+    "net": {
+      "$ref": "#/$defs/NetConfig"
+    },
+    "train": {
+      "$ref": "#/$defs/TrainConfig"
+    },
+    "infer": {
+      "$ref": "#/$defs/InferenceConfig"
+    }
+  },
+  "required": [
+    "data",
+    "net",
+    "train",
+    "infer"
+  ],
+  "title": "Config",
+  "type": "object"
+}

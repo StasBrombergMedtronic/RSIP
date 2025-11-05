@@ -1,1 +1,85 @@
-# RSIP
+# Lungs
+
+## Background
+
+This repository provides code for automated segmentation lungs CT images, as well as extracting centerlines along the segmented vessels.
+Segmentation is acheived using deep learning, while centerline extraction uses only classical algorithms.
+
+## Installation
+
+### Development Environment
+
+#### Devcontainer
+
+First, open `.devcontainer/devcontainer.json` and review settings related to user and filesystem to make sure they suit your case i.e. `runArgs.user`, `mounts`.
+
+Then, use it to build and launch a fresh devcontainer using your IDE of choice.
+
+#### Directly On Host OS
+
+Create and activate a new Python virtual environment using your virtual environment system of choice.
+
+Then, install dependencies:
+
+```bash
+pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cu121
+pip install -r requirements.txt
+```
+
+> We do not include `torch` in the `requirements.txt` because it comes preinstalled with the base Docker image (which is not used in this option).
+
+Finally, configure your IDE to use the newly created Python environment.
+
+### ClearML
+
+If you have ClearML installed and are planning to use it as your experiment manager, create a `.env` file inside the root directory and fill it's URLs and credentials:
+
+```bash
+CLEARML_API_HOST=
+CLEARML_WEB_HOST=
+CLEARML_FILES_HOST=
+CLEARML_API_ACCESS_KEY=
+CLEARML_API_SECRET_KEY=
+```
+
+### Demo App
+
+See `scripts/gui/setup.sh` below.
+
+## Entrypoints
+
+### Segmentation
+
+#### `scripts/models/download_model.py`
+
+A utility script that downloads an experiment's model weights and configuration from ClearML to the local filesystem.
+
+#### `scripts/models/prepare.py`
+
+This script is a preliminary step of the model training process. It takes all the raw data and transforms it to the form expected by the training script (e.g. normalizing orientation and splitting volumes into smaller patches).
+
+The particular transformations depend on the `data` section of the relevant configuration, and the transformed dataset would be stored seperately for each data configuration combination.
+
+#### `scripts/models/train.py`
+
+This script does the actual model training. Note that the dataset the training code will look for is again dependent on the `data` section of the relevant config, so make sure
+that you have recently ran `scripts/models/prepare.py` with the same data configuration as you are running the training with.
+
+The training process also reports results to the selected experiment manager (e.g. model weights, configuration, metrics, vessel segmentation predictions on the test set scans, visualizations of vessel segmentation predictions on training and validation patches).
+
+#### `scripts/models/predict.py`
+
+This script allows the user to run vessel segmentation predictions on one or many input CT files, taking model weights and configuration either from local filesystem or directly from the experiment manager.
+
+Specfically, this script has multiple subcommands suitable for different combinations of singe vs. many input CTs and model and configuration from experiment manager vs. from local filesystem:
+
+```bash
+python scripts/models/predict.py many-using-experiment-name
+python scripts/models/predict.py one-using-experiment-name
+python scripts/models/predict.py many-using-model-path
+python scripts/models/predict.py one-using-model-path
+```
+
+##### `scripts/evaluate.py`
+
+TODO

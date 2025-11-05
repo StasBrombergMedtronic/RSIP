@@ -1,2 +1,14 @@
 __pycache__/
 .vscode/
+.env
+__pycache__
+.idea
+debug/*
+downloaded_models/*
+
+/.env
+build
+.venv
+scripts/gui/storage
+third_party/*
+/models
