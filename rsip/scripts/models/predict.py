@@ -1,0 +1,196 @@
+import numpy as np
+
+from rsip.src.modules import ReadVolumes, WriteResults, SegmentationPipeline, PipelineSample, Module, SampleToVolumeTreeAndArray, ConvertCtVolumeToSample
+
+from typing import Annotated, Optional, List, Union, Tuple
+from tempfile import TemporaryDirectory
+import os
+from warnings import warn
+from pathlib import Path
+
+from useful_types import StrPath
+import typer
+from typer import Option
+from loop import loop_over
+from rsip.src.typings import FileCache
+from rsip.src.utils.loggers import set_logger
+from rsip.src.utils.data_manager import DataManager
+from rsip.src.data import IMG, RAW_IMG_PATTERN, PRED_SEG_INDICES
+from rsip.src.config import Config
+from evo.skeleton_graph.volume_tree import VolumeTree
+from evo.common.ct_volume_data import CTVolumeDataLoader
+from rsip.scripts.models.download_model import download_model
+
+
+app = typer.Typer(no_args_is_help=True)
+
+
+def predict_many_by_experiment_name(gpu: int, main_experiment_name: Optional[str], src_directory: StrPath, src_file_pattern: str, dst_directory: StrPath, dst_file_pattern: str) -> None:
+    """"This function performs vessel segmentation on all CT image files matching the given image file pattern using the given experiment name(s).
+
+    Either one of or both `roi_experiment_name` and `main_experiment_name` may be provided
+    if the provided `main_experiment_name` has `data.localization_experiment_name` set in its configuration, it will be used as `roi_experiment_name`, unless `roi_experiment_name` was explicitly provided.
+
+    Args:
+        gpu: Index of GPU to be used for vessel segmentation.
+        main_experiment_name: Optional name of the experiment in the ClearML experiment tracking system from which main model and configuration will be downloaded.
+        src_directory: Directory inside which input CT image files will be discovered.
+        src_file_pattern: The pattern to which input CT image files must match inside `src_directory`.
+        dst_directory: Directory inside which output files will be saved.
+        dst_file_pattern: File pattern to use when forming the output file names.
+    """
+    with TemporaryDirectory() as temp_dir:
+        main_dir = os.path.join(temp_dir, 'main')
+        main_model_path, main_config_path = download_model(main_experiment_name, main_dir)
+
+        predict_many_by_model_path(gpu, main_model_path, main_config_path, src_directory, src_file_pattern, dst_directory, dst_file_pattern)
+
+
+def predict_many_by_model_path(gpu: int, main_model_path: Optional[StrPath], main_config_path: Optional[Union[StrPath, Config]], src_directory: StrPath, src_file_pattern: str, dst_directory: StrPath, dst_file_pattern: str, cache: Optional[FileCache] = None, purge_cache: bool = False) -> None:
+    """This function performs vessel segmentation on all CT image files matching the given image file pattern using the given model path(s).
+
+    Either one of or both ROI/main models may be provided. If using only one model, it can be provided as either ROI or main.
+
+    Args:
+        gpu: Index of GPU to be used for vessel segmentation.
+        main_model_path: Path to vessel segmentation main model file.
+        main_config_path: Path to vessel segmentation main model's configuration file (must be provided if `main_model_path` is provided).
+        src_directory: Directory inside which input CT image files will be discovered.
+        src_file_pattern: The pattern to which input CT image files must match inside `src_directory`.
+        dst_directory: Directory inside which output files will be saved.
+        dst_file_pattern: File pattern to use when forming the output prediction file names.
+        cache: Optional cache object (conforming to the FileCache protocol) using which previosly computed segmentation files will be downloaded to save time (and newly created segmentation files will be uploaded to, to be used in the future).
+        purge_cache: If True, will not download from cache (even on cache hit), but will upload to cache.
+    """
+    # Load data
+    data_manager = DataManager().add_src(src_directory, src_file_pattern)
+    records = data_manager.discover_src_paths()
+
+    if not records:
+        warn(f'Unable to locate image files at {os.path.join(src_directory, src_file_pattern)}')
+
+    if len(records) > 1:
+        records = loop_over(records).show_progress(total=len, desc='Predicting' + ((cache is not None) and (not purge_cache)) * ' (with caching)')
+
+    # Build and run pipeline
+    pipeline: List[Module] = [ReadVolumes(save_input_as_nifti=True),
+                              SegmentationPipeline(gpu, cache, purge_cache).set_main_model(main_config_path, main_model_path),
+                              WriteResults(volume_filename_templates={PRED_SEG_INDICES: os.path.join(dst_directory, dst_file_pattern)}, save_debug_nifti=True)]
+
+    for attributes, [img_filename] in records:
+        sample = PipelineSample(volumes={IMG: img_filename}, attributes=attributes)
+
+        for module in pipeline:
+            module(sample)
+
+
+def predict_from_ctvolume_and_model_path(gpu: int, ctvolume: CTVolumeDataLoader, model_path: StrPath, config_path: StrPath, compute_centerline:bool = True) -> Tuple[VolumeTree, np.ndarray]:
+    """This function performs vessel segmentation on a single CT volume using the given model path.
+
+    Args:
+        gpu: Index of GPU to be used for vessel segmentation.
+        ctvolume: Path to input CT volume file.
+        model_path: Path to vessel segmentation main model file.
+        config_path: Path to vessel segmentation main model's configuration file.
+
+    Returns:
+        vessel centerline tree
+        predicted segmentation volume as a numpy array.
+    """
+    ctvolume_converter = ConvertCtVolumeToSample(save_input_as_nifti_path=None)
+    prediction_pipeline = SegmentationPipeline(gpu, compute_centerlines=compute_centerline).set_main_model(config_path, model_path)
+    sample_back_converter = SampleToVolumeTreeAndArray(save_input_as_nifti_dir=None)
+
+    sample = ctvolume_converter(ctvolume)
+    prediction_pipeline(sample)
+    volume_tree, pred_array = sample_back_converter(sample)
+
+    if compute_centerline:
+        return volume_tree,pred_array
+    else:
+        return pred_array
+
+
+@app.command()
+def many_using_experiment_name(gpu: Annotated[int, Option(prompt=True, min=0)],
+                               main_experiment_name: Annotated[str, Option(prompt=True)] = '',
+                               src_directory: Annotated[str, Option(prompt=True)] = '/NAS/Medical/Lungd/mdt_lungs/Annotations',
+                               src_file_pattern: Annotated[str, Option(prompt=True)] = RAW_IMG_PATTERN,
+                               dst_directory: Annotated[str, Option(prompt=True)] = '/workspace/preds',
+                               dst_file_pattern: Annotated[str, Option(prompt=True)] = '{case_id}.nii.gz') -> None:
+    return predict_many_by_experiment_name(gpu, main_experiment_name or None, src_directory, src_file_pattern, dst_directory, dst_file_pattern)
+
+
+@app.command()
+def one_using_experiment_name(gpu: Annotated[int, Option(prompt=True, min=0)] = 0,
+                              main_experiment_name: Annotated[str, Option(prompt=True)] = 'w_bg',
+                              src_filename: Annotated[str, Option(prompt=True)] = '/workspace/debug/debug_full_scan/CT.nii.gz',
+                              dst_filename: Annotated[str, Option(prompt=True)] = '/workspace/debug/debug_full_scan/pred.nii.gz') -> None:
+    set_logger()
+    src_directory, src_file_pattern = os.path.split(src_filename)
+    dst_directory, dst_file_pattern = os.path.split(dst_filename)
+    return predict_many_by_experiment_name(gpu, main_experiment_name or None, src_directory, src_file_pattern, dst_directory, dst_file_pattern)
+
+
+@app.command()
+def many_using_model_path(gpu: Annotated[str, Option(prompt=True, min=0)],
+                          main_model_path: Annotated[str, Option(prompt=True)] = '',
+                          main_config_path: Annotated[str, Option(prompt=True)] = '',
+                          src_directory: Annotated[str, Option(prompt=True)] = '/NAS/Medical/Lungs/mdt_lungs/Annotations',
+                          src_file_pattern: Annotated[str, Option(prompt=True)] = RAW_IMG_PATTERN,
+                          dst_directory: Annotated[str, Option(prompt=True)] = '/workspace/preds',
+                          dst_file_pattern: Annotated[str, Option(prompt=True)] = '{case_id}.nii.gz'):
+    return predict_many_by_model_path(gpu, main_model_path or None, main_config_path or None, src_directory, src_file_pattern, dst_directory, dst_file_pattern)
+
+
+@app.command()
+def one_using_model_path(gpu: Annotated[int, Option(prompt=True, min=0)]=0,
+                         main_model_path: Annotated[str, Option(prompt=True)] = 'C:/Users/Arie/Desktop/mdt_lungs/mdt_lungs_src/models/w_fullscan_dc.ckpt',
+                         main_config_path: Annotated[str, Option(prompt=True)] = 'C:/Users/Arie/Desktop/mdt_lungs/mdt_lungs_src/models/w_fullscan_dc.json',
+                         src_filename: Annotated[str, Option(prompt=True)] = 'C:/git/gfxEngine/medGfxEngine/volumes/shared/4/ctvolume',
+                         dst_filename: Annotated[str, Option(prompt=True)] = 'C:/git/gfxEngine/medGfxEngine/volumes/shared/4/out.npy') -> None:
+    set_logger()
+    src_directory, src_file_pattern = os.path.split(src_filename)
+    dst_directory, dst_file_pattern = os.path.split(dst_filename)
+    return predict_many_by_model_path(gpu, main_model_path or None, main_config_path or None, src_directory, src_file_pattern, dst_directory, dst_file_pattern)
+
+
+if __name__ == '__main__':
+    #app()
+    #one_using_experiment_name()
+    # one_using_model_path(
+    #             main_model_path= 'C:/Users/Arie/Desktop/mdt_lungs/mdt_lungs_src/models/w_fullscan_dc.ckpt',
+    #             main_config_path= 'C:/Users/Arie/Desktop/mdt_lungs/mdt_lungs_src/models/w_fullscan_dc.json',
+    #             src_filename= 'C:/git/gfxEngine/medGfxEngine/volumes/shared/4/ctvolume',
+    #             dst_filename= 'C:/git/gfxEngine/medGfxEngine/volumes/shared/4/out.npy'
+    #                     )
+
+    ctvolume_root = Path('C:/git/gfxEngine/medGfxEngine/volumes/shared/280')
+    #ctvolume = CTVolumeDataLoader().load('C:/git/gfxEngine/medGfxEngine/volumes/shared/4/ctvolume')
+    ctvolume = CTVolumeDataLoader().load(ctvolume_root/'ctvolume')
+
+    model_root = Path(os.path.dirname(__file__))/'..'/'..'/'models'
+
+    compute_centerline = True
+    if compute_centerline:
+        volume_tree, seg = predict_from_ctvolume_and_model_path(gpu=0,
+                                                                ctvolume=ctvolume,
+                                                                model_path=model_root/'w_fullscan_dc.ckpt',
+                                                                config_path=model_root/'w_fullscan_dc.json',
+                                                                compute_centerline=compute_centerline)
+        volume_tree.write(ctvolume_root/'skeleton_graph_128.graph')
+    else:
+        seg = predict_from_ctvolume_and_model_path(gpu=0,
+                                                   ctvolume=ctvolume,
+                                                   model_path=model_root/'w_fullscan_dc.ckpt',
+                                                   config_path=model_root/'w_fullscan_dc.json',
+                                                   compute_centerline=compute_centerline)
+
+    np.save(ctvolume_root/'seg.npy', {'seg': seg})
+    #save nifti for debug
+    from rsip.src.modules.io import convert_ctvolume_to_volume_and_affine, save_nifti_np
+    vol, affine = convert_ctvolume_to_volume_and_affine(ctvolume)
+    vol = vol.detach().cpu().numpy()[0]
+    affine = affine.detach().cpu().numpy()
+    save_nifti_np(vol, affine, None, ctvolume_root/'ctvolume.nii.gz')
+    save_nifti_np(seg, affine, None, ctvolume_root/'pred_seg.nii.gz')

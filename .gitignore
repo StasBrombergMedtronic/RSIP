@@ -11,4 +11,4 @@ build
 .venv
 scripts/gui/storage
 third_party/*
-/models
+/rsip/models

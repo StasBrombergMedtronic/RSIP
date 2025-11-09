@@ -1,0 +1,56 @@
+{
+    "data": {
+        "segmentation_fnames": ["lung_tissue_seg", "vessels_seg", "lesions_seg"],
+        "orientation": "RAS",
+        "patch_overlap": 50,
+        "num_patches_per_label": null,
+        "num_offline_augs": 0,
+        "minimal_segmentation_percentage_in_patch": 0.001,
+        "input_seg": false,
+        "localization_experiment_name": null,
+        "patch_size": [
+            128,
+            128,
+            128
+        ],
+        "spacing": [1.0, 1.0, 1.0]
+    },
+    "net": {
+        "res_block": true,
+        "filters": [
+            16,
+            32,
+            64,
+            128,
+            128
+        ],
+        "deep_supervision_weight_mode": null
+    },
+    "train": {
+        "max_num_train_cases": 70,
+        "max_epochs": 150,
+        "train_ratio": 0.9,
+        "lr": 0.001,
+        "batch_size": 16,
+        "use_offline_augs": false,
+        "ignore_empty_channels": false,
+        "augmentations": [
+            [
+                0.1, ["src.data", "reduce_vessel_contrast", {"resize_factor": 8, "mask_density": 0.1, "local_mean_kernel_size": 5, "power_factor": 0.35}]
+            ]
+        ],
+        "losses": [
+            [
+                1.0, ["monai.losses", "DiceLoss", {"include_background": false}]
+            ],
+            [
+                0.0, ["monai.losses", "SoftclDiceLoss", {}]
+            ]
+        ]
+    },
+    "infer": {
+        "use_sliding_window": true,
+        "min_blob_size_mmc": null,
+        "background_down_weight_factor": 2.0
+    }
+}
