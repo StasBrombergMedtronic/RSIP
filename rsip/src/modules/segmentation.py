@@ -94,7 +94,7 @@ class SegmentationPipeline:
         lesions_seg = pred_np==lesion_ind
         #split lesions to connected components
         ccs, num_components = ndi.label(lesions_seg)
-        pred_np[lesions_seg>0] = ccs[lesions_seg>0] + lesion_ind
+        pred_np[lesions_seg>0] = ccs[lesions_seg>0] + lesion_ind-1
 
         cleaned_non_bg_mask = torch.tensor(cleaned_non_bg_mask).unsqueeze(0).to(sample.volumes[PRED_SEG_INDICES].device)
         #apply final mask

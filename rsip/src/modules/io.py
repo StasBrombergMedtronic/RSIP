@@ -74,7 +74,8 @@ class WriteResults:
         write_np_arrays(filenames, volumes, affine_key=AFFINE)
 
         # Write centerlines
-        sample.vessel_volume_tree.write(Path(filenames[PRED_SEG_INDICES]).parent/'skeleton_graph_128.graph')
+        if sample.vessel_volume_tree is not None:
+            sample.vessel_volume_tree.write(Path(filenames[PRED_SEG_INDICES]).parent/'skeleton_graph_128.graph')
 
         if self.save_debug_nifti:
             filenames_nifti = {key: Path(filename).parent/(Path(filename).stem+'.nii.gz') for key, filename in filenames.items()}

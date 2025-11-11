@@ -14,6 +14,7 @@ import logging
 
 import numpy as np
 from scipy.ndimage import distance_transform_edt
+#from cucim.skimage.morphology import distance_transform_edt
 from skimage.morphology import skeletonize
 from scipy.ndimage import binary_dilation, grey_dilation
 from scipy.ndimage import convolve
@@ -319,6 +320,7 @@ def remove_small_cc(seg: np.ndarray, min_size: int = 100, labeled_volume: np.nda
     if labeled_volume is None:
         labeled_volume, _ = ndi.label(seg, np.ones((3, 3, 3)))
 
+
     # Get bounding boxes of connected components
     slices = ndi.find_objects(labeled_volume)
 
@@ -336,35 +338,6 @@ def remove_small_cc(seg: np.ndarray, min_size: int = 100, labeled_volume: np.nda
 
     return output
 
-
-def remove_small_cc_for_each_component(seg: np.ndarray, min_size: int = 50) -> np.ndarray:
-    """
-    Remove small connected components from a segmentation volume for each connected component.
-
-    Parameters:
-        seg (np.ndarray): Input segmentation array.
-
-    Returns:
-        np.ndarray: Segmentation array with small connected components removed.
-    """
-    # Get bounding boxes of connected components
-    slices = ndi.find_objects(seg)
-
-    # Initialize output array
-    output = np.zeros_like(seg)
-
-    # Iterate over connected components
-    for i, sl in enumerate(slices, start=1):
-        if sl is not None:
-            # Extract sub-volume of the component
-            # if i == 10:
-            #    print(i)
-            component = (seg[sl] == i)
-            # If component is larger than min_size, retain it
-            component = remove_small_cc(component, min_size)
-            output[sl][component] = i
-
-    return output
 
 def fast_binary_closing_gpu(volume, size=9):
     volume_gpu = cp.asarray(volume, dtype=cp.bool_)
@@ -537,8 +510,7 @@ class LungPathsFinder:
         '''
 
         #close lung segmentation to avoid holes
-        lung_lung_closed = morphology.binary_closing(lung_lung > 0,
-                                                    np.ones((9, 9, 9)))>0
+        lung_lung_closed = fast_binary_closing_gpu(lung_lung > 0,9)>0
         target_map = tube_seg.copy()
         target_map[lung_lung_closed>0] = 0
 
@@ -661,17 +633,12 @@ class LungPathsFinder:
         coords = peak_local_max(travel_time_filled, min_distance=3)
         endpoints = np.zeros_like(seg, dtype=bool)
         endpoints[tuple(coords.T)] = True
-        save_nifti_np(binary_dilation(endpoints).astype('uint8'), self.affine, None, "C:/git/gfxEngine/medGfxEngine/volumes/shared/1/endpoints_debug.nii.gz")
 
         dist_from_boundary_local_max = grey_dilation(dist_from_boundary, size=(11,11,11))
         on_thick_tubes = dist_from_boundary_local_max >= 4
         on_thick_tubes[dist_from_boundary_local_max >= 4] = True
         on_thick_tubes[seg==0] = False
-        save_nifti_np(on_thick_tubes.astype('uint8'), self.affine, None,
-                      "C:/git/gfxEngine/medGfxEngine/volumes/shared/1/on_thick_tubes.nii.gz")
         endpoints[on_thick_tubes] = False
-        save_nifti_np(binary_dilation(endpoints).astype('uint8'), self.affine, None, "C:/git/gfxEngine/medGfxEngine/volumes/shared/1/endpoints_debug2.nii.gz")
-
 
         # Clean boundaries
         endpoints[[0, -1], :, :] = 0
@@ -930,12 +897,9 @@ class LungPathsFinder:
         """
         assert scan.shape == tube_seg.shape, "Scan and segmentation must have the same shape"
 
+        logger.info("Preprocessing seg...")
         tube_seg = remove_small_cc(tube_seg, min_size=5)
-        #close small holes in segmentation
         tube_seg = binary_fill_holes(tube_seg)
-
-        #save for debug
-        save_nifti_np(tube_seg.astype(np.uint8), affine, None, "C:/git/gfxEngine/medGfxEngine/volumes/shared/1/cleaned_tube_seg.nii.gz")
 
         logger.info("Generating target map...")
         if self.target_method == TargetMethod.THICK_TUBES:
@@ -956,17 +920,12 @@ class LungPathsFinder:
             self.possible_locations_mask = binary_dilation(tube_seg, structure=np.ones((3, 3, 3)))
         velocity = self._make_velocity_map(scan, tube_seg)
 
-        possible_travel_mask = (velocity > 0)
-        #save for debug
-        #save_nifti_np(possible_travel_mask.astype(np.uint8), affine, None, "C:/git/gfxEngine/medGfxEngine/volumes/shared/1/possible_travel_mask.nii.gz")
-
         phi = np.where(target_map, -1.0, 1.0)
         travel_time = skfmm.travel_time(phi, speed=velocity).filled(np.inf)
         travel_time[target_map] = -1
 
         seg_reachable = tube_seg.copy()
         seg_reachable[~np.isfinite(travel_time)] = 0
-
 
         travel_time_filled = travel_time.copy()
         travel_time_filled[tube_seg==0] = 0
@@ -976,7 +935,6 @@ class LungPathsFinder:
         dist_from_boundary_mm = distance_transform_edt(tube_seg > 0, sampling=voxel_sizes)
 
 
-        self.affine = affine
 
         logger.info("Detecting endpoints...")
         if endpoints is None:
@@ -986,6 +944,9 @@ class LungPathsFinder:
                 endpoints = self._find_endpoints_from_dist_transform(tube_seg, travel_time, dist_from_boundary)
             else:
                 raise ValueError(f"Unknown endpoints_method: {self.endpoints_method}")
+
+        self.affine = affine
+
 
         logger.info("Tracing paths...")
         path_img, parent_img = self._trace_paths(travel_time, endpoints, target_map)

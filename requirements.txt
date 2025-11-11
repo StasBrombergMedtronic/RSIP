@@ -17,3 +17,4 @@ flet[cli,desktop]==0.25.2
 vtk==9.4.0
 platformdirs==4.3.6
 scikit-fmm==2024.5.29
+cupy-cuda12x==13.6.0

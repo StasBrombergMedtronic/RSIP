@@ -39,10 +39,10 @@
         
         "augmentations": [
             [
-                0.0, ["src.data", "reduce_vessel_contrast", {"resize_factor": 8, "mask_density": 0.1, "local_mean_kernel_size": 5, "power_factor": 0.35}]
+                0.0, ["rsip.src.data", "reduce_vessel_contrast", {"resize_factor": 8, "mask_density": 0.1, "local_mean_kernel_size": 5, "power_factor": 0.35}]
             ],
             [
-                0.0, ["src.data", "subvoxel_translation", {}]
+                0.0, ["rsip.src.data", "subvoxel_translation", {}]
             ]
         ],
         "losses": [
