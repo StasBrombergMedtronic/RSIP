@@ -8,7 +8,7 @@ from monai.transforms.utils import remove_small_objects
 from rsip.src.typings import TensorDict
 from rsip.src.utils.loggers import log_duration
 from rsip.src.utils.pytorch import evaluating
-from rsip.src.utils.volumes import infer_patchwise
+from rsip.src.utils.volumes.inference import infer_patchwise
 from rsip.src.data import AFFINE, PRED_SEG_INDICES, PRED_SEG_PROBS, IMG, INPUT_SEG_INDICES, normalize_spacing
 
 
@@ -45,7 +45,7 @@ def predict(module: torch.nn.Module, sample: TensorDict, *, device: str, spacing
         weights = torch.ones(pred_probs.size(0), 1, 1, 1).to(pred_probs)
         weights[0, ...] = 1.0 / background_down_weight_factor
         down_weighted_pred_probs = pred_probs * weights
-        pred_indices = torch.argmax(down_weighted_pred_probs.to('cuda'), dim=0, keepdim=True).to(torch.uint8)
+        pred_indices = torch.argmax(down_weighted_pred_probs.to(device), dim=0, keepdim=True).to(torch.uint8)
 
         pred_probs = denormalize_spacing(pred_probs.to('cpu'))
         pred_indices = denormalize_spacing(pred_indices.to('cpu'))
@@ -70,28 +70,8 @@ def forward_and_discard_deep_supervision_heads(module: torch.nn.Module, x: Tenso
     return y_pred
 
 
-def erode_by_measure(mask: torch.Tensor, affine: torch.Tensor, size_mm: float) -> torch.Tensor:
-    spacing = affine_to_spacing(affine)
-    filter_size = torch.div(size_mm, spacing).int()
-    filter_size = filter_size // 2 * 2 + 1  # Nearest odd
-
-    # ChatGPT with small changes:
-
-    # Ensure the input tensor is binary (0 or 1)
-    mask = mask.bool()
-    in_channels = mask.size(0)
-
-    # Create a kernel for the erosion operation
-    kernel: torch.Tensor = torch.ones(1, in_channels, *filter_size, dtype=torch.bool, device=mask.device)
-
-    # Perform binary erosion using the dilation of the negated input tensor
-    mask = torch.nn.functional.conv3d(mask.unsqueeze(0).float(), kernel.float(), padding='same')
-
-    # Apply erosion: Set values to 1 where the convolution result equals the number of elements in the kernel
-    mask = (mask == (kernel.numel() // in_channels)).float().squeeze(0)
-
-    return mask
-
+# Removed duplicate function - now using erode_mask_mm from mask_ops
+# Previously named: erode_by_measure
 
 def axially_partition_mask(mask: torch.Tensor, mid_point: int) -> Tuple[torch.Tensor, torch.Tensor]:
     lower = torch.zeros_like(mask)

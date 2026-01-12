@@ -1,23 +1,36 @@
 from typing import List, Tuple, Optional, Union
 from typing_extensions import Self
 from copy import deepcopy
+import logging
 
 from useful_types import StrPath
 import torch
-from scipy import ndimage as ndi
+
+from rsip.src.centerlines.enums_and_configs import EndpointMethod, TargetMethod
 
 from rsip.src.typings import FileCache, TensorDict
+from rsip.src.utils.label_utils import get_label_index_from_fnames
 from rsip.src.utils.loggers import log_duration
 from rsip.src.config import Config
 from rsip.src.data import PRED_SEG_INDICES, AFFINE, IMG, PRED_SEG_PROBS, normalize_orientation
 from rsip.src.models import SegmentationModule, predict
-from rsip.src.centerlines import LungPathsFinder, keep_large_connected_component_binary
+from rsip.src.centerlines.centerlines import LungPathsFinder
+from rsip.src.utils.volumes.intensity import standardize_HU_values
 
+from .postprocessing import post_process_segmentation
 from .typings import PipelineSample
 
 
 class SegmentationPipeline:
-    def __init__(self, gpu: int, cache: Optional[FileCache] = None, purge_cache: bool = False, compute_centerlines: bool = True) -> None:
+    def __init__(
+            self,
+            gpu: int,
+            cache: Optional[FileCache] = None,
+            purge_cache: bool|None = False,
+            compute_centerlines: bool|None = None,
+            split_lesions_to_ccs:bool|None = None,
+            perform_postprocessing: bool = True) -> None:
+
         self._models_cfgs: List[Tuple[torch.nn.Module, Config]] = []
         self._device = f'cuda:{gpu}'
 
@@ -28,7 +41,10 @@ class SegmentationPipeline:
         self._roi_config = self._roi_model = self._main_config = self._main_model = None
         self._roi_config_kwargs, self._main_config_kwargs = {}, {}
 
+        self.perform_postprocessing = perform_postprocessing
         self.compute_centerlines = compute_centerlines
+        self._requested_split_lesions_to_ccs = split_lesions_to_ccs
+        self._sync_post_processing_flags()
 
     def set_main_model(self, main_config: Optional[Union[StrPath, Config]], main_model: Optional[Union[SegmentationModule, StrPath]], **kwargs) -> Self:
         self._main_config = main_config
@@ -37,6 +53,12 @@ class SegmentationPipeline:
 
         return self
 
+    def _sync_post_processing_flags(self) -> None:
+        self.split_lesions_to_ccs = self._requested_split_lesions_to_ccs if self._requested_split_lesions_to_ccs is not None else False
+
+        if not self.perform_postprocessing and self.split_lesions_to_ccs:
+            logging.warning("split_lesions_to_ccs is set to True while perform_postprocessing is set to False. Lesions will not be split to connected components.")
+
     def __call__(self, sample: PipelineSample) -> None:
         # Load models on first cache miss
         self._ensure_models_loaded()
@@ -44,6 +66,11 @@ class SegmentationPipeline:
         # Normalize inputs' orientation and segment head (this is done once for both ROI and main models)
         orientation = self._models_cfgs[0][1].data.orientation
         result, denormalize_orientation = normalize_orientation({**sample.volumes, AFFINE: sample.affine}, orientation)
+        
+        with log_duration('HU standardization'):
+            # Standardize HU values by matching 5th and 95th percentiles to a set value, and fix outer extreme values
+            result[IMG]=standardize_HU_values(result[IMG].squeeze(0)).unsqueeze(0)
+
         affine = result.pop(AFFINE)
         pred_sample: TensorDict = {**result, AFFINE: affine}
 
@@ -64,43 +91,30 @@ class SegmentationPipeline:
         sample.volumes[PRED_SEG_INDICES] = denormalize_orientation(pred_sample[PRED_SEG_INDICES])
         sample.volumes[PRED_SEG_PROBS] = denormalize_orientation(pred_sample[PRED_SEG_PROBS])
         sample.volumes[IMG] = denormalize_orientation(pred_sample[IMG])
+
         # Post process segmentation
-        with log_duration('Postprocessing'):
-            sample = self._post_process_segmentation(sample)
+        if self.perform_postprocessing:
+            with log_duration('Postprocessing'):
+                seg_names = self._models_cfgs[0][1].data.segmentation_fnames
+                sample = post_process_segmentation(sample, seg_names, self.split_lesions_to_ccs)
 
         if self.compute_centerlines:
-            with log_duration('Postprocessing'):
-                vessels_ind = next(
-                    i for i, x in enumerate(self._models_cfgs[0][1].data.segmentation_fnames) if 'vessels' in x) + 1  # +1 because of BG
-
+            with log_duration('computing centerlines'):
+                vessels_ind = get_label_index_from_fnames(self._models_cfgs[0][1].data.segmentation_fnames, 'vessel')
+                
                 vessels_pred_np = sample.volumes[PRED_SEG_INDICES].detach().numpy()[0]==vessels_ind
-                path_finder = LungPathsFinder()
-                results = path_finder.run(sample.volumes[IMG].detach().numpy()[0], vessels_pred_np, sample.affine.detach().numpy())
-                sample.vessel_volume_tree = results['volume_tree']
+                path_finder = LungPathsFinder(target_map_boundary_dist=5.0,
+                                            is_distance_in_voxels=True,
+                                            endpoints_method=EndpointMethod.LOCAL_MAX_DIST,
+                                            target_method=TargetMethod.LUNG_SEG,
+                                            split_tree_to_ccs=True)
+                
+                pleura_ind = get_label_index_from_fnames(self._models_cfgs[0][1].data.segmentation_fnames, 'lung')
+                lung_seg_np = sample.volumes[PRED_SEG_INDICES].detach().numpy()[0]==pleura_ind
+                results = path_finder.run(sample.volumes[IMG].detach().numpy()[0], vessels_pred_np, sample.affine.detach().numpy(),
+                                          lung_seg=lung_seg_np)
+                sample.vessel_volume_trees = results['volume_tree']
 
-
-    def _post_process_segmentation(self, sample: PipelineSample) -> PipelineSample:
-        #post process - create a non BG mask, close it, keep only largest CC and remove anything outside the mask
-        pred_np = sample.volumes[PRED_SEG_INDICES].detach().numpy()[0]
-        bg_mask = pred_np==0
-        non_bg_mask = ~bg_mask
-        #keep largest CC after closing
-        cleaned_non_bg_mask = keep_large_connected_component_binary(non_bg_mask, closing_size=9)
-
-        pred_np[cleaned_non_bg_mask==0] = 0  # set to BG anything outside the cleaned mask
-
-        #find label of lesion
-        lesion_ind = next(i for i, x in enumerate(self._models_cfgs[0][1].data.segmentation_fnames) if 'lesion' in x) + 1  # +1 because of BG
-        lesions_seg = pred_np==lesion_ind
-        #split lesions to connected components
-        ccs, num_components = ndi.label(lesions_seg)
-        pred_np[lesions_seg>0] = ccs[lesions_seg>0] + lesion_ind-1
-
-        cleaned_non_bg_mask = torch.tensor(cleaned_non_bg_mask).unsqueeze(0).to(sample.volumes[PRED_SEG_INDICES].device)
-        #apply final mask
-        sample.volumes[PRED_SEG_INDICES] = torch.tensor(pred_np).unsqueeze(0).to(sample.volumes[PRED_SEG_INDICES].device)
-        sample.volumes[PRED_SEG_PROBS] = sample.volumes[PRED_SEG_PROBS]*cleaned_non_bg_mask.unsqueeze(1)
-        return sample
 
 
     def _ensure_models_loaded(self) -> None:
@@ -138,4 +152,3 @@ class SegmentationPipeline:
             model_cfg = model, cfg
 
         return model_cfg
-

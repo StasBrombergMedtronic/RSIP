@@ -1,14 +1,13 @@
-__pycache__/
-.vscode/
 .env
 __pycache__
 .idea
 debug/*
+rsip/debug/*
 downloaded_models/*
 
 /.env
 build
 .venv
-scripts/gui/storage
-third_party/*
+rsip/scripts/gui/storage
+rsip/third_party/*
 /rsip/models

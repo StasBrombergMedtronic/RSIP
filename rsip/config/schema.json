@@ -1,5 +1,32 @@
 {
   "$defs": {
+    "AdditionalInputConfig": {
+      "properties": {
+        "builder_module": {
+          "title": "Builder Module",
+          "type": "string"
+        },
+        "builder_name": {
+          "title": "Builder Name",
+          "type": "string"
+        },
+        "builder_kwargs": {
+          "title": "Builder Kwargs",
+          "type": "object"
+        },
+        "preprocess_with_conv": {
+          "default": false,
+          "title": "Preprocess With Conv",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "builder_module",
+        "builder_name"
+      ],
+      "title": "AdditionalInputConfig",
+      "type": "object"
+    },
     "DataConfig": {
       "properties": {
         "segmentation_fnames": {
@@ -8,6 +35,31 @@
           },
           "title": "Segmentation Fnames",
           "type": "array"
+        },
+        "lesions_rule": {
+          "anyOf": [
+            {
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "object"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Lesions Rule"
         },
         "orientation": {
           "title": "Orientation",
@@ -98,6 +150,11 @@
           "title": "Minimal Segmentation Percentage In Patch",
           "type": "number"
         },
+        "min_voxel_count": {
+          "default": 10,
+          "title": "Min Voxel Count",
+          "type": "integer"
+        },
         "input_seg": {
           "title": "Input Seg",
           "type": "boolean"
@@ -112,6 +169,28 @@
             }
           ],
           "title": "Localization Experiment Name"
+        },
+        "sample_weights_fname": {
+          "default": "class-weights.json",
+          "title": "Sample Weights Fname",
+          "type": "string"
+        },
+        "sample_weight_source": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sample Weight Source"
+        },
+        "sample_min_weight": {
+          "default": 0.1,
+          "title": "Sample Min Weight",
+          "type": "number"
         }
       },
       "required": [
@@ -152,6 +231,11 @@
           "default": 1.0,
           "title": "Background Down Weight Factor",
           "type": "number"
+        },
+        "perform_postprocessing_clearml_metrics": {
+          "default": true,
+          "title": "Perform Postprocessing Clearml Metrics",
+          "type": "boolean"
         }
       },
       "required": [
@@ -162,38 +246,32 @@
     },
     "NetConfig": {
       "properties": {
-        "filters": {
-          "items": {
-            "type": "integer"
-          },
-          "title": "Filters",
-          "type": "array"
-        },
-        "deep_supervision_weight_mode": {
-          "anyOf": [
-            {
-              "enum": [
-                "same",
-                "exp",
-                "two"
-              ],
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
+        "net_type": {
+          "enum": [
+            "DynUNet",
+            "MedNeXt",
+            "UNeXt",
+            "UNeXt_S"
           ],
-          "title": "Deep Supervision Weight Mode"
+          "title": "Net Type",
+          "type": "string"
         },
-        "res_block": {
-          "title": "Res Block",
-          "type": "boolean"
+        "net_kwargs": {
+          "title": "Net Kwargs",
+          "type": "object"
+        },
+        "additional_input_channels": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/AdditionalInputConfig"
+          },
+          "title": "Additional Input Channels",
+          "type": "array"
         }
       },
       "required": [
-        "filters",
-        "deep_supervision_weight_mode",
-        "res_block"
+        "net_type",
+        "net_kwargs"
       ],
       "title": "NetConfig",
       "type": "object"
@@ -234,6 +312,49 @@
         "ignore_empty_channels": {
           "title": "Ignore Empty Channels",
           "type": "boolean"
+        },
+        "precision": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Precision"
+        },
+        "deep_supervision_weight_mode": {
+          "anyOf": [
+            {
+              "enum": [
+                "same",
+                "exp",
+                "two"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Deep Supervision Weight Mode"
+        },
+        "pretrained_experiment_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pretrained Experiment Name"
         },
         "augmentations": {
           "items": {
@@ -297,6 +418,11 @@
           },
           "title": "Losses",
           "type": "array"
+        },
+        "smooth_gt_masks": {
+          "default": false,
+          "title": "Smooth Gt Masks",
+          "type": "boolean"
         }
       },
       "required": [
@@ -307,6 +433,7 @@
         "batch_size",
         "use_offline_augs",
         "ignore_empty_channels",
+        "deep_supervision_weight_mode",
         "augmentations",
         "losses"
       ],

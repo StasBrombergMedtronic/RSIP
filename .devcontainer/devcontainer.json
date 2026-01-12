@@ -1,0 +1,60 @@
+{
+    "build": {"dockerfile": "../Dockerfile",  // Relative to the devcontainer.json file
+              "context": ".."},  // Relative to the devcontainer.json file
+    "workspaceMount": "source=${localWorkspaceFolder},target=/workspace,type=bind,consistency=cached",
+    "workspaceFolder": "/workspace",
+    "shutdownAction": "none",  // When closing vscode, don't close the container
+    "runArgs": ["--gpus", "all",  // Enable GPUs
+                "--user", "${localEnv:UID}:11028",
+                "--ipc", "host",  // This is needed for multi-worker dataloaders to not crash due to shared memory errors
+                "--network", "host",  // This is needed for DNS to work (in some docker versions)
+                "--name", "${localWorkspaceFolderBasename}-devcontainer-${localEnv:USER}",
+                "--rm"],  // Remove container's filesystem after exit
+    "containerEnv": {
+        "HOME": "/home/ubuntu"
+    },
+    "postCreateCommand": "chmod +x ./.devcontainer/post_create.sh && ./.devcontainer/post_create.sh",
+    "mounts": [
+        // Persistent storage for VSCode extensions (extensions will load more quickly)
+        "src=${localEnv:HOME}/.vscode-server/extensions,dst=/home/ubuntu/.vscode-server/extensions,type=bind",
+        "src=${localEnv:HOME}/.vscode-server-insiders/extensions,dst=/home/ubuntu/.vscode-server-insiders/extensions,type=bind",
+        // Use the same set of SSH keys as the host, so we can do git push/pull inside the container for example
+        "src=${localEnv:HOME}/.ssh,dst=/home/ubuntu/.ssh,type=bind",
+        // Project development storage
+        "src=/NAS/Medical/Lungs/Medtronic/lung_seg/,dst=/NAS/Medical/Lungs/Medtronic/lung_seg,type=bind",
+        "src=/projects/mdt_lungs_seg/hdd/,dst=/projects/mdt_lungs_seg/hdd/,type=bind",
+		"src=/projects/mdt_lungs_seg/ssd/,dst=/projects/mdt_lungs_seg/ssd/,type=bind"
+    ],
+    "customizations": {
+        "vscode": {
+            // List of VSCode extensions that will be installed inside the dev-container (you may remove or add extensions here)
+            "extensions": [
+                "ms-python.python",
+                "k--kato.intellij-idea-keybindings",
+                "elazarcoh.simply-view-image-for-python-debugging",
+                "mhutchie.git-graph",
+                "vscode-icons-team.vscode-icons",
+                "njpwerner.autodocstring",
+                "gurumukhi.selected-lines-count",
+                "usernamehw.commands",
+                "tamasfe.even-better-toml",
+                "ms-toolsai.jupyter",
+                "charliermarsh.ruff",
+                "christian-kohler.path-intellisense"],
+            "settings": {
+                "python.defaultInterpreterPath": "/opt/conda/bin/python",
+                "terminal.integrated.scrollback": 100000000,
+                "python.locator": "js", // Otherwise, does "Reactivating terminals..." forever
+                "terminal.integrated.defaultProfile.linux": "bash",
+                "path-intellisense.mappings": {
+                    "/": "/",
+                    "./": "./${workspaceFolder}"
+                },
+                "terminal.integrated.env.linux": {
+                    "PYTHONPATH": "${workspaceFolder}${pathSeparator}${env:PYTHONPATH}",
+                    "_TYPER_STANDARD_TRACEBACK": "1"
+                }
+            }
+        }
+    }
+}

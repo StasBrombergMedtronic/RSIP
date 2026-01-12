@@ -1,7 +1,10 @@
-from typing import Iterable, Tuple, Optional, Literal, Sequence, Callable, List
+from typing import Iterable, Tuple, Optional, Literal, Sequence, Callable, List, Dict, Any, Union
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
 from lightning import LightningModule
-from monai.networks.nets import DynUNet
+from monai.networks.nets import DynUNet, MedNeXt
+from monai.networks.layers import GaussianFilter
 from monai.losses import DeepSupervisionLoss
 from monai.networks import one_hot
 
@@ -9,8 +12,11 @@ from rsip.src.typings import TensorDict
 from rsip.src.utils.probabilistic import apply_with_prob
 from rsip.src.utils.pytorch import WeightedLossWrapper, binarize
 from rsip.src.utils.volumes import normalize_ct_intensities
-from rsip.src.data import IMG, TRUE_SEG_INDICES, PRED_SEG_INDICES, PRED_SEG_PROBS, LOSS, INPUT_SEG_INDICES
+from rsip.src.data import IMG, TRUE_SEG_INDICES, PRED_SEG_INDICES, PRED_SEG_PROBS, LOSS, INPUT_SEG_INDICES, SAMPLE_LABEL_WEIGHTS
 from rsip.src.utils.io import write_nifties
+from rsip.src.models.backbones.unext_archs import UNext, UNext_S
+from rsip.src.constants import NetType
+from rsip.src.config import AdditionalInputConfig
 
 
 
@@ -18,46 +24,54 @@ class SegmentationModule(LightningModule):
     def __init__(self,
                  lr: float,
                  num_output_channels: int,
-                 deep_supervision_weight_mode: Optional[Literal["same", "exp", "two"]],
+                 net_type: Union[NetType, str],
                  ignore_empty_channels: bool,
+                 deep_supervision_weight_mode: Optional[Literal["same", "exp", "two"]],
+                 net_kwargs: Optional[Dict[str, Any]] = None,
                  losses: Optional[Iterable[Tuple[float, torch.nn.Module]]] = None,
                  augmentations: Optional[Sequence[Tuple[float, Callable[[TensorDict], None]]]] = None,
                  using_input_seg: bool = False,
-                 **net_kwargs):
+                 additional_input_channels: Optional[Sequence[AdditionalInputConfig]] = None,
+                 smooth_gt_masks: bool = False):
         super().__init__()
         self.save_hyperparameters(ignore=['losses', 'augmentations'])
 
-        self._deep_supervision = (deep_supervision_weight_mode is not None)
-        num_blocks = len(net_kwargs['filters'])
-        self._net = DynUNet(spatial_dims=3,
-                            in_channels=(1 + using_input_seg),
-                            out_channels=num_output_channels,
-                            kernel_size=(3,) * (num_blocks),
-                            strides=(1,) + (2,) * (num_blocks - 1),
-                            upsample_kernel_size=(2,) * (num_blocks - 1),
-                            deep_supr_num=(num_blocks - 2 if self._deep_supervision else 1),
-                            deep_supervision=self._deep_supervision,
-                            dropout=0.0,  # We explicitly disable dropout because the monai implementation uses pixel-wise dropout (instead of channel-wise)
-                            **net_kwargs)
+        self._deep_supervision_weight_mode = deep_supervision_weight_mode
+        self._is_deep_supervision = self._deep_supervision_weight_mode is not None
 
+        self._lr = lr
+        self._num_output_channels = num_output_channels
+        self._using_input_seg = using_input_seg
+        self._smooth_gt_masks = smooth_gt_masks
+        additional_input_channels = tuple(additional_input_channels or ())
+        self._additional_input_processors = nn.ModuleList(
+            [AdditionalInputProcessor(cfg) for cfg in additional_input_channels]
+        )
+        
+        if self._smooth_gt_masks:
+            self._gaussian_filter = GaussianFilter(spatial_dims=3, sigma=1.0, truncated=2.0)
+        
+        self._augmentations: List[Tuple[float, Callable[[TensorDict], None]]] = [] if augmentations is None else list(augmentations)
+
+        self._net = self._build_network(net_type, net_kwargs)
         if losses is not None:
             losses = list(losses)
+
+        self._loss = None
+        self._weighted_loss: Optional[WeightedLossWrapper] = None
 
         if losses:
             #if ignore_empty_channels:
             #    losses = [(weight, IgnoreEmptyChannelsLossWrapper(loss)) for weight, loss in losses]
 
-            self._loss = WeightedLossWrapper(losses, ignore_empty_channels)
+            self._weighted_loss = WeightedLossWrapper(losses, ignore_empty_channels)
+            loss_module: nn.Module = self._weighted_loss
 
-            if self._deep_supervision:
-                self._loss = DeepSupervisionLoss(self._loss, deep_supervision_weight_mode)
-        else:
-            self._loss = None
+            if self._is_deep_supervision:
+                loss_module = DeepSupervisionLoss(loss_module, self._deep_supervision_weight_mode)
 
-        self._augmentations: List[Tuple[float, Callable[[TensorDict], None]]] = [] if augmentations is None else list(augmentations)
-        self._lr = lr
-        self._num_output_channels = num_output_channels
-        self._using_input_seg = using_input_seg
+            self._loss = loss_module
+
 
     def forward(self, inp: TensorDict) -> torch.Tensor:
         if self._using_input_seg:
@@ -70,10 +84,17 @@ class SegmentationModule(LightningModule):
             tensor = inp[IMG].clone()  # We clone because otherwise we get a normalized image in the lightning callback
 
         tensor = tensor.to(torch.float32)
+
+        self._run_pre_normalization_sanity_checks(inp, tensor)
+
         tensor[:, 0, ...] = normalize_ct_intensities(tensor[:, 0, ...])
 
+        if len(self._additional_input_processors) > 0:
+            extra_channels = [processor(tensor) for processor in self._additional_input_processors]
+            tensor = torch.cat([tensor] + extra_channels, dim=1)
+
         logits = self._net(tensor)
-        probs = torch.nn.functional.softmax(logits, dim=(1 if not self._deep_supervision else 2))
+        probs = torch.nn.functional.softmax(logits, dim=(1 if not self._is_deep_supervision else 2))
 
         return probs
 
@@ -127,18 +148,164 @@ class SegmentationModule(LightningModule):
 
                 
 
+        # Update sample-wise class weights if configured
+        if self._weighted_loss is not None:
+            self._weighted_loss.set_sample_label_weights(batch.get(SAMPLE_LABEL_WEIGHTS))
+
         # Network forward
         y_pred = self(batch)
 
         # Loss computation
-        if self.training and self._deep_supervision:
+        if self.training and self._is_deep_supervision:
             y_pred_for_loss = torch.unbind(y_pred, dim=1)
             y_pred = y_pred[:, 0, ...]  # The first output is the main head, followed by the deep-supervision heads
         else:
             y_pred_for_loss = y_pred
 
-        y_true = one_hot(batch[TRUE_SEG_INDICES], self._num_output_channels)
+        y_true = one_hot(batch[TRUE_SEG_INDICES], self._num_output_channels).to(y_pred.dtype)
+        if self._smooth_gt_masks:
+            y_true = self._smooth_gt_for_loss(y_true)
+
         loss = self._loss(y_pred_for_loss, y_true)
 
         # Pack results in a dict
         return {LOSS: loss, PRED_SEG_PROBS: y_pred, PRED_SEG_INDICES: torch.argmax(y_pred, dim=1, keepdim=True)}
+
+    def _build_network(self, net_type: Union[NetType, str], net_kwargs: Optional[Dict[str, Any]]) -> torch.nn.Module:
+        """Instantiate the requested network using a normalized NetType enum."""
+        net_kwargs = dict(net_kwargs or {})  # copy to avoid mutating caller config
+        in_channels = 1 + int(self._using_input_seg) + self._count_additional_channels()
+
+        if isinstance(net_type, NetType):
+            net_type_enum = net_type
+        else:
+            try:
+                net_type_enum = NetType(net_type.lower())
+            except ValueError as exc:
+                valid = ', '.join(nt.value for nt in NetType)
+                raise ValueError(f'Unsupported net_type "{net_type}". Expected one of: {valid}.') from exc
+
+        if net_type_enum is NetType.MED_NEXT:
+            net_kwargs.setdefault('spatial_dims', 3)
+            net_kwargs['in_channels'] = in_channels
+            net_kwargs['out_channels'] = self._num_output_channels
+            net_kwargs.setdefault('deep_supervision', self._is_deep_supervision)
+            return MedNeXt(**net_kwargs)
+
+        if net_type_enum is NetType.DYN_UNET:
+            if 'filters' not in net_kwargs:
+                raise ValueError('DynUNet configuration requires "filters" inside net.kwargs.')
+            num_blocks = len(net_kwargs['filters'])
+            return DynUNet(spatial_dims=net_kwargs.get('spatial_dims', 3),
+                           in_channels=in_channels,
+                           out_channels=self._num_output_channels,
+                           kernel_size=net_kwargs.get('kernel_size', (3,) * num_blocks),
+                           strides=net_kwargs.get('strides', (1,) + (2,) * (num_blocks - 1)),
+                           upsample_kernel_size=net_kwargs.get('upsample_kernel_size', (2,) * (num_blocks - 1)),
+                           deep_supr_num=net_kwargs.get('deep_supr_num', (num_blocks - 2 if self._is_deep_supervision else 1)),
+                           deep_supervision=self._is_deep_supervision,
+                           dropout=net_kwargs.get('dropout', 0.0),
+                           **net_kwargs)
+
+        if net_type_enum in (NetType.UNEXT, NetType.UNEXT_SMALL):
+            backbone_cls = UNext if net_type_enum is NetType.UNEXT else UNext_S
+            net_kwargs['input_channels'] = in_channels
+            net_kwargs['num_classes'] = self._num_output_channels
+            return backbone_cls(**net_kwargs)
+
+        raise ValueError(f'Unsupported net_type "{net_type_enum}"')
+
+
+    def _run_pre_normalization_sanity_checks(self, batch: TensorDict, tensor: torch.Tensor) -> None:
+        if tensor.ndim < 2 or tensor.shape[1] == 0:
+            raise ValueError('SegmentationModule expected at least one channel before normalization but received tensor with shape '
+                             f'{tuple(tensor.shape)}')
+
+        ct_channel = tensor[:, 0, ...].detach()
+        labels_present = TRUE_SEG_INDICES in batch
+        filenames = batch.get('filename') if hasattr(batch, 'get') else None
+        expected_labels = tuple(range(self._num_output_channels))
+
+        for sample_idx in range(ct_channel.shape[0]):
+            sample_name = self._resolve_sample_name(filenames, sample_idx)
+            sample_ct = ct_channel[sample_idx]
+            hu_min = float(sample_ct.min())
+            hu_max = float(sample_ct.max())
+            if hu_min < -1500 or hu_max > 10000:
+                print(f'[SegmentationModule] HU range issue for {sample_name}: min={hu_min:.1f}, max={hu_max:.1f}')
+
+            unique_value_count = torch.unique(sample_ct).numel()
+            if unique_value_count <= 1000:
+                print(f'[SegmentationModule] HU quantization suspected for {sample_name}: unique_values={int(unique_value_count)}')
+
+            if labels_present:
+                label_tensor = batch[TRUE_SEG_INDICES][sample_idx].detach()
+                unique_labels = set(torch.unique(label_tensor).tolist())
+                missing = [label for label in expected_labels if label not in unique_labels]
+                if missing:
+                    print(f'[SegmentationModule] Missing labels for {sample_name}: missing={missing}, present={sorted(unique_labels)}')
+
+    @staticmethod
+    def _resolve_sample_name(filenames: Optional[Sequence[Any]], index: int) -> str:
+        if not filenames:
+            return f'sample_{index}'
+
+        try:
+            candidate = filenames[index]
+        except Exception:
+            return f'sample_{index}'
+
+        if isinstance(candidate, (list, tuple)) and candidate:
+            candidate = candidate[0]
+
+        return str(candidate)
+
+
+
+    def _count_additional_channels(self) -> int:
+        return sum(proc.channel_count for proc in self._additional_input_processors)
+    
+
+    def _smooth_gt_for_loss(self, y_true: torch.Tensor) -> torch.Tensor:
+        """Apply mild 3D Gaussian smoothing to stabilize the loss signal.
+        
+        Uses GaussianFilter with per-channel processing to prevent mixing between labels,
+        and applies maximum to ensure smoothed values never decrease below original.
+        """
+        if y_true.ndim != 5:
+            return y_true
+
+        # Apply Gaussian smoothing per channel (prevents mixing between labels)
+        num_channels = y_true.shape[1]
+        smoothed = torch.cat([
+            self._gaussian_filter(y_true[:, i:i+1, ...])
+            for i in range(num_channels)
+        ], dim=1)
+
+        # Ensure smoothed values never go below original (one-way dilation)
+        return torch.maximum(smoothed, y_true)
+
+
+class AdditionalInputProcessor(nn.Module):
+    def __init__(self, cfg: AdditionalInputConfig):
+        super().__init__()
+        self._cfg = cfg
+        self._channel_count = cfg.channel_count()
+
+        if getattr(cfg, 'preprocess_with_conv', False):
+            self._processing_block = nn.Sequential(
+                nn.Conv3d(self._channel_count, self._channel_count, kernel_size=3, padding=1),
+                nn.ReLU(inplace=True),
+                nn.Conv3d(self._channel_count, self._channel_count, kernel_size=3, padding=1),
+                nn.ReLU(inplace=True),
+            )
+        else:
+            self._processing_block = nn.Identity()
+
+    @property
+    def channel_count(self) -> int:
+        return self._channel_count
+
+    def forward(self, tensor: torch.Tensor) -> torch.Tensor:
+        channels = self._cfg.build(tensor)
+        return self._processing_block(channels)

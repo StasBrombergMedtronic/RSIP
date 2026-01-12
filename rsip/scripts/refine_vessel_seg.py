@@ -1,8 +1,8 @@
 import numpy as np
-from rsip.src.centerlines import LungPathsFinder
+from rsip.src.centerlines.centerlines import LungPathsFinder
 from rsip.src.utils.io import load_nifti_np, save_nifti_np
 import scipy.ndimage as ndi
-from vesselness_torch import frangi_multiscale_np_wrapper
+from rsip.src.utils.pytorch.vesselness_torch import frangi_multiscale_np_wrapper
 from scipy.ndimage import grey_dilation, grey_erosion
 from skimage.filters import threshold_otsu
 from pathlib import Path

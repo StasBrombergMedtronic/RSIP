@@ -1,0 +1,534 @@
+from __future__ import annotations
+
+from typing import Optional, Tuple
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+import cupy as cp
+from scipy.spatial import ConvexHull, Delaunay
+import scipy.ndimage as ndi
+
+from cupyx.scipy import ndimage as cndi
+from scipy.ndimage import generate_binary_structure
+
+
+def spacing_from_affine(affine: Optional[torch.Tensor | np.ndarray]) -> Tuple[float, float, float]:
+    """Extract voxel spacing (z, y, x) from a 4x4 affine."""
+    if affine is None:
+        return (1.0, 1.0, 1.0)
+
+    if isinstance(affine, torch.Tensor):
+        affine_np = affine.detach().cpu().numpy()
+    else:
+        affine_np = np.asarray(affine)
+
+    if affine_np.shape[0] < 3 or affine_np.shape[1] < 3:
+        return (1.0, 1.0, 1.0)
+
+    voxel_vectors = affine_np[:3, :3]
+    spacing_xyz = np.linalg.norm(voxel_vectors, axis=0)
+    spacing = tuple(float(spacing_xyz[i]) for i in range(3))
+    return spacing
+
+
+def convex_hull_3d(mask: np.ndarray) -> np.ndarray:
+    """Compute the convex hull of a 3D binary mask."""
+    input_is_cupy = isinstance(mask, cp.ndarray)
+    mask_np = cp.asnumpy(mask) if input_is_cupy else np.asarray(mask)
+    assert mask_np.ndim == 3, "Input mask must be a 3D array"
+
+    points = np.argwhere(mask_np)
+    if len(points) < 4:
+        return cp.asarray(mask_np) if input_is_cupy else mask_np.copy()
+
+    hull = ConvexHull(points)
+    delaunay = Delaunay(points[hull.vertices])
+    grid = np.indices(mask_np.shape).reshape(3, -1).T
+    inside = delaunay.find_simplex(grid) >= 0
+    hull_mask = inside.reshape(mask_np.shape)
+    if input_is_cupy:
+        return cp.asarray(hull_mask)
+    return hull_mask
+
+
+def to_one_hot(pred_arr: np.ndarray, num_labels: int) -> np.ndarray:
+    """Create label-wise masks using CuPy."""
+    one_hot = cp.zeros((num_labels, *pred_arr.shape), dtype=cp.uint8)
+    for label_idx in range(num_labels):
+        one_hot[label_idx] = (pred_arr == label_idx).astype(cp.uint8)
+    return one_hot
+
+
+def remove_small_ccs_cp(
+        mask: cp.ndarray,
+        min_voxels: int = 0,
+        max_voxels: float = np.inf,
+        connectivity: int = 1) -> cp.ndarray:
+    """Keep only connected components within a given volume (voxel count) range."""
+    mask_arr = cp.asarray(mask).astype(bool)
+    structure = cp.asarray(generate_binary_structure(mask_arr.ndim, connectivity))
+    labeled, _ = cndi.label(mask_arr, structure=structure)
+    max_label = int(cp.max(labeled).get())
+    if max_label == 0:
+        return cp.zeros_like(mask_arr, dtype=bool)
+
+    counts = cp.bincount(labeled.ravel().astype(cp.int32, copy=False))
+    keep_labels = cp.where((counts >= min_voxels) & (counts <= max_voxels))[0]
+    keep_labels = keep_labels[keep_labels != 0]
+    if keep_labels.size == 0:
+        return cp.zeros_like(mask_arr, dtype=bool)
+
+    filtered = cp.isin(labeled, keep_labels)
+    return filtered
+
+def remove_small_cc(seg: np.ndarray, min_size: int = 100, labeled_volume: np.ndarray | None = None) -> np.ndarray:
+    """
+    Remove small connected components from a segmentation volume.
+
+    Parameters:
+        seg (np.ndarray): Input segmentation array.
+        labeled_volume (np.ndarray | None, optional): Precomputed labeled volume. If provided,
+                                                      it is used to avoid recomputing labels.
+
+    Returns:
+        np.ndarray: Segmentation array with small connected components removed.
+    """
+
+    if labeled_volume is None:
+        labeled_volume, _ = ndi.label(seg, np.ones((3, 3, 3)))
+
+
+    # Get bounding boxes of connected components
+    slices = ndi.find_objects(labeled_volume)
+
+    # Initialize output array
+    output = np.zeros_like(seg)
+
+    # Iterate over connected components
+    for i, sl in enumerate(slices, start=1):
+        if sl is not None:
+            # Extract sub-volume of the component
+            component = (labeled_volume[sl] == i)
+            # If component touches the mask and is larger than min_size, retain it
+            if np.sum(component) >= min_size:
+                output[sl][component] = 1
+
+    return output
+
+
+# =============================================================================
+# Morphological Operations - PyTorch (3D)
+# =============================================================================
+
+def binary_dilation_torch(mask: torch.Tensor, radius: int) -> torch.Tensor:
+    """
+    Dilate a 3D binary mask by ``radius`` voxels using a cubic structuring element.
+    
+    Uses PyTorch conv3d for GPU acceleration.
+    
+    Args:
+        mask: Binary mask tensor (any shape with at least 3 spatial dimensions)
+        radius: Dilation radius in voxels
+        
+    Returns:
+        Dilated mask with same dtype as input
+    """
+    if radius <= 0:
+        return mask
+
+    mask_float = mask.to(dtype=torch.float32)
+    mask_5d = mask_float
+    added_dims = 0
+    while mask_5d.ndim < 5:
+        mask_5d = mask_5d.unsqueeze(0)
+        added_dims += 1
+
+    kernel_size = 2 * radius + 1
+    channels = mask_5d.shape[1]
+    kernel = torch.ones((channels, 1, kernel_size, kernel_size, kernel_size), device=mask_5d.device)
+    dilated = F.conv3d(mask_5d, kernel, padding=radius, groups=channels) > 0
+
+    while added_dims:
+        dilated = dilated.squeeze(0)
+        added_dims -= 1
+
+    return dilated.to(dtype=mask.dtype)
+
+
+def binary_erosion_torch(mask: torch.Tensor, radius: int) -> torch.Tensor:
+    """
+    Erode a 3D binary mask by ``radius`` voxels using a cubic structuring element.
+    
+    Uses PyTorch conv3d for GPU acceleration.
+    
+    Args:
+        mask: Binary mask tensor (any shape with at least 3 spatial dimensions)
+        radius: Erosion radius in voxels
+        
+    Returns:
+        Eroded mask with same dtype as input
+    """
+    if radius <= 0:
+        return mask
+
+    mask_float = mask.to(dtype=torch.float32)
+    mask_5d = mask_float
+    added_dims = 0
+    while mask_5d.ndim < 5:
+        mask_5d = mask_5d.unsqueeze(0)
+        added_dims += 1
+
+    kernel_size = 2 * radius + 1
+    channels = mask_5d.shape[1]
+    kernel = torch.ones((channels, 1, kernel_size, kernel_size, kernel_size), device=mask_5d.device)
+    
+    # Erosion: convolution must equal the kernel sum for all ones
+    conv_result = F.conv3d(mask_5d, kernel, padding=radius, groups=channels)
+    kernel_sum = kernel_size ** 3
+    eroded = (conv_result == kernel_sum)
+
+    while added_dims:
+        eroded = eroded.squeeze(0)
+        added_dims -= 1
+
+    return eroded.to(dtype=mask.dtype)
+
+
+def erode_mask_mm(mask: torch.Tensor, affine: torch.Tensor, size_mm: float) -> torch.Tensor:
+    """
+    Erode a mask by a physical distance in millimeters.
+    
+    Automatically computes the erosion kernel size based on voxel spacing.
+    
+    Args:
+        mask: Binary mask tensor (C, D, H, W)
+        affine: 4x4 affine transformation matrix
+        size_mm: Erosion size in millimeters
+        
+    Returns:
+        Eroded mask
+    """
+    spacing = spacing_from_affine(affine)
+    spacing_tensor = torch.tensor(spacing, device=affine.device, dtype=torch.float32)
+    filter_size = torch.div(size_mm, spacing_tensor).int()
+    filter_size = filter_size // 2 * 2 + 1  # Nearest odd
+
+    mask = mask.bool()
+    in_channels = mask.size(0)
+
+    # Create a kernel for the erosion operation
+    kernel = torch.ones(1, in_channels, *filter_size, dtype=torch.bool, device=mask.device)
+
+    # Perform binary erosion using convolution
+    conv_result = F.conv3d(mask.unsqueeze(0).float(), kernel.float(), padding='same')
+
+    # Apply erosion: Set values to 1 where the convolution result equals the number of elements in the kernel
+    mask = (conv_result == (kernel.numel() // in_channels)).float().squeeze(0)
+
+    return mask
+
+
+# =============================================================================
+# Morphological Operations - PyTorch (2D slice-wise)
+# =============================================================================
+
+def binary_dilation_torch_2d(mask: torch.Tensor, kernel: torch.Tensor) -> torch.Tensor:
+    """
+    Apply 2D binary dilation using convolution.
+    
+    Args:
+        mask: Binary mask (2D or 3D with slices)
+        kernel: 2D structuring element
+        
+    Returns:
+        Dilated mask
+    """
+    return _binary_morphology_2d(mask, kernel, threshold=1.0)
+
+
+def binary_erosion_torch_2d(mask: torch.Tensor, kernel: torch.Tensor) -> torch.Tensor:
+    """
+    Apply 2D binary erosion using convolution.
+    
+    Args:
+        mask: Binary mask (2D or 3D with slices)
+        kernel: 2D structuring element
+        
+    Returns:
+        Eroded mask
+    """
+    return _binary_morphology_2d(mask, kernel, threshold=None)
+
+
+def _binary_morphology_2d(mask: torch.Tensor, kernel: torch.Tensor, threshold: Optional[float]) -> torch.Tensor:
+    """
+    Shared conv-based implementation for 2D binary dilation/erosion.
+    
+    Args:
+        mask: Binary mask
+        kernel: 2D structuring element
+        threshold: If 1.0, performs dilation; if None, performs erosion
+        
+    Returns:
+        Processed mask
+    """
+    needs_batch = mask.dim() == 2
+    work = mask.unsqueeze(0) if needs_batch else mask
+    work = work.unsqueeze(1).float()
+    kernel_t = kernel.to(work.device).unsqueeze(0).unsqueeze(0)
+    pad_y = kernel_t.shape[-2] // 2
+    pad_x = kernel_t.shape[-1] // 2
+    response = F.conv2d(work, kernel_t, padding=(pad_y, pad_x))
+
+    thresh = kernel_t.sum() if threshold is None else torch.as_tensor(
+        threshold, device=work.device, dtype=work.dtype
+    )
+    result = (response >= thresh).squeeze(1)
+    if needs_batch:
+        result = result.squeeze(0)
+    return result.bool()
+
+
+def morphological_closing_2d(mask: torch.Tensor, kernel: torch.Tensor) -> torch.Tensor:
+    """
+    Apply 2D morphological closing (dilation followed by erosion).
+    
+    Commonly used for filling small holes and smoothing object boundaries
+    in slice-wise operations.
+    
+    Args:
+        mask: Binary mask (2D or 3D with slices)
+        kernel: 2D structuring element
+        
+    Returns:
+        Closed mask
+    """
+    # Helper functions for padding/cropping (defined inline to keep self-contained)
+    def _pad_hw(m: torch.Tensor, pad_y: int, pad_x: int) -> torch.Tensor:
+        if m.dim() == 2:
+            return F.pad(m, (pad_x, pad_x, pad_y, pad_y), mode='constant', value=False)
+        else:  # 3D: (D, H, W)
+            return F.pad(m, (pad_x, pad_x, pad_y, pad_y, 0, 0), mode='constant', value=False)
+    
+    def _crop_hw(m: torch.Tensor, pad_y: int, pad_x: int) -> torch.Tensor:
+        if m.dim() == 2:
+            return m[pad_y:-pad_y, pad_x:-pad_x]
+        else:  # 3D: (D, H, W)
+            return m[:, pad_y:-pad_y, pad_x:-pad_x]
+    
+    pad_y = kernel.shape[-2] // 2
+    pad_x = kernel.shape[-1] // 2
+    padded = _pad_hw(mask, pad_y, pad_x)
+    dilated = binary_dilation_torch_2d(padded, kernel)
+    eroded = binary_erosion_torch_2d(dilated, kernel)
+    return _crop_hw(eroded, pad_y, pad_x)
+
+
+# =============================================================================
+# Morphological Operations - NumPy/SciPy
+# =============================================================================
+
+def binary_dilation_np(mask: np.ndarray, iterations: int = 1, structure: Optional[np.ndarray] = None) -> np.ndarray:
+    """
+    Dilate a binary mask using scipy.ndimage.
+    
+    Args:
+        mask: Binary mask array
+        iterations: Number of dilation iterations
+        structure: Structuring element (default: 3x3x3 cube for 3D, cross for 2D)
+        
+    Returns:
+        Dilated mask
+    """
+    if structure is None:
+        structure = generate_binary_structure(mask.ndim, 1)
+    return ndi.binary_dilation(mask, structure=structure, iterations=iterations)
+
+
+def binary_erosion_np(mask: np.ndarray, iterations: int = 1, structure: Optional[np.ndarray] = None) -> np.ndarray:
+    """
+    Erode a binary mask using scipy.ndimage.
+    
+    Args:
+        mask: Binary mask array
+        iterations: Number of erosion iterations
+        structure: Structuring element (default: 3x3x3 cube for 3D, cross for 2D)
+        
+    Returns:
+        Eroded mask
+    """
+    if structure is None:
+        structure = generate_binary_structure(mask.ndim, 1)
+    return ndi.binary_erosion(mask, structure=structure, iterations=iterations)
+
+
+def binary_closing_np(mask: np.ndarray, structure: np.ndarray, iterations: int = 1) -> np.ndarray:
+    """
+    Apply binary closing (dilation followed by erosion) using scipy.ndimage.
+    
+    Args:
+        mask: Binary mask array
+        structure: Structuring element
+        iterations: Number of closing iterations
+        
+    Returns:
+        Closed mask
+    """
+    return ndi.binary_closing(mask, structure=structure, iterations=iterations)
+
+
+def _create_spherical_structuring_element(radius: int) -> np.ndarray:
+    """
+    Create a spherical structuring element.
+    
+    Args:
+        radius: Radius of the sphere
+        
+    Returns:
+        3D binary array representing a sphere
+    """
+    size = 2 * radius + 1
+    center = radius
+    z, y, x = np.ogrid[:size, :size, :size]
+    distance = np.sqrt((z - center)**2 + (y - center)**2 + (x - center)**2)
+    sphere = distance <= radius
+    return sphere.astype(np.bool_)
+
+
+def binary_closing_sphere_np(mask: np.ndarray, radius: int, iterations: int = 1) -> np.ndarray:
+    """
+    Apply binary closing with a spherical structuring element.
+    
+    Args:
+        mask: Binary mask array
+        radius: Radius of the spherical structuring element
+        iterations: Number of closing iterations
+        
+    Returns:
+        Closed mask
+    """
+    structure = _create_spherical_structuring_element(radius)
+    return binary_closing_np(mask, structure=structure, iterations=iterations)
+
+
+# =============================================================================
+# Morphological Operations - CuPy (GPU-accelerated)
+# =============================================================================
+
+def binary_closing_cupy_with_structure(volume: np.ndarray, structure: cp.ndarray | np.ndarray) -> np.ndarray:
+    """
+    Fast GPU-accelerated binary closing using CuPy with a custom structure.
+    
+    Args:
+        volume: Binary volume (numpy or cupy array)
+        structure: Structuring element (cupy or numpy array)
+        
+    Returns:
+        Closed volume as numpy array
+    """
+    volume_gpu = cp.asarray(volume, dtype=cp.bool_)
+    structure_gpu = cp.asarray(structure, dtype=cp.bool_)
+    closed_gpu = cndi.binary_closing(volume_gpu, structure=structure_gpu, border_value=0)
+    closed = cp.asnumpy(closed_gpu)
+    return closed.astype(np.uint8)
+
+
+def _create_spherical_structuring_element_cupy(radius: int) -> cp.ndarray:
+    """
+    Create a spherical structuring element using CuPy.
+    
+    Args:
+        radius: Radius of the sphere
+        
+    Returns:
+        3D binary CuPy array representing a sphere
+    """
+    size = 2 * radius + 1
+    center = radius
+    z, y, x = cp.ogrid[:size, :size, :size]
+    distance = cp.sqrt((z - center)**2 + (y - center)**2 + (x - center)**2)
+    sphere = distance <= radius
+    return sphere.astype(cp.bool_)
+
+
+def binary_closing_sphere_cupy(volume: np.ndarray, radius: int) -> np.ndarray:
+    """
+    Fast GPU-accelerated binary closing with a spherical structuring element.
+    
+    Args:
+        volume: Binary volume (numpy or cupy array)
+        radius: Radius of the spherical structuring element
+        
+    Returns:
+        Closed volume as numpy array
+    """
+    structure = _create_spherical_structuring_element_cupy(radius)
+    return binary_closing_cupy_with_structure(volume, structure)
+
+
+
+def binary_closing_cupy(volume: np.ndarray, size: int = 9) -> np.ndarray:
+    """
+    Fast GPU-accelerated binary closing using CuPy.
+    
+    Args:
+        volume: Binary volume (numpy or cupy array)
+        size: Size of cubic structuring element
+        
+    Returns:
+        Closed volume as numpy array
+    """
+    volume_gpu = cp.asarray(volume, dtype=cp.bool_)
+    structure = cp.ones((size, size, size), dtype=cp.bool_)
+    closed_gpu = cndi.binary_closing(volume_gpu, structure=structure, border_value=0)
+    closed = cp.asnumpy(closed_gpu)
+    return closed.astype(np.uint8)
+
+
+def binary_fill_holes_cupy(volume: np.ndarray, structure: Optional[cp.ndarray | np.ndarray] = None) -> np.ndarray:
+    """
+    Fast GPU-accelerated hole filling using CuPy.
+    
+    Fills holes in a binary volume using binary_fill_holes from cupyx.scipy.ndimage.
+    
+    Args:
+        volume: Binary volume (numpy or cupy array)
+        structure: Structuring element (optional, default: 3x3x3 connectivity)
+        
+    Returns:
+        Volume with holes filled as numpy array
+    """
+    volume_gpu = cp.asarray(volume, dtype=cp.bool_)
+    
+    if structure is not None:
+        structure_gpu = cp.asarray(structure, dtype=cp.bool_)
+        filled_gpu = cndi.binary_fill_holes(volume_gpu, structure=structure_gpu)
+    else:
+        filled_gpu = cndi.binary_fill_holes(volume_gpu)
+    
+    filled = cp.asnumpy(filled_gpu)
+    return filled.astype(np.uint8)
+
+
+def gray_dilation_cupy(volume: np.ndarray, size: int) -> np.ndarray:
+    """
+    Fast GPU-accelerated grayscale dilation using CuPy.
+    
+    Args:
+        volume: Input volume (numpy or cupy array)
+        size: Size of cubic structuring element
+        
+    Returns:
+        Dilated volume as numpy array
+    """
+    volume_gpu = cp.asarray(volume)
+    structure = cp.ones((size, size, size))
+    dilated_gpu = cndi.grey_dilation(volume_gpu, footprint=structure, mode='nearest')
+    dilated = cp.asnumpy(dilated_gpu)
+    return dilated.astype(volume.dtype)
+
+
+# Legacy aliases for backward compatibility
+fast_binary_closing_gpu = binary_closing_cupy
+fast_gray_dilation = gray_dilation_cupy

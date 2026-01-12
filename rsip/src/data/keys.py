@@ -8,6 +8,7 @@ PRED_SEG_INDICES = 'pred-seg-indices'
 LOSS = 'loss'
 AFFINE = 'affine'
 LUNGS_SEG_INDICES = 'lungs-seg-indices'
+SAMPLE_LABEL_WEIGHTS = 'sample-label-weights'
 
 RAW_CENTERLINES = 'raw-centerlines'
 SMOOTH_CENTERLINES = 'smooth-centerlines'

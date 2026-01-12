@@ -14,6 +14,10 @@ class DataManager:
     def dst_directories(self) -> List[str]:
         return self._dst_path_struct.directories[0]
 
+    @property
+    def src_directories(self) -> List[str]:
+        return self._src_path_struct.directories[0]
+
     def add_src(self, directories, patterns, parameters=None) -> Self:
         self._src_path_struct.add(directories, patterns, parameters)
 

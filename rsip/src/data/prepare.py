@@ -1,4 +1,4 @@
-from typing import Dict, Mapping, Tuple, Optional, Callable, Hashable, List, Any
+from typing import Dict, Mapping, Tuple, Optional, Callable, Hashable, List, Any, Sequence
 import logging
 from itertools import repeat
 from copy import deepcopy
@@ -14,8 +14,10 @@ from monai.transforms.utils import allow_missing_keys_mode
 from monai.transforms import Compose, Orientationd, Spacingd, SpatialCropd, InvertibleTransform, SpatialPadd, Identityd
 
 from rsip.src.typings import TensorDict
-from rsip.src.utils.io import read_scans, write_nifties
+from rsip.src.utils.io import read_scans, write_nifties, read_nifti, write_nifti
 from rsip.src.utils.geometry import sample_points_on_segmentation, roi_centers
+from rsip.src.utils.volumes.label_filtering import filter_vessels_outside_pleura
+from rsip.src.utils.config_base import DynamicFunction
 
 from .keys import IMG, TRUE_SEG_INDICES, AFFINE, INPUT_SEG_INDICES
 from .patterns import AUG, CENTER
@@ -32,6 +34,12 @@ IMG_AND_SEGS = [IMG, *SEGS]
 
 
 def create_sample_w_all_input_segs(sample: Mapping[str, StrPath], true_seg_filenames: List[StrPath]) -> Mapping[str, StrPath]:
+    """Return a copy of ``sample`` that includes each ground-truth segmentation keyed by filename.
+
+    MONAI's transforms expect every tensor that should undergo the same spatial operations to reside in the
+    same dictionary. During preparation we therefore duplicate every segmentation path so it can be read
+    alongside the CT volume and later remapped to a single label volume.
+    """
     sample_w_all_input_segs = deepcopy(sample)
     for true_seg_fname in true_seg_filenames:
         sample_w_all_input_segs[Path(true_seg_fname).name] = true_seg_fname
@@ -39,13 +47,117 @@ def create_sample_w_all_input_segs(sample: Mapping[str, StrPath], true_seg_filen
     return sample_w_all_input_segs
 
 def seg_fnames_to_seg_tensor(true_seg_filenames: List[StrPath], sample_w_all_input_segs: Mapping[str,Any]) -> torch.Tensor:
+    """Convert the per-structure segmentation volumes into a single multi-class tensor."""
     seg_tensor = torch.zeros_like(sample_w_all_input_segs[IMG], dtype=torch.int16)
     for i,true_seg_fname in enumerate(true_seg_filenames):
         seg_tensor[sample_w_all_input_segs[Path(true_seg_fname).name]>0] = (i+1)
     return seg_tensor
 
 
+def apply_lesions_rule(true_seg_filenames: List[StrPath],
+                       segmentation_fnames: Sequence[str],
+                       lesions_rule: Optional[DynamicFunction[[Path, List[Path]], None]]) -> None:
+    """Apply the configured lesions rule on top of raw lesion annotations.
+
+    Args:
+        true_seg_filenames: Absolute paths to the case segmentations, ordered exactly
+            like ``segmentation_fnames`` from the configuration file.
+        segmentation_fnames: File-name templates declared in the configuration. The
+            first entry containing the substring "lesion" determines which target
+            segmentation will receive the consensus mask.
+        lesions_rule: Tuple describing the callable performing lesion aggregation.
+            This follows the dynamic function convention `[module, name, kwargs]`.
+            If falsy, the function simply returns.
+    """
+
+    if not lesions_rule:
+        return
+
+    try:
+        lesion_target_index = next(i for i, name in enumerate(segmentation_fnames) if 'lesion' in name.lower())
+    except StopIteration:
+        logging.warning('Lesions rule requested but no lesion entry found in segmentation_fnames, skipping lesions consensus.')
+        return
+
+    if lesion_target_index >= len(true_seg_filenames):
+        logging.warning('Lesions rule requested but true_seg_filenames lacks the configured lesion target, skipping lesions consensus.')
+        return
+
+    target_path = Path(true_seg_filenames[lesion_target_index])
+    target_dir = target_path.parent
+    lesion_sources = sorted(
+        path for path in target_dir.iterdir()
+        if path.is_file()
+        and 'lesions' in path.name.lower()
+        and path.name.lower() != target_path.name.lower()
+        and _is_nifti_file(path)
+    )
+
+    if not lesion_sources:
+        return
+
+    _, lesions_rule_fn, _ = lesions_rule
+
+    try:
+        lesions_rule_fn(target_path, lesion_sources)
+    except Exception as exc:
+        func_name = getattr(getattr(lesions_rule_fn, 'func', lesions_rule_fn), '__name__', str(lesions_rule_fn))
+        logging.warning(f'Failed applying lesions rule "{func_name}" for {target_path}: {exc}')
+
+
+def _is_nifti_file(path: Path) -> bool:
+    name = path.name.lower()
+    return name.endswith('.nii') or name.endswith('.nii.gz')
+
+
+def _process_lesion_sources(target_path: Path, lesion_sources: List[Path]) -> None:
+    """Read lesion source files, validate them and compute vote counts."""
+    volumes: List[torch.Tensor] = []
+    affines: List[torch.Tensor] = []
+
+    for source in lesion_sources:
+        volume, affine = read_nifti(source)
+        volumes.append(volume)
+        affines.append(affine)
+
+    if not volumes:
+        return
+
+    base_shape = volumes[0].shape
+    if any(volume.shape != base_shape for volume in volumes[1:]):
+        logging.warning(f'Lesion files {lesion_sources} have mismatched shapes, skipping consensus for {target_path}.')
+        return
+
+    base_affine = affines[0]
+    if any(not torch.allclose(base_affine, affine) for affine in affines[1:]):
+        logging.warning(f'Lesion files {lesion_sources} have mismatched affines, skipping consensus for {target_path}.')
+        return
+
+    votes = torch.stack([(volume > 0).to(torch.int16) for volume in volumes], dim=0).sum(dim=0)
+    return volumes, base_affine, votes
+
+
+def write_majority_consensus(target_path: Path, lesion_sources: List[Path]) -> None:
+    """Compute and write the majority-vote consensus segmentation from lesion source files."""
+    volumes , base_affine , votes = _process_lesion_sources(target_path, lesion_sources)
+    
+    threshold = len(volumes) // 2 + 1
+    consensus = (votes >= threshold).to(torch.int16)
+
+    write_nifti(target_path, consensus, base_affine)
+
+def write_full_consensus(target_path: Path, lesion_sources: List[Path]) -> None:
+    """ Compute and write the full consensus segmentation from lesion source files."""
+    volumes , base_affine , votes = _process_lesion_sources(target_path, lesion_sources)
+    
+    threshold = len(volumes)
+    consensus = (votes >= threshold).to(torch.int16)
+
+    write_nifti(target_path, consensus, base_affine)
+
+
 def normalize_orientation(sample: TensorDict, orientation: str) -> Tuple[TensorDict, Callable[[torch.Tensor], torch.Tensor]]:
+    """Reorient the sample to the requested axis order and return an inverter for later use."""
     sample = _volumes_and_affine_to_metatensors(sample, affine_key=AFFINE)
     transform = Orientationd(IMG_AND_SEGS, orientation, allow_missing_keys=True)
     sample = transform(sample)
@@ -56,6 +168,7 @@ def normalize_orientation(sample: TensorDict, orientation: str) -> Tuple[TensorD
 
 
 def normalize_spacing(sample: TensorDict, spacing: Optional[Tuple[float, float, float]]) -> Tuple[TensorDict, Callable[[torch.Tensor], torch.Tensor]]:
+    """Resample the sample to ``spacing`` (if provided) and return an inverter for later use."""
     sample = _volumes_and_affine_to_metatensors(sample, affine_key=AFFINE)
 
     if spacing:
@@ -76,11 +189,18 @@ def prepare_case(sample: Mapping[str, StrPath],
                  spacing: Optional[Tuple[float, float, float]],
                  patch_size: Tuple[int, int, int],
                  segmentation_fnames: List[str],
+                 lesions_rule: Optional[DynamicFunction[[Path, List[Path]], None]],
+                 min_voxel_count: int,
                  num_patches_per_label: Optional[Mapping[int, int]],
                  num_bg_patches: Optional[int],
                  patch_overlap: Optional[int],
                  num_offline_augs: int,
                  minimal_segmentation_percentage_in_patch: float) -> None:
+    """Prepare a single CT + segmentation sample into normalized, patchable tensors.
+
+    The function reads every raw volume, applies spacing/orientation normalization, samples patch centers,
+    and writes the resulting patches to disk.
+    """
     SLIDING_WINDOW = 'sliding-window'
     ON_SEGMENTATION = 'on-segmentation'
     ON_BG = 'on-bg'
@@ -91,6 +211,7 @@ def prepare_case(sample: Mapping[str, StrPath],
     # Load and preprocess raw image and segmentation volumes
     ct_filename = sample[IMG]
     true_seg_filenames = sample[TRUE_SEG_INDICES]
+    apply_lesions_rule(true_seg_filenames, segmentation_fnames, lesions_rule)
     # sample_w_all_input_segs = deepcopy(sample)
     # for true_seg_fname in true_seg_filenames:
     #     sample_w_all_input_segs[Path(true_seg_fname).name] = true_seg_fname
@@ -114,6 +235,7 @@ def prepare_case(sample: Mapping[str, StrPath],
 
     sample, _ = normalize_spacing(sample, spacing)
     sample, _ = normalize_orientation(sample, orientation)
+    sample[TRUE_SEG_INDICES] = filter_vessels_outside_pleura(sample[TRUE_SEG_INDICES], segmentation_fnames)
 
     # TODO remove this after label mapper has been created
     if sample[TRUE_SEG_INDICES].float().max().item() > 10.0:
@@ -135,7 +257,8 @@ def prepare_case(sample: Mapping[str, StrPath],
 
     if num_patches_per_label is not None:
         lbl_to_num_patches_mapping = {lbl_ind: num_patches_per_label[lbl_name] for lbl_ind, lbl_name in enumerate(segmentation_fnames)}
-        on_segmentation_centers = sample_points_on_segmentation(sample[TRUE_SEG_INDICES], lbl_to_num_patches_mapping)
+        random_displacement = tuple(  int(sz*0.5*0.9) for sz in patch_size  )
+        on_segmentation_centers = sample_points_on_segmentation(sample[TRUE_SEG_INDICES], lbl_to_num_patches_mapping, random_displacement, min_voxel_count)
         centers.extend(zip(repeat(ON_SEGMENTATION), on_segmentation_centers))
 
     on_bg_centers = sample_points_on_segmentation(sample[TRUE_SEG_INDICES], {0:num_bg_patches}) #add bg samples
@@ -164,6 +287,7 @@ def prepare_case(sample: Mapping[str, StrPath],
 
 
 def _crop_full_scan(sample: TensorDict, center: Tuple[int, int, int], patch_size: Tuple[int, int, int]) -> TensorDict:
+    """Extract a patch centered at ``center`` with spatial size ``patch_size`` from ``sample``."""
     transform = Compose([SpatialCropd(IMG_AND_SEGS, roi_center=center, roi_size=patch_size, allow_missing_keys=True),
                          SpatialPadd(IMG, patch_size, value=-1000),
                          SpatialPadd(SEGS, patch_size, value=0, allow_missing_keys=True)])
@@ -175,6 +299,7 @@ def _crop_full_scan(sample: TensorDict, center: Tuple[int, int, int], patch_size
 
 
 def _make_inverter(transform: InvertibleTransform, transformed: MetaTensor) -> Callable[[torch.Tensor], torch.Tensor]:
+    """Return a callable that inverts ``transform`` using the metadata stored in ``transformed``."""
     # Could not get monai.transforms.Invertd to work, not sure if it was adapted to monai 1.x
     # Instead, it is based on this: https://github.com/Project-MONAI/tutorials/blob/main/modules/inverse_transforms_and_test_time_augmentations.ipynb
     applied_operations = transformed.applied_operations
@@ -193,6 +318,7 @@ def _make_inverter(transform: InvertibleTransform, transformed: MetaTensor) -> C
 
 
 def _validate_metatensors_affine(metatensors: Mapping[str, MetaTensor]) -> torch.Tensor:
+    """Ensure all metatensors share the same affine and return it."""
     affines = []
 
     for metatensor in metatensors.values():
@@ -208,6 +334,7 @@ def _validate_metatensors_affine(metatensors: Mapping[str, MetaTensor]) -> torch
 
 
 def _metatensors_to_volumes_and_affine(metatensors: Mapping[str, MetaTensor], affine_key: str) -> TensorDict:
+    """Convert MONAI MetaTensors back to plain torch tensors and copy the shared affine."""
     result = {}
 
     for key, metatensor in metatensors.items():
@@ -219,6 +346,7 @@ def _metatensors_to_volumes_and_affine(metatensors: Mapping[str, MetaTensor], af
 
 
 def _volumes_and_affine_to_metatensors(sample: TensorDict, affine_key: str) -> Dict[str, MetaTensor]:
+    """Wrap plain tensors into MetaTensors so MONAI transforms can operate on them uniformly."""
     affine = sample[affine_key]
     result = {}
 
@@ -229,3 +357,5 @@ def _volumes_and_affine_to_metatensors(sample: TensorDict, affine_key: str) -> D
         result[key] = metatensor
 
     return result
+
+

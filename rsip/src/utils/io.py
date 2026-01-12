@@ -1,6 +1,7 @@
 from typing import Dict, List, Tuple, Any, Optional, Iterable, Mapping
 import json
 from pathlib import Path
+import shutil
 
 from useful_types import StrPath
 import numpy as np
@@ -9,6 +10,20 @@ from monai.data import NibabelWriter, NibabelReader
 from monai.utils.enums import MetaKeys, SpaceKeys
 import nibabel as nib
 from evo.common.ct_volume_data import CTVolumeDataLoader
+
+
+_MIN_FREE_BYTES = 1024 ** 3
+
+
+def _get_available_disk_bytes(path: Path) -> int:
+    """Return free bytes for the closest existing path ancestor."""
+    candidate = path
+    while not candidate.exists():
+        if candidate.parent == candidate:
+            candidate = Path.cwd()
+            break
+        candidate = candidate.parent
+    return shutil.disk_usage(candidate).free
 
 
 def load_nifti_np(path, IAL_orientation=False) -> Tuple[np.ndarray, np.ndarray, nib.Nifti1Header]:
@@ -51,16 +66,26 @@ def write_nparray(filename: StrPath, image: torch.Tensor, affine: torch.Tensor):
     np.save(filename, {'image': image, 'affine': affine})
 
 def write_nifti(filename: StrPath, image: torch.Tensor, affine: torch.Tensor, dtype: torch.dtype = torch.int16) -> None:
-    if image.dim() != 4:
+    filename = Path(filename)
+    channel_dim=None
+    if image.dim() == 5:
+        image=torch.squeeze(image,0)
+        channel_dim=0
+    elif image.dim() != 4:
         raise ValueError(f'`write_nifti()` expects `image` to have 4 dimensions (first dimension is channels), got {image.shape} instead.')
 
     image = image.to(dtype).squeeze(0).detach().cpu().numpy()
     affine = affine.detach().cpu().numpy()
     writer = NibabelWriter(output_dtype=None)
-    writer.set_data_array(image, channel_dim=None)
+    writer.set_data_array(image, channel_dim=channel_dim)
     writer.set_metadata({MetaKeys.AFFINE: affine, MetaKeys.SPACE: SpaceKeys.RAS}, resample=False)
-    Path(filename).parent.mkdir(exist_ok=True, parents=True)
-    writer.write(filename)
+    target_dir = filename.parent if filename.parent != Path('') else Path('.')
+    free_bytes = _get_available_disk_bytes(target_dir)
+    if free_bytes < _MIN_FREE_BYTES:
+        # Warn but continue so callers can decide how to handle the situation.
+        print(f'Warning: less than 1 GB free on target volume for {filename} (available {free_bytes / (1024 ** 3):.2f} GB).')
+    target_dir.mkdir(exist_ok=True, parents=True)
+    writer.write(str(filename))
 
 
 def read_nifti(filename: StrPath) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -115,7 +140,7 @@ def read_ctvolume(filename: StrPath) -> Tuple[torch.Tensor, torch.Tensor]:
     ctvol = CTVolumeDataLoader.load(filename)
     return convert_ctvolume_to_volume_and_affine(ctvol)
 
-def write_ctvolume(filename: StrPath, image: torch.Tensor|np.ndarray, affine: torch.Tensor|np.ndarray=None, voxel_size=None, origin=None):
+def write_ctvolume(filename: StrPath, image: torch.Tensor|np.ndarray, affine: torch.Tensor|np.ndarray=None, voxel_size=None, origin=None, to_big_endian_u2=False):
     """
     Creates a CTVolumeData instance, fills it with the given data, and saves it.
 
@@ -128,6 +153,12 @@ def write_ctvolume(filename: StrPath, image: torch.Tensor|np.ndarray, affine: to
     Returns:
         str: Path to saved ctvolume.
     """
+    if to_big_endian_u2:
+        if type(image) == torch.Tensor:
+            raise ValueError('`to_big_endian_u2` is only supported for numpy arrays.')
+        image = image - image.min()
+        image = image.astype('>u2')
+
     if type(image) == torch.Tensor and image.dim() != 4:
         raise ValueError(
             f'`write_nifti()` expects `image` to have 4 dimensions (first dimension is channels), got {image.shape} instead.')
@@ -191,7 +222,8 @@ def read_scans(sample: Mapping[str, StrPath], affine_key: Optional[str] = None) 
         result['filename'] = filename
 
     if len(shapes) != 1:
-        raise ValueError(f'read_nifties got files {list(sample.values())} with different shapes {shapes}')
+        raise RuntimeError(f'read_nifties got files {list(sample.values())} with different shapes {shapes}')
+        # raise ValueError(f'read_nifties got files {list(sample.values())} with different shapes {shapes}')
 
     if affine_key is not None:
         affines = torch.stack(affines, dim=0)
@@ -205,7 +237,7 @@ def read_scans(sample: Mapping[str, StrPath], affine_key: Optional[str] = None) 
 
 
 def write_nifties(filenames: Mapping[str, StrPath], sample: Mapping[str, torch.Tensor], affine_key: str, dtypes: Optional[Mapping[str, torch.dtype]] = None) -> None:
-    shapes = {tuple(sample[key].shape[1:]) for key in filenames.keys()}
+    shapes = {tuple(sample[key].shape[-3:]) for key in filenames.keys()}
 
     if len(shapes) not in {0, 1}:
         raise ValueError(f'write_nifties got volumes with different shapes {shapes}')
@@ -214,10 +246,11 @@ def write_nifties(filenames: Mapping[str, StrPath], sample: Mapping[str, torch.T
     dtypes = dtypes or {}
 
     for key, filename in filenames.items():
+        # remove batch dimension if present
         write_nifti(filename, sample[key], affine,  dtype=dtypes.get(key, torch.int16))
 
 def write_np_arrays(filenames: Mapping[str, StrPath], sample: Mapping[str, torch.Tensor], affine_key: str):
-    shapes = {tuple(sample[key].shape[1:]) for key in filenames.keys()}
+    shapes = {tuple(sample[key].shape[-3:]) for key in filenames.keys()}
 
     if len(shapes) not in {0, 1}:
         raise ValueError(f'write_nifties got volumes with different shapes {shapes}')
@@ -255,3 +288,94 @@ def read_centerlines(file_path):
 
 
     return segment_points
+
+
+def load_pretrained_model_weights(module: torch.nn.Module, experiment_name: str, project_name: str = 'Segmentation') -> None:
+    """Load pretrained model weights from ClearML, automatically handling shape mismatches.
+    
+    This function loads a pretrained model from ClearML and transfers weights to the current module.
+    Only parameters with matching shapes are loaded, which allows loading models trained with
+    different numbers of output classes (e.g., loading a binary segmentation model for multi-class training).
+    
+    Args:
+        module: The PyTorch Lightning module to load weights into
+        experiment_name: Name of the ClearML experiment containing the pretrained model
+        project_name: Name of the ClearML project (default: 'Segmentation')
+    
+    Raises:
+        ValueError: If zero or multiple experiments found with the given name
+        FileNotFoundError: If no saved models found for the experiment
+        TypeError: If multiple models found for the experiment
+    """
+    from clearml import Task as ClearMLTask
+    
+    print(f'[Training] Loading pretrained model from ClearML experiment: {experiment_name}')
+    
+    # Get the pretrained task
+    pretrained_tasks = ClearMLTask.get_tasks(
+        project_name=project_name,
+        task_name=f'^{experiment_name}$',
+        allow_archived=False
+    )
+    
+    if len(pretrained_tasks) != 1:
+        raise ValueError(f'Found {len(pretrained_tasks)} tasks with name "{experiment_name}"')
+    
+    pretrained_task = pretrained_tasks[0]
+    models = pretrained_task.get_models()['output']
+    
+    if not models:
+        raise FileNotFoundError(f'No saved models for experiment {experiment_name}')
+    if len(models) > 1:
+        raise TypeError(f'Multiple models found for experiment {experiment_name}')
+    
+    pretrained_model_path = models[0].get_local_copy(raise_on_error=True, extract_archive=True)
+    
+    # Don't keep any reference to the pretrained task
+    del pretrained_task, pretrained_tasks, models
+    
+    # Load the checkpoint file
+    checkpoint = torch.load(pretrained_model_path, map_location='cpu', weights_only=False)
+    
+    # Extract only the model weights, not trainer state or epoch counters
+    state_dict = checkpoint['state_dict'] if 'state_dict' in checkpoint else checkpoint
+    
+    # Get current model's state dict to compare shapes
+    current_state_dict = module.state_dict()
+    
+    # Filter pretrained weights: only keep parameters with matching shapes
+    # This automatically handles different number of output classes without
+    # needing to know architecture-specific layer names
+    filtered_state_dict = {}
+    excluded_keys = []
+    shape_mismatches = []
+    
+    for key, pretrained_param in state_dict.items():
+        if key in current_state_dict:
+            current_param = current_state_dict[key]
+            if pretrained_param.shape == current_param.shape:
+                filtered_state_dict[key] = pretrained_param
+            else:
+                excluded_keys.append(key)
+                shape_mismatches.append((key, pretrained_param.shape, current_param.shape))
+        else:
+            # Key exists in pretrained but not in current model
+            excluded_keys.append(key)
+    
+    if excluded_keys:
+        print(f'[Training] Excluded {len(excluded_keys)} parameter(s) due to shape mismatch or absence in current model')
+        if shape_mismatches:
+            print('[Training] Shape mismatches detected (showing first 3):')
+            for key, pretrained_shape, current_shape in shape_mismatches[:3]:
+                print(f'  {key}: pretrained{tuple(pretrained_shape)} vs current{tuple(current_shape)}')
+    
+    # Load weights with strict=False to allow partial loading
+    missing_keys, unexpected_keys = module.load_state_dict(filtered_state_dict, strict=False)
+    
+    if missing_keys:
+        print(f'[Training] Warning: Missing keys when loading pretrained weights: {missing_keys[:5]}{"..." if len(missing_keys) > 5 else ""}')
+    if unexpected_keys:
+        print(f'[Training] Warning: Unexpected keys when loading pretrained weights: {unexpected_keys[:5]}{"..." if len(unexpected_keys) > 5 else ""}')
+    
+    print('[Training] Successfully loaded pretrained weights')
+    print('[Training] Training will start from epoch 0 with loaded weights')

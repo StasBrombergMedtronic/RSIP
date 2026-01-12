@@ -16,15 +16,17 @@
         "spacing": [1.0, 1.0, 1.0]
     },
     "net": {
-        "res_block": true,
-        "filters": [
-            16,
-            32,
-            64,
-            128,
-            128
-        ],
-        "deep_supervision_weight_mode": null
+        "net_type": "DynUNet",
+        "net_kwargs": {
+            "res_block": true,
+            "filters": [
+                16,
+                32,
+                64,
+                128,
+                128
+            ]
+        }
     },
     "train": {
         "max_num_train_cases": 70,
@@ -34,6 +36,9 @@
         "batch_size": 16,
         "use_offline_augs": false,
         "ignore_empty_channels": false,
+        "precision": 16,
+        "deep_supervision_weight_mode": null,
+
         "augmentations": [
             [
                 0.1, ["rsip.src.data", "reduce_vessel_contrast", {"resize_factor": 8, "mask_density": 0.1, "local_mean_kernel_size": 5, "power_factor": 0.35}]
@@ -51,6 +56,7 @@
     "infer": {
         "use_sliding_window": true,
         "min_blob_size_mmc": null,
-        "background_down_weight_factor": 2.0
+        "background_down_weight_factor": 2.0,
+        "perform_postprocessing": true
     }
 }

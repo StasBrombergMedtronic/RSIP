@@ -11,7 +11,7 @@ from evo.skeleton_graph.volume_tree import VolumeTree
 class PipelineSample:
     volumes: Dict[str, Union[StrPath, torch.Tensor]]
     affine: Optional[torch.Tensor] = None
-    vessel_volume_tree: Optional[VolumeTree] = None
+    vessel_volume_trees: Optional[VolumeTree] = None
     attributes: Optional[Dict[str, str]] = None
 
 
