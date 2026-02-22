@@ -1,8 +1,5 @@
-from typing import List, Tuple, Sequence
+from typing import Tuple
 
-import numpy as np
-from skimage import measure
-import scipy.ndimage as ndi
 import torch
 from skimage import morphology
 
@@ -12,80 +9,29 @@ _FOV_STRUCTURE_2D = morphology.disk(15)
 _FOV_KERNEL = torch.as_tensor(_FOV_STRUCTURE_2D, dtype=torch.float32)
 _MAX_QUANTILE_SAMPLES = int(1e6)
 
-def remove_small_components(image: np.ndarray, threshold: int) -> np.ndarray:
-    """Label ``image`` and drop any connected component smaller than ``threshold``."""
-    # Label the connected components
-    labeled_image = measure.label(image)
-
-    # Get the properties of the labeled components
-    properties = measure.regionprops(labeled_image)
-
-    # Create a new labeled image where small components are removed
-    for region in properties:
-        if region.area < threshold:
-            # Set pixels of small components to 0
-            labeled_image[labeled_image == region.label] = 0
-
-    return labeled_image
-
-
-def mask_to_box(mask: torch.Tensor) -> List[Tuple[int, int]]:
-    """Return an axis-aligned bounding interval for each dimension of ``mask``."""
-    mask = mask.squeeze(0)
-    all_dims = list(range(mask.ndim))
-    box = []
-
-    for dim in all_dims:
-        dims = all_dims.copy()
-        dims.pop(dim)
-        mask_1d = mask.any(dim=tuple(dims)).float()
-        lb = mask_1d.argmax().item()  # For a binary array, argmax would return the index of the first non-zero value
-        ub = mask.shape[dim] - torch.flip(mask_1d, dims=[0]).argmax().item() - 1  # Same operation on the reversed array would return the index of the last non-zero value
-        box.append((lb, ub))
-
-    return box
-
-
-def keep_touching_components(
-    volume: torch.Tensor, mask: torch.Tensor, min_size: int = 10
-) -> torch.Tensor:
-    """Keep connected components that intersect ``mask`` and exceed ``min_size`` voxels."""
-    volume = volume.bool().squeeze(0).numpy()
-    mask = mask.bool().squeeze(0).numpy()
-
-    # Label connected components in the volume
-    labeled_volume, num_features = ndi.label(volume)
-
-    # Get bounding boxes of connected components
-    slices = ndi.find_objects(labeled_volume)
-
-    # Initialize output array
-    output = np.zeros_like(volume)
-
-    # Iterate over connected components
-    for i, sl in enumerate(slices, start=1):
-        if sl is not None:
-            # Extract sub-volume of the component
-            component = (labeled_volume[sl] == i)
-            mask_overlap = mask[sl] & component
-
-            # If component touches the mask and is larger than min_size, retain it
-            if np.any(mask_overlap) and np.sum(component) >= min_size:
-                output[sl][component] = 1
-
-    return torch.as_tensor(output).unsqueeze(0)
-
 
 def standardize_HU_values(
-    volume: torch.Tensor, ref_p5: int = -1023, ref_p95: int = 135
+    volume: torch.Tensor,
+    ref_p5: int = -1023,
+    ref_p95: int = 135,
+    device: torch.device | str | None = None,
 ) -> torch.Tensor:
-    """Linearly remap intensities using GPU-friendly torch ops."""
+    """Linearly remap intensities using torch ops (GPU when available/requested)."""
 
     if volume.dim() != 3:
         raise ValueError(f"Expected a 3D tensor, received shape {tuple(volume.shape)}")
 
     original_dtype = volume.dtype
-    working = volume.to(torch.float32)
+    original_device = volume.device
+    if device is not None:
+        target_device = torch.device(device)
+    else:
+        raise ValueError("Device must be specified.")
+
+    if target_device.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError(f"Requested CUDA device {target_device} but CUDA is unavailable.")
+
+    working = volume.to(dtype=torch.float32, device=target_device, non_blocking=True)
 
     p5, p95 = _compute_percentiles(working)
 
@@ -93,7 +39,7 @@ def standardize_HU_values(
     print("ref 5th percentile:", ref_p5, "ref 95th percentile:", ref_p95)
 
     standardized = _linear_map_to_reference(working, ref_p5, ref_p95, p5, p95)
-    return standardized.to(original_dtype)
+    return standardized.to(dtype=original_dtype, device=original_device, non_blocking=True)
 
 
 def _linear_map_to_reference(
@@ -119,11 +65,15 @@ def _linear_map_to_reference(
 
 
 def _clean_ct_fov_vectorized(volume: torch.Tensor, air_value: float = -1000) -> torch.Tensor:
-    """Estimate the field-of-view per slice on-GPU and fill everything outside with ``air_value``."""
+    """Estimate the field-of-view per slice and fill everything outside with ``air_value``."""
+    return _clean_ct_fov_vectorized_gpu(volume, air_value=air_value)
 
+
+def _clean_ct_fov_vectorized_gpu(volume: torch.Tensor, air_value: float = -1000) -> torch.Tensor:
+    """GPU implementation of FOV cleanup using torch + CuPy connected components."""
     valid_mask = (volume > -1500) & (volume < 3000)
     closed_mask = morphological_closing_2d(valid_mask, _FOV_KERNEL)
-    fov_mask = _largest_components_per_slice(closed_mask)
+    fov_mask = _largest_components_per_slice_gpu(closed_mask)
 
     air_tensor = torch.as_tensor(air_value, device=volume.device, dtype=volume.dtype)
     cleaned = torch.where(fov_mask, volume, air_tensor)
@@ -176,25 +126,41 @@ def _extract_cylinder_values(arr: torch.Tensor, radius_factor: float = 0.95) -> 
     return arr.masked_select(mask)
 
 
-def _largest_components_per_slice(mask: torch.Tensor) -> torch.Tensor:
-    """Keep the largest connected component on every slice."""
+def _largest_components_per_slice_gpu(mask: torch.Tensor) -> torch.Tensor:
+    """GPU version of largest connected component per slice."""
 
-    # Move once to CPU so we can leverage skimage's compiled labeling.
-    mask_cpu = mask.detach().to("cpu", torch.bool).numpy()
-    slices = []
-    for z in range(mask_cpu.shape[0]):
-        slice_mask = mask_cpu[z]
-        labels = measure.label(slice_mask, connectivity=1)
-        if labels.max() == 0:
-            slices.append(np.ones_like(slice_mask, dtype=bool))
-            continue
-        counts = np.bincount(labels.ravel())
-        biggest_label = np.argmax(counts[1:]) + 1
-        slices.append(labels == biggest_label)
+    if not mask.is_cuda:
+        raise ValueError("GPU largest components requires a CUDA tensor.")
 
-    fov_np = np.stack(slices, axis=0)
-    return torch.from_numpy(fov_np).to(mask.device)
+    try:
+        import cupy as cp
+        from cupyx.scipy import ndimage as cndi
+    except Exception as exc:
+        raise RuntimeError("CuPy is required for GPU connected components.") from exc
 
+    device_index = mask.device.index or 0
+    with cp.cuda.Device(device_index):
+        cp_mask = cp.from_dlpack(mask.contiguous())
 
+        cp_mask = cp_mask.astype(cp.bool_, copy=False)
+        structure = cp.zeros((3, 3, 3), dtype=cp.bool_)
+        structure[1] = cp.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=cp.bool_)
 
-
+        labels, num = cndi.label(cp_mask, structure=structure)
+        if num == 0:
+            fov = cp.ones_like(cp_mask, dtype=cp.bool_)
+        else:
+            fov = cp.zeros_like(cp_mask, dtype=cp.bool_)
+            for z in range(cp_mask.shape[0]):
+                slice_labels = labels[z]
+                uniq, counts = cp.unique(slice_labels, return_counts=True)
+                fg = uniq != 0
+                if not bool(cp.any(fg).item()):
+                    fov[z] = cp.ones_like(slice_labels, dtype=cp.bool_)
+                    continue
+                uniq_fg = uniq[fg]
+                counts_fg = counts[fg]
+                biggest_label = uniq_fg[cp.argmax(counts_fg)]
+                fov[z] = slice_labels == biggest_label
+    fov_t = torch.from_dlpack(fov)
+    return fov_t.to(device=mask.device, dtype=torch.bool)

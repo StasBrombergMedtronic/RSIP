@@ -5,7 +5,6 @@ from rsip.src.modules.typings import PipelineSample
 from rsip.src.data import PRED_SEG_INDICES, PRED_SEG_PROBS, IMG
 
 from typing import Union, Tuple
-import os
 from pathlib import Path
 import torch
 
@@ -14,6 +13,7 @@ from rsip.src.config import Config
 from evo.skeleton_graph.volume_tree import VolumeTree
 from evo.common.ct_volume_data import CTVolumeDataLoader
 
+from rsip.src.utils.loggers import log_duration
 from rsip.src.utils.volumes.mask_ops import binary_closing_sphere_cupy,binary_fill_holes_cupy
 
 from rsip.src.modules.io import convert_ctvolume_to_volume_and_affine, save_nifti_np
@@ -25,7 +25,7 @@ def predict_from_ctvolume_and_model_path(gpu: int,
                                          compute_centerlines:bool = True,
                                          split_lesions_to_ccs:bool = False,
                                          lesion_model_path: Union[StrPath, None] = None,
-                                         lesion_config_path: Union[StrPath, Config, None] = None) -> Tuple[VolumeTree, np.ndarray]:
+                                         lesion_config_path: Union[StrPath, Config, None] = None) -> Union[Tuple[VolumeTree, np.ndarray, np.ndarray], Tuple[np.ndarray, np.ndarray]]:
 
     """This function performs vessel segmentation on a single CT volume using the given model path.
 
@@ -89,44 +89,45 @@ def predict_from_ctvolume_and_model_path(gpu: int,
     segmentation_fnames = cfg.data.segmentation_fnames
     
     # Post-process the combined segmentation
-    post_sample = post_process_segmentation(
-        post_sample, 
-        segmentation_fnames, 
-        split_lesions_to_ccs
-    )
+    binary_mode = getattr(cfg.train, 'binary_mode', False)
+    with log_duration('Post-processing'):
+        # Post-process the combined segmentation
+        post_sample = post_process_segmentation(
+            post_sample, 
+            segmentation_fnames, 
+            split_lesions_to_ccs,
+            binary_mode
+        )
     
     # Extract post-processed prediction
     pred_array = post_sample.volumes[PRED_SEG_INDICES].squeeze(0).cpu().numpy()
     
-    # Convert post-processed pred_array to one-hot encoding
-    num_classes = int(pred_array.max()) + 1
-    pred_array_onehot = np.eye(num_classes, dtype=np.float32)[pred_array.astype(int)]
-    
-    # fill airways and vessels in lungmask for pred_array_onehot
-    max_val = np.max(pred_array_onehot[..., 1:4], axis=-1)
-    closed_lungmask = binary_closing_sphere_cupy(pred_array_onehot[..., 1],8)
-    pred_array_onehot[..., 1] = binary_fill_holes_cupy(closed_lungmask * max_val)
+    with log_duration('Filling lungs'):
+        lung_vessels_airways_mask = np.isin(pred_array, [1, 2, 3]).astype(np.float32)
+        lung_mask = (pred_array == 1).astype(np.float32)
+        closed_lungmask = binary_closing_sphere_cupy(lung_mask, 8)
+        filled_lungmask = binary_fill_holes_cupy(closed_lungmask * lung_vessels_airways_mask)
 
     if compute_centerlines:
-        return volume_tree,pred_array,pred_array_onehot
+        return volume_tree, pred_array, filled_lungmask
 
     else:
-        return pred_array,pred_array_onehot
+        return pred_array, filled_lungmask
 
 
 
 
 if __name__ == '__main__':
-    ctvolume_root = Path('/workspace/debug/ctvolumes/test_data_nii/Medtronic4-21AUG2025/1.2.826.0.1.3680043.8.498.12414097124651227010089948057629528373')
+    ctvolume_root = Path('/workspace/debug/ctvolumes/medtronic_mail')
     ctvolume = CTVolumeDataLoader().load(ctvolume_root/'ctvolume')
 
     model_root = Path('/workspace/debug/models')
     model_name= 'unet_sw0.0_clean_vessels'
     lesion_model_name= 'unet_pt_luna_ftl'
 
-    compute_centerlines = True
+    compute_centerlines = False
     if compute_centerlines:
-        volume_tree_list, seg, seg_one_hot = predict_from_ctvolume_and_model_path(gpu=0,
+        volume_tree_list, seg, filled_lungmask = predict_from_ctvolume_and_model_path(gpu=0,
                                                                 ctvolume=ctvolume,
                                                                 model_path=model_root/f'{model_name}.ckpt',
                                                                 config_path=model_root/f'{model_name}.json',
@@ -137,7 +138,7 @@ if __name__ == '__main__':
         for i, volume_tree in enumerate(volume_tree_list):
             volume_tree.write(ctvolume_root / f'skeleton_graph_128_{i}.graph')
     else:
-        seg, seg_one_hot = predict_from_ctvolume_and_model_path(gpu=0,
+        seg, filled_lungmask = predict_from_ctvolume_and_model_path(gpu=0,
                                                     ctvolume=ctvolume,
                                                     model_path=model_root/f'{model_name}.ckpt',
                                                     config_path=model_root/f'{model_name}.json',
@@ -153,4 +154,4 @@ if __name__ == '__main__':
     affine = affine.detach().cpu().numpy()
     save_nifti_np(vol, affine, None, ctvolume_root/'ctvolume.nii.gz')
     save_nifti_np(seg.astype(np.int8), affine, None, ctvolume_root/'pred_seg.nii.gz')
-    save_nifti_np(seg_one_hot[...,1].astype(np.int8), affine, None, ctvolume_root/'filled_lungs.nii.gz')
+    save_nifti_np(filled_lungmask.astype(np.int8), affine, None, ctvolume_root/'filled_lungs.nii.gz')

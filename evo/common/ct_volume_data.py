@@ -23,7 +23,6 @@ class CTVolumeDataLoader():
                 if c != '\n':
                     cur_line += c
                 else:
-                    cur_line = cur_line.replace("ORIGIN 0 0 0", "")
                     cur_line = cur_line.replace("  ", " ")
                     if ("DIMENSIONS" in cur_line):
                         dimsa = cur_line.split(' ')

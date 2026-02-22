@@ -1,8 +1,12 @@
 from .enums_and_configs import EndpointMethod, TargetMethod, VelocityInSeg
-from .utils import affine_to_voxel_sizes, fast_binary_closing_gpu
+from .utils import affine_to_voxel_sizes, fast_binary_closing_gpu, fast_distance_transform_edt
 from rsip.src.utils.volumes.mask_ops import remove_small_cc
 import numpy as np
-from scipy.ndimage import distance_transform_edt, binary_dilation, binary_erosion
+from scipy.ndimage import (
+    binary_dilation,
+    binary_erosion,
+    label,
+)
 from skimage.morphology import skeletonize
 from skimage.feature import peak_local_max
 from rsip.src.centerlines.utils import fast_gray_dilation
@@ -35,30 +39,61 @@ class TargetMapFactory:
             voxel_sizes = affine_to_voxel_sizes(affine)
             mean_vox = float(np.mean(voxel_sizes))
             d_vox = self.target_map_boundary_dist / mean_vox
-        dist = distance_transform_edt(seg_bool)
+        dist = fast_distance_transform_edt(seg_bool)
         return np.logical_and(seg_bool, dist >= d_vox)
 
-    def _make_target_map_from_lung_segmentation(self, tube_seg: np.ndarray, lung_lung: np.ndarray) -> np.ndarray:
+    def _make_target_map_from_lung_segmentation(
+            self,
+            tube_seg: np.ndarray,
+            lung_lung: np.ndarray) -> np.ndarray:
         '''
         creates the origin by finding all voxels that aren't removed by closing the lung seg.
         '''
 
         # close lung segmentation to avoid holes
-        lung_lung_closed = fast_binary_closing_gpu(lung_lung > 0, 10) > 0
+        lung_lung_closed = fast_binary_closing_gpu(lung_lung > 0, 6) > 0
         # lung_lung_closed = fast_binary_closing_gpu(lung_lung > 0, 3) > 0
         lung_lung_erosed = binary_erosion(lung_lung_closed, iterations=1)
         target_map = tube_seg.copy()
-        target_map[lung_lung_erosed > 0] = 0
+        target_map[lung_lung_erosed] = 0
 
-        lung_lung_dialated = lung_lung_closed != lung_lung_erosed
-        lung_lung_dialated = binary_dilation(
-            lung_lung_dialated, iterations=8)
+        # lung_lung_dialated = lung_lung_closed
+        # lung_lung_dialated = binary_dilation(
+        #     lung_lung_dialated, iterations=8)
 
         # remove small components from target map
         target_map = remove_small_cc(target_map, min_size=50)
 
+        target_map = target_map.astype(bool, copy=False)
+        if target_map.any():
+            tube_seg_bool = tube_seg > 0
+            labeled, num_labels = label(tube_seg_bool, np.ones((3, 3, 3)))
+            if num_labels > 0:
+                sizes = np.bincount(labeled.ravel())
+                sizes[0] = 0
+                target_labels = np.unique(labeled[target_map])
+                target_labels = target_labels[target_labels != 0]
+                if target_labels.size > 0:
+                    dist_to_target = fast_distance_transform_edt(~target_map)
+                    for label_id in range(1, num_labels + 1):
+                        # if label_id in target_labels:
+                        #     continue
+                        # if sizes[label_id] < size_threshold:
+                        #     continue
+                        comp_mask = labeled == label_id
+                        comp_dist = dist_to_target[comp_mask]
+                        if comp_dist.size == 0:
+                            continue
+                        cutoff = np.percentile(comp_dist, 0.15)
+                        add_mask = comp_mask & (dist_to_target <= cutoff)
+                        # if not add_mask.any():
+                        #     add_mask = comp_mask & (
+                        #         dist_to_target == comp_dist.min())
+                        if np.sum(add_mask) > 50:
+                            target_map[add_mask] = True
+
         target_map = binary_dilation(
-            target_map, iterations=6, mask=tube_seg & lung_lung_dialated)
+            target_map, iterations=4, mask=tube_seg)
 
         return target_map
 
@@ -80,7 +115,7 @@ class TargetMapFactory:
         tube_seg_cropped = tube_seg[miny:maxy+1, minx:maxx+1, minz:maxz+1]
 
         seg_bool = tube_seg_cropped > 0
-        dist = distance_transform_edt(seg_bool)
+        dist = fast_distance_transform_edt(seg_bool)
         biggest90th = np.percentile(dist[seg_bool], 90)
         dist_mask = dist >= biggest90th
         ys, _, _ = np.where(dist_mask > 0)
@@ -192,14 +227,34 @@ class EndpointMapFactory:
 
 
 class VelocityMapFactory:
-    def __init__(self, velocity_in_seg: VelocityInSeg = VelocityInSeg.HU, possible_locations_mask: np.ndarray | None = None):
+    def __init__(self,
+                 velocity_in_seg: VelocityInSeg = VelocityInSeg.HU,
+                 possible_locations_mask: np.ndarray | None = None,
+                 target_map_neighborhood_radius: int = 30,
+                 target_map_neighborhood_velocity: float = 10,
+                 seg_closing_size: int = 0):
         '''
         Factory to create velocity maps for centerline extraction.
+        Parameters:
+        - velocity_in_seg (VelocityInSeg): Method to compute the velocity inside the segmentation.
+        - possible_locations_mask (np.ndarray|None): Optional mask for candidate off-seg path voxels.
+        - target_map_neighborhood_radius (int): Dilation radius around target map for optional velocity boost.
+        - target_map_neighborhood_velocity (float): Velocity assigned to target-map-neighborhood voxels.
+        - seg_closing_size (int): Cubic closing kernel size for optional seg-closing shell fill.
         '''
         self.velocity_in_seg = velocity_in_seg
         self.possible_locations_mask = possible_locations_mask
+        self.target_map_neighborhood_radius = max(
+            0, int(target_map_neighborhood_radius))
+        self.target_map_neighborhood_velocity = max(
+            0.0, float(target_map_neighborhood_velocity))
+        self.seg_closing_size = max(0, int(seg_closing_size))
 
-    def make_velocity_map(self, scan: np.ndarray, seg: np.ndarray, proba_mat: np.ndarray | None = None) -> np.ndarray:
+    def make_velocity_map(self,
+                          scan: np.ndarray,
+                          seg: np.ndarray,
+                          target_map: np.ndarray | None = None,
+                          proba_mat: np.ndarray | None = None) -> np.ndarray:
         '''
         creates a velocity map for the fast marching method. The velocity is high inside the segmentation and low outside.
         The velocity inside the segmentation is based on the HU values or distance from boundary. Inorder to allow paths
@@ -211,6 +266,11 @@ class VelocityMapFactory:
             return np.zeros_like(scan, dtype=np.float32)
 
         seg_bool = seg > 0
+        closing_shell = np.zeros_like(seg_bool, dtype=bool)
+        if self.seg_closing_size > 0 and self.target_map_neighborhood_velocity > 0:
+            seg_closed = fast_binary_closing_gpu(
+                seg_bool, self.seg_closing_size) > 0
+            closing_shell = np.logical_and(seg_closed, ~seg_bool)
         if self.possible_locations_mask is None:
             self.possible_locations_mask = fast_gray_dilation(seg, size=3)
 
@@ -222,20 +282,18 @@ class VelocityMapFactory:
 
         if seg_bool.sum() == 0:
             return velocity
-        scan_normalized = (scan - scan.min()) / (scan.max() - scan.min()
-                                                 ) if scan.max() > scan.min() else np.zeros_like(scan)
 
         hu_at_seg = scan[seg_bool]
         if hu_at_seg.min() == hu_at_seg.max():
             return np.full_like(hu_at_seg, 0.1, dtype=np.float32)
 
-        hu_at_seg = (hu_at_seg-np.min(hu_at_seg)) / \
-            (np.max(hu_at_seg)-np.min(hu_at_seg))+0.1
+        hu_at_seg = (hu_at_seg - np.min(hu_at_seg)) / (
+            np.max(hu_at_seg) - np.min(hu_at_seg)) + 1
 
         if self.velocity_in_seg == VelocityInSeg.HU:
             velocity[seg_bool] = 10.0*hu_at_seg
         elif self.velocity_in_seg == VelocityInSeg.DIST_FROM_BOUNDARY:
-            dist_from_boundary = distance_transform_edt(seg_bool)
+            dist_from_boundary = fast_distance_transform_edt(seg_bool)
             seg_skel = skeletonize(seg_bool)
             velocity[seg_bool] = 0.1 + np.exp(dist_from_boundary[seg_bool])
             velocity[seg_skel] = np.max(velocity)*5
@@ -249,6 +307,27 @@ class VelocityMapFactory:
 
         # * np.exp(scan_normalized[expanded_seg_map>0])
         velocity[expanded_seg_map > 0] = 0.0001
+        if closing_shell.any():
+            velocity[closing_shell] = np.maximum(
+                velocity[closing_shell],
+                self.target_map_neighborhood_velocity
+            )
+        if (
+            target_map is not None
+            and self.target_map_neighborhood_radius > 0
+            and self.target_map_neighborhood_velocity > 0
+        ):
+            target_map_bool = target_map > 0
+            if target_map_bool.any():
+                target_map_neighborhood = binary_dilation(
+                    target_map_bool,
+                    structure=np.ones((3, 3, 3), dtype=bool),
+                    iterations=self.target_map_neighborhood_radius
+                ) & (~target_map_bool)
+                velocity[target_map_neighborhood] = np.maximum(
+                    velocity[target_map_neighborhood],
+                    self.target_map_neighborhood_velocity
+                )
         velocity = velocity + skeletonize(seg) * 1000  # prioritize skeleton
 
         # Clean boundaries
@@ -259,4 +338,4 @@ class VelocityMapFactory:
         if proba_mat is not None:
             velocity = 0.1 * velocity + 0.9 * proba_mat.astype(np.float32)
 
-        return velocity * 2.0
+        return velocity

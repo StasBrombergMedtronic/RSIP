@@ -1,79 +1,105 @@
 {
     "data": {
-        "segmentation_fnames": ["lung_tissue_seg.nii.gz", "vessels_seg.nii.gz", "AirwaysSegmentation.nii.gz", "lesions_seg.nii.gz"],
+        "segmentation_fnames": [
+            "lesions_seg.nii.gz"
+        ],
+        "additional_masks": null,
         "lesions_rule": [
             "rsip.src.data.prepare",
-            "write_full_consensus",
+            "write_majority_consensus",
             {}
         ],
         "orientation": "RAS",
-        "patch_overlap": null,
-        "num_patches_per_label": {"lung_tissue_seg.nii.gz": 0, "vessels_seg.nii.gz": 0, "AirwaysSegmentation.nii.gz": 0, "lesions_seg.nii.gz": 9},
-        "num_bg_patches": 0,
-        "num_offline_augs": 0,
-        "minimal_segmentation_percentage_in_patch": 0.005,
-        "input_seg": false,
-        "localization_experiment_name": "roi after annotations fixed norm spacing 70 train cases",
-        "sample_weights_fname": "class-weights.json",
-        "sample_weight_source": "https://docs.google.com/spreadsheets/d/1uMETQHz_OgwqW7COGJ6F9YTEtpojmAuXiYm4y99FMWk/export?format=csv&gid=0",
-        "sample_min_weight": 0.0,
         "patch_size": [
             160,
             160,
             160
         ],
-        "min_voxel_count": 10,
-        "spacing": null
+        "spacing": null,
+        "patch_overlap": null,
+        "num_patches_per_label": {
+            "lesions_seg.nii.gz": 8
+        },
+        "num_bg_patches": 1,
+        "num_offline_augs": 0,
+        "minimal_segmentation_percentage_in_patch": 0.005,
+        "min_voxel_count": 2,
+        "input_seg": false,
+        "localization_experiment_name": "roi after annotations fixed norm spacing 70 train cases",
+        "sample_weights_fname": "class-weights.json",
+        "sample_weight_source": "https://docs.google.com/spreadsheets/d/1uMETQHz_OgwqW7COGJ6F9YTEtpojmAuXiYm4y99FMWk/export?format=csv&gid=0",
+        "sample_min_weight": 0.0
     },
-    
     "net": {
-        "net_type": "DynUNet",
+        "net_type": "MedNeXt",
         "net_kwargs": {
-            "filters": [
-                16,
-                32,
-                64,
-                128,
-                256,
-                512
+            "spatial_dims": 3,
+            "init_filters": 16,
+            "encoder_expansion_ratio": 2,
+            "decoder_expansion_ratio": 2,
+            "bottleneck_expansion_ratio": 2,
+            "kernel_size": 5,
+            "blocks_down": [
+                2,
+                2,
+                2,
+                2
             ],
-            "res_block": true
-        }
+            "blocks_bottleneck": 2,
+            "blocks_up": [
+                2,
+                2,
+                2,
+                2
+            ],
+            "use_residual_connection": true,
+            "norm_type": "group"
+        },
+        "additional_input_channels": []
     },
     "train": {
-        "smooth_gt_masks": false,
-        "pretrained_experiment_name": "unet_ftl_luna",
         "max_num_train_cases": null,
         "max_epochs": 150,
         "train_ratio": 0.9,
-        "lr": 0.0025,
+        "lr": 0.0005,
+        "weight_decay": 5e-05,
         "batch_size": 16,
         "use_offline_augs": false,
         "ignore_empty_channels": false,
+        "precision": null,
         "deep_supervision_weight_mode": null,
-        
+        "pretrained_experiment_name": "unet_ftl_luna",
         "augmentations": [],
         "losses": [
             [
-                [1.0, 1.0, 1.0 ,1.0, 1.0], ["monai.losses", "DiceLoss", {"include_background": true, "reduction": "none"}]
+                [
+                    1.0
+                ],
+                [
+                    "monai.losses",
+                    "DiceLoss",
+                    {
+                        "sigmoid": true,
+                        "include_background": false,
+                        "reduction": "none"
+                    }
+                ]
             ],
             [
                 [
-                    0.0,
-                    0.0,
-                    0.1,
-                    0.1,
-                    0.0
+                    0.5
                 ],
                 [
-                    "rsip.src.utils.pytorch.cldice_loss",
-                    "soft_cldice",
+                    "torch.nn",
+                    "BCEWithLogitsLoss",
                     {
-                        "include_background": true
+                        "reduction": "none"
                     }
                 ]
             ]
-        ]
+        ],
+        "smooth_gt_masks": false,
+        "binary_mode": true
     },
     "infer": {
         "use_sliding_window": true,

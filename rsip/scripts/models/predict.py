@@ -29,6 +29,7 @@ def predict_many_by_experiment_name(gpu: int,
                                     compute_centerlines: bool = False,
                                     split_lesions_to_ccs: bool = False,
                                     perform_postprocessing: bool = True,
+                                    save_probs: bool = False,
                                     background_down_weight_factor: Optional[float] = None) -> None:
     """"This function performs vessel segmentation on all CT image files matching the given image file pattern using the given experiment name(s).
 
@@ -42,6 +43,7 @@ def predict_many_by_experiment_name(gpu: int,
         src_file_pattern: The pattern to which input CT image files must match inside `src_directory`.
         dst_directory: Directory inside which output files will be saved.
         dst_file_pattern: File pattern to use when forming the output file names.
+        save_probs: If True, save probability maps alongside predicted labels.
         background_down_weight_factor: Optional scalar that overrides ``cfg.infer.background_down_weight_factor``.
     """
     with TemporaryDirectory() as temp_dir:
@@ -59,6 +61,7 @@ def predict_many_by_experiment_name(gpu: int,
                                    compute_centerlines=compute_centerlines,
                                    split_lesions_to_ccs=split_lesions_to_ccs,
                                    perform_postprocessing=perform_postprocessing,
+                                   save_probs=save_probs,
                                    background_down_weight_factor=background_down_weight_factor)
 
 
@@ -72,6 +75,7 @@ def predict_many_by_model_path(gpu: int,
                                compute_centerlines: bool = True,
                                split_lesions_to_ccs: bool = False,
                                perform_postprocessing: bool = True,
+                               save_probs: bool = False,
                                background_down_weight_factor: Optional[float] = None) -> None:
     """This function performs vessel segmentation on all CT image files matching the given image file pattern using the given model path(s).
 
@@ -87,6 +91,7 @@ def predict_many_by_model_path(gpu: int,
         dst_file_pattern: File pattern to use when forming the output prediction file names.
         cache: Optional cache object (conforming to the FileCache protocol) using which previosly computed segmentation files will be downloaded to save time (and newly created segmentation files will be uploaded to, to be used in the future).
         purge_cache: If True, will not download from cache (even on cache hit), but will upload to cache.
+        save_probs: If True, save probability maps alongside predicted labels.
         background_down_weight_factor: Optional scalar that overrides ``cfg.infer.background_down_weight_factor``.
     """
     # Load data
@@ -106,6 +111,10 @@ def predict_many_by_model_path(gpu: int,
     if background_down_weight_factor is not None:
         main_config_overrides['infer.background_down_weight_factor'] = background_down_weight_factor
 
+    volume_templates = {PRED_SEG_INDICES: os.path.join(dst_directory, dst_file_pattern)}
+    if save_probs:
+        volume_templates[PRED_SEG_PROBS] = os.path.join(dst_directory, dst_file_pattern.replace(".nii.gz", "_probmat.nii.gz"))
+    
     pipeline: List[Module] = [ReadVolumes(),
                               SegmentationPipeline(gpu, cache, purge_cache,
                                                    compute_centerlines=compute_centerlines,
@@ -114,9 +123,7 @@ def predict_many_by_model_path(gpu: int,
                               .set_main_model(main_config_path,
                                               main_model_path,
                                               **main_config_overrides),
-                              WriteResults(volume_filename_templates={PRED_SEG_INDICES: os.path.join(dst_directory, dst_file_pattern),
-                                                                      #   PRED_SEG_PROBS: os.path.join(dst_directory, dst_file_pattern.replace(".nii.gz", "_probmat.nii.gz"))
-                                                                      },
+                              WriteResults(volume_filename_templates=volume_templates,
                                            save_debug_nifti=True, save_npy_array=False)]
 
     for attributes, [img_filename] in records:
@@ -145,6 +152,8 @@ def many_using_experiment_name(gpu: Annotated[int, Option(prompt=True, min=0)],
                                    prompt=True)] = False,
                                perform_postprocessing: Annotated[bool, Option(
                                    prompt=True)] = True,
+                               save_probs: Annotated[bool, Option(
+                                   prompt=True)] = False,
                                background_down_weight_factor: Annotated[Optional[float], Option(help='Override inference background down-weight factor.')] = None) -> None:
     return predict_many_by_experiment_name(gpu,
                                            main_experiment_name or None,
@@ -153,6 +162,7 @@ def many_using_experiment_name(gpu: Annotated[int, Option(prompt=True, min=0)],
                                            compute_centerlines=compute_centerlines,
                                            split_lesions_to_ccs=split_lesions_to_ccs,
                                            perform_postprocessing=perform_postprocessing,
+                                           save_probs=save_probs,
                                            background_down_weight_factor=background_down_weight_factor)
 
 
@@ -181,8 +191,9 @@ def many_using_model_path(gpu: Annotated[str, Option(prompt=True, min=0)],
                               prompt=True)] = RAW_IMG_PATTERN,
                           dst_directory: Annotated[str, Option(
                               prompt=True)] = '/workspace/preds',
-                          dst_file_pattern: Annotated[str, Option(prompt=True)] = '{case_id}.nii.gz'):
-    return predict_many_by_model_path(gpu, main_model_path or None, main_config_path or None, src_directory, src_file_pattern, dst_directory, dst_file_pattern)
+                          dst_file_pattern: Annotated[str, Option(prompt=True)] = '{case_id}.nii.gz',
+                          save_probs: Annotated[bool, Option(prompt=True)] = False):
+    return predict_many_by_model_path(gpu, main_model_path or None, main_config_path or None, src_directory, src_file_pattern, dst_directory, dst_file_pattern, save_probs=save_probs)
 
 
 @app.command()
@@ -193,11 +204,12 @@ def one_using_model_path(gpu: Annotated[int, Option(prompt=True, min=0)] = 0,
                              prompt=True)] = 'C:/Users/Arie/Desktop/mdt_lungs/mdt_lungs_src/models/w_fullscan_dc.json',
                          src_filename: Annotated[str, Option(
                              prompt=True)] = 'C:/git/gfxEngine/medGfxEngine/volumes/shared/4/ctvolume',
-                         dst_filename: Annotated[str, Option(prompt=True)] = 'C:/git/gfxEngine/medGfxEngine/volumes/shared/4/out.npy') -> None:
+                         dst_filename: Annotated[str, Option(prompt=True)] = 'C:/git/gfxEngine/medGfxEngine/volumes/shared/4/out.npy',
+                         save_probs: Annotated[bool, Option(prompt=True)] = False) -> None:
     set_logger()
     src_directory, src_file_pattern = os.path.split(src_filename)
     dst_directory, dst_file_pattern = os.path.split(dst_filename)
-    return predict_many_by_model_path(gpu, main_model_path or None, main_config_path or None, src_directory, src_file_pattern, dst_directory, dst_file_pattern)
+    return predict_many_by_model_path(gpu, main_model_path or None, main_config_path or None, src_directory, src_file_pattern, dst_directory, dst_file_pattern, save_probs=save_probs)
 
 
 if __name__ == '__main__':

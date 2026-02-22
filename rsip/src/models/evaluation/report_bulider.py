@@ -29,6 +29,7 @@ from rsip.src.utils.visualization.tree_visualizer import make_vessel_graph_figur
 
 from rsip.src.models.metrics.lesion_detection_metric import LESION_CLASS_LABEL
 
+
 @dataclass
 class EvaluationMetrics:
     pleura_metric: Optional[PleuraErrorResult] = None
@@ -302,9 +303,9 @@ def render_report(evaluations: List[EvaluationRecord],
     markdown_path = report_dir / 'report.md'
     markdown_path.write_text(
         '\n'.join(context.markdown_lines), encoding='utf-8')
-    json_path = report_dir / 'report.json'
-    json_path.write_text(json.dumps(
-        context.json_payload, indent=2), encoding='utf-8')
+    # json_path = report_dir / 'report.json'
+    # json_path.write_text(json.dumps(
+    #     context.json_payload, indent=2), encoding='utf-8')
     return report_dir
 
 
@@ -606,6 +607,12 @@ def report_vessel_metric(context: ReportContext) -> None:
     vessel_records: List[List[str]] = []
     summary_values: Dict[str, List[float]] = defaultdict(list)
     per_case_json: List[Dict[str, Any]] = []
+    histogram_sources: Dict[str, List[Dict[Any, Any]]] = {
+        'fn_radii_hist': [],
+        'fp_radii_hist': [],
+        'fn_intensity_hist': [],
+        'fp_intensity_hist': [],
+    }
 
     field_order: List[Tuple[str, str]] = [
         ('recall', 'Recall'),
@@ -647,8 +654,19 @@ def report_vessel_metric(context: ReportContext) -> None:
             'case_id': case_id,
             'metrics': metric_values,
         }
+        histograms_for_case: Dict[str, Dict[Any, Any]] = {}
+        for hist_key in histogram_sources:
+            hist = getattr(vessel_metric, hist_key, None)
+            if isinstance(hist, dict) and hist:
+                histogram_copy = dict(hist)
+                histogram_sources[hist_key].append(histogram_copy)
+                histograms_for_case[hist_key] = histogram_copy
+        if histograms_for_case:
+            case_entry['histograms'] = histograms_for_case
 
         segmentation_graph_path: Optional[str] = None
+        radii_hist_path: Optional[str] = None
+        intensity_hist_path: Optional[str] = None
 
         if context.include_figures:
             try:
@@ -680,6 +698,48 @@ def report_vessel_metric(context: ReportContext) -> None:
                 warn(
                     f'Failed to build vessel graph figure for {case_id}: {exc}')
 
+        if context.include_figures and histograms_for_case:
+            case_dir = _ensure_case_dir(record, context.figures_dir)
+            radii_fig = _vessel_histogram(
+                histograms_for_case.get('fn_radii_hist'),
+                histograms_for_case.get('fp_radii_hist'),
+                title=f'Vessel radii histogram ({case_id})',
+                xaxis_title='Radius',
+            )
+            if radii_fig:
+                _report_plotly_figure(
+                    context.clearml_logger,
+                    title=f'Vessel radii histogram ({case_id})',
+                    series='vessel_hist_radii',
+                    figure=radii_fig,
+                )
+                radii_path = case_dir / 'vessel_radii_histogram.html'
+                radii_fig.write_html(
+                    radii_path, include_plotlyjs='cdn', full_html=True)
+                radii_hist_path = radii_path.relative_to(
+                    context.report_dir).as_posix()
+                case_entry['radii_histogram'] = radii_hist_path
+
+            intensity_fig = _vessel_histogram(
+                histograms_for_case.get('fn_intensity_hist'),
+                histograms_for_case.get('fp_intensity_hist'),
+                title=f'Vessel intensity histogram ({case_id})',
+                xaxis_title='Intensity',
+            )
+            if intensity_fig:
+                _report_plotly_figure(
+                    context.clearml_logger,
+                    title=f'Vessel intensity histogram ({case_id})',
+                    series='vessel_hist_intensity',
+                    figure=intensity_fig,
+                )
+                intensity_path = case_dir / 'vessel_intensity_histogram.html'
+                intensity_fig.write_html(
+                    intensity_path, include_plotlyjs='cdn', full_html=True)
+                intensity_hist_path = intensity_path.relative_to(
+                    context.report_dir).as_posix()
+                case_entry['intensity_histogram'] = intensity_hist_path
+
         row[0] = _link_case_id(
             case_id, segmentation_graph_path, enable=context.include_figures)
         per_case_json.append(case_entry)
@@ -699,11 +759,99 @@ def report_vessel_metric(context: ReportContext) -> None:
     context.markdown_lines.append(_markdown_table(headers, vessel_records))
     context.markdown_lines.append('')
 
-    context.json_payload.setdefault('sections', {})['vessel_metric'] = {
+    combined_histograms = {
+        hist_key: _combine_histograms(hist_list)
+        for hist_key, hist_list in histogram_sources.items()
+    }
+
+    combined_radii_path: Optional[str] = None
+    combined_intensity_path: Optional[str] = None
+    if context.include_figures:
+        radii_fig = _vessel_histogram(
+            combined_histograms.get('fn_radii_hist'),
+            combined_histograms.get('fp_radii_hist'),
+            title='Vessel radii histogram (combined)',
+            xaxis_title='Radius',
+        )
+        if radii_fig:
+            _report_plotly_figure(
+                context.clearml_logger,
+                title='Vessel radii histogram (combined)',
+                series='vessel_hist_radii_combined',
+                figure=radii_fig,
+            )
+            radii_path = context.figures_dir / 'vessel_radii_histogram.html'
+            radii_fig.write_html(
+                radii_path, include_plotlyjs='cdn', full_html=True)
+            combined_radii_path = radii_path.relative_to(
+                context.report_dir).as_posix()
+
+        intensity_fig = _vessel_histogram(
+            combined_histograms.get('fn_intensity_hist'),
+            combined_histograms.get('fp_intensity_hist'),
+            title='Vessel intensity histogram (combined)',
+            xaxis_title='Intensity',
+        )
+        if intensity_fig:
+            _report_plotly_figure(
+                context.clearml_logger,
+                title='Vessel intensity histogram (combined)',
+                series='vessel_hist_intensity_combined',
+                figure=intensity_fig,
+            )
+            intensity_path = context.figures_dir / 'vessel_intensity_histogram.html'
+            intensity_fig.write_html(
+                intensity_path, include_plotlyjs='cdn', full_html=True)
+            combined_intensity_path = intensity_path.relative_to(
+                context.report_dir).as_posix()
+
+    if context.include_figures and (combined_radii_path or combined_intensity_path):
+        context.markdown_lines.append('### Combined histograms')
+        if combined_radii_path:
+            context.markdown_lines.append(
+                f'- Radii histogram: [radii]({combined_radii_path})')
+        if combined_intensity_path:
+            context.markdown_lines.append(
+                f'- Intensity histogram: [intensity]({combined_intensity_path})')
+        context.markdown_lines.append('')
+
+    if context.include_figures:
+        histogram_lines: List[str] = []
+        for case_entry in per_case_json:
+            radii_path = case_entry.get('radii_histogram')
+            intensity_path = case_entry.get('intensity_histogram')
+            if radii_path or intensity_path:
+                links = []
+                if radii_path:
+                    links.append(f'[radii]({radii_path})')
+                if intensity_path:
+                    links.append(f'[intensity]({intensity_path})')
+                histogram_lines.append(
+                    f'- {case_entry["case_id"]}: {", ".join(links)}')
+        if histogram_lines:
+            context.markdown_lines.append('### Per-case histograms')
+            context.markdown_lines.extend(histogram_lines)
+            context.markdown_lines.append('')
+
+    vessel_section: Dict[str, Any] = {
         'per_case_metrics': per_case_json,
         'mean_metrics': summary_means,
         'max_metrics': summary_maxima,
     }
+    if any(combined_histograms.values()):
+        vessel_section['combined_histograms'] = {
+            key: value for key, value in combined_histograms.items() if value
+        }
+    histogram_figures = {
+        'radii': combined_radii_path,
+        'intensity': combined_intensity_path,
+    }
+    if any(histogram_figures.values()):
+        vessel_section['histogram_figures'] = {
+            key: value for key, value in histogram_figures.items() if value
+        }
+    context.json_payload.setdefault('sections', {})[
+        'vessel_metric'] = vessel_section
 
 
 def _pleura_histogram(combined_histograms: Dict[str, Dict[str, float]]) -> Optional[go.Figure]:
@@ -763,6 +911,51 @@ def _pleura_histogram(combined_histograms: Dict[str, Dict[str, float]]) -> Optio
         xaxis_title='Bin',
         yaxis_title='Count',
         legend_title='Metric',
+    )
+    return figure
+
+
+def _sorted_hist_bins(bins: Sequence[Any]) -> List[Any]:
+    return sorted(bins, key=lambda x: _histogram_sort_key((str(x), 0.0)))
+
+
+def _vessel_histogram(fn_hist: Optional[Dict[Any, Any]],
+                      fp_hist: Optional[Dict[Any, Any]],
+                      *,
+                      title: str,
+                      xaxis_title: str) -> Optional[go.Figure]:
+    fn_hist = fn_hist or {}
+    fp_hist = fp_hist or {}
+    if not fn_hist and not fp_hist:
+        return None
+
+    all_bins = _sorted_hist_bins(set(fn_hist.keys()) | set(fp_hist.keys()))
+    fn_counts = _float16_counts(
+        [float(fn_hist.get(bin_key, 0.0)) for bin_key in all_bins])
+    fp_counts = _float16_counts(
+        [float(fp_hist.get(bin_key, 0.0)) for bin_key in all_bins])
+
+    figure = go.Figure()
+    figure.add_bar(
+        name='FN',
+        x=all_bins,
+        y=fn_counts,
+        marker_color='rgba(31, 119, 180, 0.7)',
+        opacity=0.7,
+    )
+    figure.add_bar(
+        name='FP',
+        x=all_bins,
+        y=fp_counts,
+        marker_color='rgba(255, 127, 14, 0.7)',
+        opacity=0.7,
+    )
+    figure.update_layout(
+        title=title,
+        barmode='overlay',
+        xaxis_title=xaxis_title,
+        yaxis_title='Count',
+        legend_title='Type',
     )
     return figure
 

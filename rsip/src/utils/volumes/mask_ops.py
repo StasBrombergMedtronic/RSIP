@@ -12,6 +12,8 @@ import scipy.ndimage as ndi
 from cupyx.scipy import ndimage as cndi
 from scipy.ndimage import generate_binary_structure
 
+_EDT_GPU_AVAILABLE: Optional[bool] = None
+
 
 def spacing_from_affine(affine: Optional[torch.Tensor | np.ndarray]) -> Tuple[float, float, float]:
     """Extract voxel spacing (z, y, x) from a 4x4 affine."""
@@ -529,6 +531,54 @@ def gray_dilation_cupy(volume: np.ndarray, size: int) -> np.ndarray:
     return dilated.astype(volume.dtype)
 
 
+def distance_transform_edt_gpu(
+    volume: np.ndarray | cp.ndarray,
+    sampling: Optional[Tuple[float, ...] | np.ndarray] = None,
+) -> np.ndarray | cp.ndarray:
+    """
+    GPU-first Euclidean distance transform with CPU fallback.
+
+    Args:
+        volume: Binary mask-like array (non-zero treated as foreground).
+        sampling: Optional voxel spacing.
+
+    Returns:
+        Distance transform with backend matching ``volume``.
+    """
+    input_is_cupy = isinstance(volume, cp.ndarray)
+    volume_np = cp.asnumpy(volume) if input_is_cupy else np.asarray(volume)
+    sampling_tuple = None
+    if sampling is not None:
+        sampling_arr = (
+            cp.asnumpy(sampling).ravel()
+            if isinstance(sampling, cp.ndarray)
+            else np.asarray(sampling, dtype=np.float64).ravel()
+        )
+        sampling_tuple = tuple(float(v) for v in sampling_arr.tolist())
+
+    global _EDT_GPU_AVAILABLE
+    if _EDT_GPU_AVAILABLE is not False:
+        try:
+            volume_gpu = cp.asarray(volume_np, dtype=cp.bool_)
+            if sampling_tuple is None:
+                dist_gpu = cndi.distance_transform_edt(volume_gpu)
+            else:
+                dist_gpu = cndi.distance_transform_edt(
+                    volume_gpu, sampling=sampling_tuple
+                )
+            _EDT_GPU_AVAILABLE = True
+            return dist_gpu if input_is_cupy else cp.asnumpy(dist_gpu)
+        except Exception:
+            _EDT_GPU_AVAILABLE = False
+
+    if sampling_tuple is None:
+        dist_np = ndi.distance_transform_edt(volume_np)
+    else:
+        dist_np = ndi.distance_transform_edt(volume_np, sampling=sampling_tuple)
+    return cp.asarray(dist_np) if input_is_cupy else dist_np
+
+
 # Legacy aliases for backward compatibility
 fast_binary_closing_gpu = binary_closing_cupy
 fast_gray_dilation = gray_dilation_cupy
+fast_distance_transform_edt = distance_transform_edt_gpu

@@ -36,6 +36,17 @@
           "title": "Segmentation Fnames",
           "type": "array"
         },
+        "fine_structure_masks": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FineStructureMasksConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "lesions_rule": {
           "anyOf": [
             {
@@ -209,6 +220,51 @@
       "title": "DataConfig",
       "type": "object"
     },
+    "FineStructureMaskGroup": {
+      "description": "Configuration for a combined fine-structure mask across one or more target segmentations.\n\nFormat: [targets, mask]\nExample: [\n    [\"vessels_seg.nii.gz\", \"AirwaysSegmentation.nii.gz\"],\n    [\"rsip.src.data.mask_functions\", \"keep_all_but_large_structures\", {\"radius\": 3}]\n]",
+      "properties": {
+        "targets": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Targets",
+          "type": "array"
+        },
+        "mask_module": {
+          "title": "Mask Module",
+          "type": "string"
+        },
+        "mask_function": {
+          "title": "Mask Function",
+          "type": "string"
+        },
+        "mask_kwargs": {
+          "title": "Mask Kwargs",
+          "type": "object"
+        }
+      },
+      "required": [
+        "mask_module",
+        "mask_function",
+        "mask_kwargs"
+      ],
+      "title": "FineStructureMaskGroup",
+      "type": "object"
+    },
+    "FineStructureMasksConfig": {
+      "description": "Configuration for fine structure masks for airways and vessels segmentations.\n\nThe fine-structure mask is a single binary label map formed by applying the\nconfigured mask function(s) to each target segmentation and AND'ing the results.\n\nFormat:\n- List of groups: [ [targets, [module, function, kwargs]], ... ]",
+      "properties": {
+        "groups": {
+          "items": {
+            "$ref": "#/$defs/FineStructureMaskGroup"
+          },
+          "title": "Groups",
+          "type": "array"
+        }
+      },
+      "title": "FineStructureMasksConfig",
+      "type": "object"
+    },
     "InferenceConfig": {
       "properties": {
         "use_sliding_window": {
@@ -299,6 +355,11 @@
         },
         "lr": {
           "title": "Lr",
+          "type": "number"
+        },
+        "weight_decay": {
+          "default": 0,
+          "title": "Weight Decay",
           "type": "number"
         },
         "batch_size": {
@@ -422,6 +483,12 @@
         "smooth_gt_masks": {
           "default": false,
           "title": "Smooth Gt Masks",
+          "type": "boolean"
+        },
+        "binary_mode": {
+          "default": false,
+          "description": "Enable sigmoid-based binary segmentation. Requires exactly one segmentation class (no background channel).",
+          "title": "Binary Mode",
           "type": "boolean"
         }
       },

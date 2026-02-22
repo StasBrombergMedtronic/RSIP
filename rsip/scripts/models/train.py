@@ -15,7 +15,7 @@ from rsip.src.utils.io import read_lines
 from rsip.src.utils.io import load_pretrained_model_weights
 from rsip.src.config import Config
 from rsip.src.data import SegmentationDataModule, RAW_IMG_PATTERN, RAW_SEG_PATTERN_BASE, TRAIN_IMG_PATTERN, TRAIN_TRUE_SEG_PATTERN, CASE_ID, TRAIN_INPUT_SEG_PATTERN, \
-    IMG, TRUE_SEG_INDICES, INPUT_SEG_INDICES, AFFINE, PRED_SEG_INDICES, PRED_SEG_PROBS
+    IMG, TRUE_SEG_INDICES, INPUT_SEG_INDICES, AFFINE, PRED_SEG_INDICES, PRED_SEG_PROBS, TRAIN_FINE_MASK_PATTERN, FINE_STRUCTURE_MASK
 from rsip.src.models import SegmentationModule, SegmentationCallback
 
 
@@ -53,7 +53,8 @@ def main(gpu: Annotated[int, Option(prompt=True, min=0)],
     # scans to avoid silently evaluating on training data. The file lives in git so CI can
     # review any changes.
     metrics_case_ids = {case_id for case_id in read_lines(TEST_CASES_FOR_CLEARML_FILENAME) if case_id}
-    src_patterns = [TRAIN_IMG_PATTERN, TRAIN_TRUE_SEG_PATTERN] + need_input_seg_patches * [TRAIN_INPUT_SEG_PATTERN]
+    has_fine_mask = cfg.data.fine_structure_masks is not None and cfg.data.fine_structure_masks.has_any_masks()
+    src_patterns = [TRAIN_IMG_PATTERN, TRAIN_TRUE_SEG_PATTERN] + need_input_seg_patches * [TRAIN_INPUT_SEG_PATTERN] + has_fine_mask * [TRAIN_FINE_MASK_PATTERN]
     full_scan_filenames = {}
 
     raw_seg_patterns = []
@@ -68,8 +69,11 @@ def main(gpu: Annotated[int, Option(prompt=True, min=0)],
     # Create lightning module
     losses = [(weight, loss) for weight, (_, loss, _) in cfg.train.losses]
     augmentations = [(prob, aug) for prob, (_, aug, _) in cfg.train.augmentations]
+    # For binary mode, we need 1 output channel (sigmoid); otherwise num_classes (softmax)
+    num_output_channels = 1 if cfg.train.binary_mode else cfg.data.num_classes
     module = SegmentationModule(lr=cfg.train.lr,
-                                num_output_channels=cfg.data.num_classes,
+                                weight_decay=cfg.train.weight_decay,
+                                num_output_channels=num_output_channels,
                                 net_type=cfg.net.net_type,
                                 ignore_empty_channels=cfg.train.ignore_empty_channels,
                                 deep_supervision_weight_mode=cfg.train.deep_supervision_weight_mode,
@@ -78,7 +82,8 @@ def main(gpu: Annotated[int, Option(prompt=True, min=0)],
                                 losses=losses,
                                 using_input_seg=cfg.data.input_seg,
                                 additional_input_channels=cfg.net.additional_input_channels,
-                                smooth_gt_masks=cfg.train.smooth_gt_masks)
+                                smooth_gt_masks=cfg.train.smooth_gt_masks,
+                                binary_mode=cfg.train.binary_mode)
     
 
     # Load pretrained model weights if specified
@@ -127,7 +132,8 @@ def main(gpu: Annotated[int, Option(prompt=True, min=0)],
                                               validation_cases,
                                               test_cases,
                                               full_scan_filenames,
-                                              full_scan_predictor))
+                                              full_scan_predictor,
+                                              binary_mode=cfg.train.binary_mode))
 
     # The LightningDataModule refuses to load prepared patches if they contain any of the
     # discovered test cases, making it impossible to leak held-out data back into training

@@ -2,10 +2,10 @@ import cv2
 import scipy.ndimage as ndi
 from scipy.ndimage import binary_fill_holes
 from scipy.spatial.distance import directed_hausdorff
-from scipy.ndimage import distance_transform_edt
 #from cucim.skimage.morphology import distance_transform_edt
 from scipy.ndimage import  grey_dilation
-from scipy.ndimage import map_coordinates
+from scipy.ndimage import map_coordinates as scipy_map_coordinates
+from cupyx.scipy.ndimage import map_coordinates as cupy_map_coordinates
 from scipy.ndimage import label
 import cupy as cp
 from cupyx.scipy import ndimage as cndi
@@ -19,7 +19,11 @@ import colorsys
 from skimage import measure
 
 # Import consolidated morphological operations from mask_ops
-from rsip.src.utils.volumes.mask_ops import binary_closing_cupy, gray_dilation_cupy
+from rsip.src.utils.volumes.mask_ops import (
+    binary_closing_cupy,
+    gray_dilation_cupy,
+    distance_transform_edt_gpu,
+)
 
 
 
@@ -41,16 +45,22 @@ def affine_to_voxel_sizes(affine: np.ndarray) -> tuple[float, float, float]:
     return voxel_sizes
 
 
-def get_central_component(mask: np.ndarray) -> np.ndarray:
-    mask = mask.astype(bool)
+def get_central_component(mask: np.ndarray | cp.ndarray) -> np.ndarray | cp.ndarray:
+    is_cupy = isinstance(mask, cp.ndarray)
+    xp = cp if is_cupy else np
+    mask_arr = xp.asarray(mask).astype(bool)
 
-    #get component at the center of the image
-    center = (np.array(mask.shape) / 2).astype(int)
-    if mask[tuple(center)]:
-        labeled, num_features = label(mask)
-        center_label = labeled[tuple(center)]
-        mask = labeled == center_label
-    return mask.astype(np.uint8)
+    # get component at the center of the image
+    center = tuple(int(s // 2) for s in mask_arr.shape)
+    center_on = bool(mask_arr[center].item()) if is_cupy else bool(mask_arr[center])
+    if center_on:
+        if is_cupy:
+            labeled, _ = cndi.label(mask_arr)
+        else:
+            labeled, _ = label(mask_arr)
+        center_label = int(labeled[center].item()) if is_cupy else int(labeled[center])
+        mask_arr = labeled == center_label
+    return mask_arr.astype(cp.uint8 if is_cupy else np.uint8)
 
 def circularity_score_area(mask: np.ndarray) -> float:
     """
@@ -73,7 +83,7 @@ def circularity_score_area(mask: np.ndarray) -> float:
     #get component at the center of the image
     center = (np.array(mask.shape) / 2).astype(int)
     if not mask[tuple(center)]:
-        labeled, num_features = ndimage.label(mask)
+        labeled, num_features = ndi.label(mask)
         center_label = labeled[center]
         mask = labeled == center_label
 
@@ -206,7 +216,10 @@ def circularity_score(mask: np.ndarray) -> float:
 
 
 
-def farthest_point_from_boundary(mask: np.ndarray, pixel_spacing: tuple[float, float, float] | tuple[float, float] = (1.0, 1.0)) -> tuple[tuple[int, ...], float]:
+def farthest_point_from_boundary(
+    mask: np.ndarray | cp.ndarray,
+    pixel_spacing: tuple[float, float, float] | tuple[float, float] = (1.0, 1.0),
+) -> tuple[tuple[int, ...], float, np.ndarray | cp.ndarray]:
     """
     Find the voxel/pixel in a binary mask that is farthest from the boundary,
     accounting for physical pixel spacing (in mm).
@@ -224,15 +237,22 @@ def farthest_point_from_boundary(mask: np.ndarray, pixel_spacing: tuple[float, f
         Coordinates (indices) of the farthest point from the boundary.
     max_distance_mm : float
         Distance (in mm) from that point to the nearest boundary.
+    dist_mm : np.ndarray | cp.ndarray
+        Distance-transform map in mm.
     """
     # Compute Euclidean distance transform (accounts for voxel anisotropy)
-    dist_mm = distance_transform_edt(mask > 0, sampling=pixel_spacing)
+    dist_mm = distance_transform_edt_gpu(mask > 0, sampling=pixel_spacing)
 
     # Find the farthest voxel inside the region
-    farthest_coord = np.unravel_index(np.argmax(dist_mm), dist_mm.shape)
-    max_distance_mm = dist_mm[farthest_coord]
+    if isinstance(dist_mm, cp.ndarray):
+        farthest_coord_cp = cp.unravel_index(cp.argmax(dist_mm), dist_mm.shape)
+        farthest_coord = tuple(int(v.item()) for v in farthest_coord_cp)
+        max_distance_mm = float(dist_mm[farthest_coord].item())
+    else:
+        farthest_coord = np.unravel_index(np.argmax(dist_mm), dist_mm.shape)
+        max_distance_mm = float(dist_mm[farthest_coord])
 
-    return farthest_coord, float(max_distance_mm), dist_mm
+    return farthest_coord, max_distance_mm, dist_mm
 
 
 def circle_fit_on_slice(slice: np.ndarray, seg: np.ndarray, dark_circles=False) -> tuple[tuple[int, ...], float]:
@@ -267,7 +287,7 @@ def circle_fit_on_slice(slice: np.ndarray, seg: np.ndarray, dark_circles=False) 
 
     #thr_img = thr_img*seg
     #find distance from boundary using edt
-    dists = distance_transform_edt(thr_img)
+    dists = distance_transform_edt_gpu(thr_img)
     farthest_coord = np.unravel_index(np.argmax(dists*seg), dists.shape)
     max_distance_mm = dists[farthest_coord]
 
@@ -282,10 +302,10 @@ def circle_fit_on_slice(slice: np.ndarray, seg: np.ndarray, dark_circles=False) 
 
 
 
-def reslice_plane(volume: np.ndarray,
-                  center: np.ndarray,
-                  x_vec: np.ndarray,
-                  y_vec: np.ndarray,
+def reslice_plane(volume: np.ndarray | cp.ndarray,
+                  center: np.ndarray | cp.ndarray,
+                  x_vec: np.ndarray | cp.ndarray,
+                  y_vec: np.ndarray | cp.ndarray,
                   slice_size=(256, 256),
                   spacing=1.0):
     """
@@ -300,35 +320,58 @@ def reslice_plane(volume: np.ndarray,
         spacing (float or tuple): voxel spacing along slice axes (scalar or (dy, dx))
 
     Returns:
-        np.ndarray: 2D resliced image
+        np.ndarray | cp.ndarray: 2D resliced image.
+            Uses CuPy internally when CUDA is available; output backend matches input volume.
     """
+    try:
+        gpu_enabled = cp.cuda.runtime.getDeviceCount() > 0
+    except Exception:
+        gpu_enabled = False
+
+    input_is_cupy = isinstance(volume, cp.ndarray)
+    use_cupy = input_is_cupy or gpu_enabled
+    xp = cp if use_cupy else np
+    map_coordinates_fn = cupy_map_coordinates if use_cupy else scipy_map_coordinates
+
+    volume_arr = xp.asarray(volume)
+    center_arr = xp.asarray(center, dtype=xp.float32)
+    x_vec_arr = xp.asarray(x_vec, dtype=xp.float32)
+    y_vec_arr = xp.asarray(y_vec, dtype=xp.float32)
+
     # Normalize direction vectors
-    x_vec = x_vec / np.linalg.norm(x_vec)
-    y_vec = y_vec / np.linalg.norm(y_vec)
+    x_vec_arr = x_vec_arr / xp.linalg.norm(x_vec_arr)
+    y_vec_arr = y_vec_arr / xp.linalg.norm(y_vec_arr)
 
     # Grid in slice coordinates (centered)
-    h, w = slice_size
+    h = max(1, int(round(float(slice_size[0]))))
+    w = max(1, int(round(float(slice_size[1]))))
     if np.isscalar(spacing):
-        dy = dx = spacing
+        dy = float(spacing)
+        dx = float(spacing)
     else:
-        dy, dx = spacing
+        dy = float(spacing[0])
+        dx = float(spacing[1])
 
-    yy, xx = np.mgrid[-h // 2:h // 2, -w // 2:w // 2]
+    yy, xx = xp.mgrid[-h // 2:h // 2, -w // 2:w // 2]
     yy = yy * dy
     xx = xx * dx
 
     # Compute 3D coordinates for each slice pixel
-    coords = (center[:, None, None]
-              + x_vec[:, None, None] * xx[None, :, :]
-              + y_vec[:, None, None] * yy[None, :, :])
+    coords = (center_arr[:, None, None]
+              + x_vec_arr[:, None, None] * xx[None, :, :]
+              + y_vec_arr[:, None, None] * yy[None, :, :])
 
     # Interpolate the volume at these coordinates
-    slice_img = map_coordinates(volume,
-                                [coords[0], coords[1], coords[2]],
-                                order=1,
-                                mode='nearest')
+    slice_img = map_coordinates_fn(
+        volume_arr,
+        coords[[0, 1, 2], :, :],
+        order=1,
+        mode='nearest',
+    )
 
-    return slice_img
+    if input_is_cupy:
+        return slice_img
+    return cp.asnumpy(slice_img) if use_cupy else slice_img
 
 def find_circle_in_image(image: np.ndarray,
                          dp=1.2,
@@ -414,6 +457,12 @@ def fast_gray_dilation(volume, size):
     Legacy wrapper - use gray_dilation_cupy from rsip.src.utils.volumes.mask_ops instead.
     """
     return gray_dilation_cupy(volume, size)
+
+def fast_distance_transform_edt(volume, sampling=None):
+    """
+    GPU-first Euclidean distance transform with CPU fallback.
+    """
+    return distance_transform_edt_gpu(volume, sampling=sampling)
 
 def keep_large_connected_component_binary(segmentation: np.ndarray, closing_size: int = 9) -> np.ndarray:
     """

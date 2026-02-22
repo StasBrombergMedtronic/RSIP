@@ -95,8 +95,15 @@ class WriteResults:
                     Path(filenames[PRED_SEG_INDICES]).parent / f'skeleton_graph_128_{i}.graph')
 
         if self.save_debug_nifti:
-            filenames_nifti = {key: Path(
-                filename).parent/(Path(filename).stem+'.nii.gz') for key, filename in filenames.items()}
+            filenames_nifti = {}
+            for key, filename in filenames.items():
+                path = Path(filename)
+                # Remove .nii.gz extension properly to avoid double .nii
+                if path.suffix == '.gz' and path.stem.endswith('.nii'):
+                    base_name = path.stem[:-4]  # Remove '.nii' from stem
+                else:
+                    base_name = path.stem
+                filenames_nifti[key] = path.parent / (base_name + '.nii.gz')
             write_nifties(filenames_nifti, volumes, affine_key=AFFINE, dtypes={
                           PRED_SEG_PROBS: torch.float32})
 

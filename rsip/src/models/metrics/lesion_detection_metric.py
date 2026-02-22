@@ -42,6 +42,7 @@ class LesionDetectionResult(MetricResult):
     false_detections: int
     matches: List[LesionMatch] = field(default_factory=list)
     min_diameter_mm: float = 3.0
+    min_minor_axis_mm: float = 0.0
     dice_threshold: float = 0.5
 
 
@@ -50,10 +51,12 @@ class LesionDetectionMetric(Metric[LesionDetectionResult]):
         self,
         *,
         min_diameter_mm: float = 3.0,
+        min_minor_axis_mm: float = 0.0,
         dice_threshold: float = 0.5,
         metric_name: str = 'lesion_metric',
     ) -> None:
         self.min_diameter_mm = float(min_diameter_mm)
+        self.min_minor_axis_mm = float(min_minor_axis_mm)
         self.dice_threshold = float(dice_threshold)
         self._metric_name = metric_name
 
@@ -93,9 +96,11 @@ class LesionDetectionMetric(Metric[LesionDetectionResult]):
                 lengths_vox = (maxs - mins + 1).astype(float)
                 lengths_mm = lengths_vox * np.array(spacing)
                 diameter = float(lengths_mm.max())
+                minor_axis = float(lengths_mm.min())
                 comps[i] = {
                     'mask': mask,
                     'diameter_mm': diameter,
+                    'minor_axis_mm': minor_axis,
                     'voxel_count': int(mask.sum()),
                 }
             return comps
@@ -104,10 +109,12 @@ class LesionDetectionMetric(Metric[LesionDetectionResult]):
         pred_comps = extract_components(pred_labeled, pred_count)
 
         gt_filtered = {
-            i: v for i, v in gt_comps.items() if v['diameter_mm'] >= self.min_diameter_mm
+            i: v for i, v in gt_comps.items() 
+            if v['diameter_mm'] >= self.min_diameter_mm and v['minor_axis_mm'] >= self.min_minor_axis_mm
         }
         pred_filtered = {
-            i: v for i, v in pred_comps.items() if v['diameter_mm'] >= self.min_diameter_mm
+            i: v for i, v in pred_comps.items() 
+            if v['diameter_mm'] >= self.min_diameter_mm and v['minor_axis_mm'] >= self.min_minor_axis_mm
         }
 
         candidates: List[Tuple[float, int, int]] = []
@@ -155,6 +162,7 @@ class LesionDetectionMetric(Metric[LesionDetectionResult]):
             false_detections=int(fp),
             matches=matches,
             min_diameter_mm=self.min_diameter_mm,
+            min_minor_axis_mm=self.min_minor_axis_mm,
             dice_threshold=self.dice_threshold,
         )
 

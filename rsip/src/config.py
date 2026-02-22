@@ -1,4 +1,4 @@
-from typing import Optional, Tuple, Literal, List, Dict, Any, Union, Callable
+from typing import Optional, Tuple, Literal, List, Dict, Any, Union, Callable, ClassVar, Set, Iterable
 from functools import partial
 import json
 from pathlib import Path
@@ -11,8 +11,125 @@ from rsip.src.typings import TensorDict
 from rsip.src.utils.config_base import ConfigBase, DynamicFunction, DynamicObject
 
 
+class FineStructureMaskGroup(ConfigBase):
+    """Configuration for a combined fine-structure mask across one or more target segmentations.
+
+    Format: [targets, mask]
+    Example: [
+        ["vessels_seg.nii.gz", "AirwaysSegmentation.nii.gz"],
+        ["rsip.src.data.mask_functions", "keep_all_but_large_structures", {"radius": 3}]
+    ]
+    """
+    targets: List[str] = Field(default_factory=list)
+    mask_module: str
+    mask_function: str
+    mask_kwargs: Dict[str, Any]
+
+    _mask_callable: Optional[Callable[[torch.Tensor], torch.Tensor]] = PrivateAttr(default=None)
+
+    @model_validator(mode='before')
+    @classmethod
+    def _coerce_from_sequence(cls, value: Any):
+        if isinstance(value, cls):
+            return value
+        if isinstance(value, (list, tuple)):
+            if len(value) != 2:
+                raise ValueError('Fine structure mask group entries must have exactly two elements: [targets, mask].')
+            targets, mask = value
+            if not isinstance(targets, (list, tuple, set)):
+                targets = [targets]
+            if not isinstance(mask, (list, tuple)) or len(mask) != 3:
+                raise ValueError('Fine structure mask entry must be [module, function, kwargs].')
+            module_name, func_name, kwargs = mask
+            if not isinstance(module_name, str) or not isinstance(func_name, str) or not isinstance(kwargs, dict):
+                raise TypeError('Fine structure mask entry must be [str, str, dict].')
+            return dict(targets=list(targets),
+                        mask_module=module_name,
+                        mask_function=func_name,
+                        mask_kwargs=kwargs)
+        return value
+
+    @model_serializer(mode='plain')
+    def _serialize(self) -> List[Any]:
+        return [list(self.targets), [self.mask_module, self.mask_function, dict(self.mask_kwargs)]]
+
+    def model_post_init(self, __context: Any) -> None:
+        func = getattr(import_module(self.mask_module), self.mask_function)
+        self._mask_callable = partial(func, **self.mask_kwargs)
+
+    def compute_mask(self, segmentation: torch.Tensor) -> torch.Tensor:
+        if self._mask_callable is None:
+            raise RuntimeError(f'Mask function "{self.mask_module}.{self.mask_function}" was not initialized.')
+        return self._mask_callable(segmentation)
+
+
+class FineStructureMasksConfig(ConfigBase):
+    """Configuration for fine structure masks for airways and vessels segmentations.
+
+    The fine-structure mask is a single binary label map formed by applying the
+    configured mask function(s) to each target segmentation and AND'ing the results.
+
+    Format:
+    - List of groups: [ [targets, [module, function, kwargs]], ... ]
+    """
+    # Allowed segmentation types for fine structure masks
+    ALLOWED_TYPES: ClassVar[Set[str]] = {'airways', 'vessels'}
+    groups: List[FineStructureMaskGroup] = Field(default_factory=list)
+
+    @model_validator(mode='before')
+    @classmethod
+    def _coerce_from_list(cls, value: Any):
+        if isinstance(value, cls):
+            return value
+        if value is None:
+            return {"groups": []}
+        if isinstance(value, list):
+            return {"groups": value}
+        raise ValueError('Fine structure masks must be a list of groups: [ [targets, [module, function, kwargs]], ... ].')
+
+    @model_validator(mode='after')
+    def _validate_allowed_types(self):
+        """Validate that only airways and vessels segmentations are configured."""
+        for group in self.groups:
+            for fname in group.targets:
+                fname_lower = fname.lower()
+                if not any(allowed in fname_lower for allowed in self.ALLOWED_TYPES):
+                    raise ValueError(
+                        f'Fine structure masks are only supported for airways and vessels. '
+                        f'Got: "{fname}". Allowed types: {self.ALLOWED_TYPES}'
+                    )
+        return self
+
+    @model_serializer(mode='plain')
+    def _serialize(self) -> List[Any]:
+        return [group._serialize() for group in self.groups]
+
+    def iter_groups(self) -> Iterable[FineStructureMaskGroup]:
+        return iter(self.groups)
+
+    def target_fnames(self) -> List[str]:
+        ordered: List[str] = []
+        for group in self.groups:
+            for target in group.targets:
+                if target not in ordered:
+                    ordered.append(target)
+        return ordered
+
+    def mask_function_label(self) -> str:
+        if len(self.groups) == 1:
+            return self.groups[0].mask_function
+        if len(self.groups) == 0:
+            return 'none'
+        return 'combined'
+
+    def has_any_masks(self) -> bool:
+        """Check if any fine structure masks are configured."""
+        return len(self.groups) > 0
+
+
 class DataConfig(ConfigBase):
     segmentation_fnames: Tuple[str,...]
+    fine_structure_masks: Optional[FineStructureMasksConfig] = None
     lesions_rule: Optional[DynamicFunction[[Path, List[Path]], None]] = None
     orientation: str
     patch_size: Tuple[int, int, int]
@@ -105,6 +222,7 @@ class TrainConfig(ConfigBase):
     max_epochs: int
     train_ratio: float
     lr: float
+    weight_decay: float = 0
     batch_size: int
     use_offline_augs: bool
     ignore_empty_channels: bool
@@ -114,6 +232,7 @@ class TrainConfig(ConfigBase):
     augmentations: List[Tuple[float, DynamicFunction[[TensorDict], None]]]
     losses: List[Tuple[List[float], DynamicObject[torch.nn.Module]]]
     smooth_gt_masks: bool = False
+    binary_mode: bool = Field(default=False, description='Enable sigmoid-based binary segmentation. Requires exactly one segmentation class (no background channel).')
 
     @model_validator(mode='after')
     def filter_augs_and_losses(self):
@@ -136,6 +255,12 @@ class Config(ConfigBase):
     net: NetConfig
     train: TrainConfig
     infer: InferenceConfig
+
+    @model_validator(mode='after')
+    def _validate_binary_mode(self):
+        if self.train.binary_mode and len(self.data.segmentation_fnames) != 1:
+            raise ValueError('train.binary_mode=True requires exactly one entry in data.segmentation_fnames.')
+        return self
 
 
 # Update JSON schema every time this module gets imported

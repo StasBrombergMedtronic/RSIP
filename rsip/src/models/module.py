@@ -1,7 +1,6 @@
 from typing import Iterable, Tuple, Optional, Literal, Sequence, Callable, List, Dict, Any, Union
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from lightning import LightningModule
 from monai.networks.nets import DynUNet, MedNeXt
 from monai.networks.layers import GaussianFilter
@@ -9,7 +8,6 @@ from monai.losses import DeepSupervisionLoss
 from monai.networks import one_hot
 
 from rsip.src.typings import TensorDict
-from rsip.src.utils.probabilistic import apply_with_prob
 from rsip.src.utils.pytorch import WeightedLossWrapper, binarize
 from rsip.src.utils.volumes import normalize_ct_intensities
 from rsip.src.data import IMG, TRUE_SEG_INDICES, PRED_SEG_INDICES, PRED_SEG_PROBS, LOSS, INPUT_SEG_INDICES, SAMPLE_LABEL_WEIGHTS
@@ -27,20 +25,24 @@ class SegmentationModule(LightningModule):
                  net_type: Union[NetType, str],
                  ignore_empty_channels: bool,
                  deep_supervision_weight_mode: Optional[Literal["same", "exp", "two"]],
+                weight_decay: float = 0,
                  net_kwargs: Optional[Dict[str, Any]] = None,
                  losses: Optional[Iterable[Tuple[float, torch.nn.Module]]] = None,
                  augmentations: Optional[Sequence[Tuple[float, Callable[[TensorDict], None]]]] = None,
                  using_input_seg: bool = False,
                  additional_input_channels: Optional[Sequence[AdditionalInputConfig]] = None,
-                 smooth_gt_masks: bool = False):
+                 smooth_gt_masks: bool = False,
+                 binary_mode: bool = False):
         super().__init__()
         self.save_hyperparameters(ignore=['losses', 'augmentations'])
 
         self._deep_supervision_weight_mode = deep_supervision_weight_mode
         self._is_deep_supervision = self._deep_supervision_weight_mode is not None
 
+        self._weight_decay = weight_decay
         self._lr = lr
         self._num_output_channels = num_output_channels
+        self._binary_mode = binary_mode
         self._using_input_seg = using_input_seg
         self._smooth_gt_masks = smooth_gt_masks
         additional_input_channels = tuple(additional_input_channels or ())
@@ -64,7 +66,7 @@ class SegmentationModule(LightningModule):
             #if ignore_empty_channels:
             #    losses = [(weight, IgnoreEmptyChannelsLossWrapper(loss)) for weight, loss in losses]
 
-            self._weighted_loss = WeightedLossWrapper(losses, ignore_empty_channels)
+            self._weighted_loss = WeightedLossWrapper(losses, ignore_empty_channels, binary_mode=self._binary_mode)
             loss_module: nn.Module = self._weighted_loss
 
             if self._is_deep_supervision:
@@ -94,9 +96,7 @@ class SegmentationModule(LightningModule):
             tensor = torch.cat([tensor] + extra_channels, dim=1)
 
         logits = self._net(tensor)
-        probs = torch.nn.functional.softmax(logits, dim=(1 if not self._is_deep_supervision else 2))
-
-        return probs
+        return logits
 
     def training_step(self, batch: TensorDict) -> TensorDict:
         return self._step(batch)
@@ -105,7 +105,7 @@ class SegmentationModule(LightningModule):
         return self._step(batch)
 
     def configure_optimizers(self):
-        optimizer = torch.optim.Adam(self.parameters(), lr=self._lr)
+        optimizer = torch.optim.Adam(self.parameters(), lr=self._lr, weight_decay=self._weight_decay)
         lr_scheduler = torch.optim.lr_scheduler.ExponentialLR(optimizer, gamma=0.99)
         return [optimizer], [lr_scheduler]
 
@@ -116,9 +116,26 @@ class SegmentationModule(LightningModule):
         # Online Augmentation
         if self.training:
             for probability, augmentation in self._augmentations:
-                # TODO need to apply the probability to each sample seperately
-                if apply_with_prob(probability):
+                if probability <= 0:
+                    continue
+                if probability >= 1:
                     augmentation(batch)
+                    continue
+
+                ref_tensor = next(iter(batch.values()))
+                batch_size = ref_tensor.shape[0]
+                augment_mask = torch.rand(batch_size, device=ref_tensor.device) < probability
+
+                if not augment_mask.any():
+                    continue
+                if augment_mask.all():
+                    augmentation(batch)
+                    continue
+
+                sub_batch = {key: tensor[augment_mask] for key, tensor in batch.items() if torch.is_tensor(tensor)}
+                augmentation(sub_batch)
+                for key, tensor in sub_batch.items():
+                    batch[key][augment_mask] = tensor
 
         # Possibly binarize groundtruth
         batch[TRUE_SEG_INDICES] = batch[TRUE_SEG_INDICES].to(torch.long)
@@ -128,7 +145,13 @@ class SegmentationModule(LightningModule):
 
 
 
-        if torch.min(batch[TRUE_SEG_INDICES]) < 0 or torch.max(batch[TRUE_SEG_INDICES]) >= self._num_output_channels:
+        # Validation check: for binary mode, allow 0 or 1; for multi-class, check against num_output_channels
+        if self._binary_mode:
+            max_allowed_label = 1
+        else:
+            max_allowed_label = self._num_output_channels - 1
+        
+        if torch.min(batch[TRUE_SEG_INDICES]) < 0 or torch.max(batch[TRUE_SEG_INDICES]) > max_allowed_label:
             print('after aug labels err:', batch['filename'][0] if 'filename' in batch else 'unknown')
 
 
@@ -151,6 +174,8 @@ class SegmentationModule(LightningModule):
         # Update sample-wise class weights if configured
         if self._weighted_loss is not None:
             self._weighted_loss.set_sample_label_weights(batch.get(SAMPLE_LABEL_WEIGHTS))
+            if hasattr(self._weighted_loss, 'set_batch'):
+                self._weighted_loss.set_batch(batch)  # Pass batch for losses that need it (e.g., MaskedDiceLoss)
 
         # Network forward
         y_pred = self(batch)
@@ -162,14 +187,27 @@ class SegmentationModule(LightningModule):
         else:
             y_pred_for_loss = y_pred
 
-        y_true = one_hot(batch[TRUE_SEG_INDICES], self._num_output_channels).to(y_pred.dtype)
+        if self._binary_mode:
+            # For binary mode: convert indices to float mask (no one-hot)
+            y_true = (batch[TRUE_SEG_INDICES] > 0).to(y_pred.dtype)
+        else:
+            y_true = one_hot(batch[TRUE_SEG_INDICES], self._num_output_channels).to(y_pred.dtype)
         if self._smooth_gt_masks:
             y_true = self._smooth_gt_for_loss(y_true)
 
         loss = self._loss(y_pred_for_loss, y_true)
 
+        # Convert logits to probabilities for output (loss already applied its own softmax/sigmoid internally)
         # Pack results in a dict
-        return {LOSS: loss, PRED_SEG_PROBS: y_pred, PRED_SEG_INDICES: torch.argmax(y_pred, dim=1, keepdim=True)}
+        if self._binary_mode:
+            # For binary mode: y_pred is logits, apply sigmoid for probs and threshold
+            pred_probs = torch.sigmoid(y_pred)
+            prob_thresh = 0.5
+            pred_indices = (pred_probs > prob_thresh).to(torch.uint8)
+        else:
+            pred_probs = torch.nn.functional.softmax(y_pred, dim=1)
+            pred_indices = torch.argmax(y_pred, dim=1, keepdim=True)
+        return {LOSS: loss, PRED_SEG_PROBS: pred_probs, PRED_SEG_INDICES: pred_indices}
 
     def _build_network(self, net_type: Union[NetType, str], net_kwargs: Optional[Dict[str, Any]]) -> torch.nn.Module:
         """Instantiate the requested network using a normalized NetType enum."""
@@ -231,7 +269,7 @@ class SegmentationModule(LightningModule):
             sample_ct = ct_channel[sample_idx]
             hu_min = float(sample_ct.min())
             hu_max = float(sample_ct.max())
-            if hu_min < -1500 or hu_max > 10000:
+            if hu_min < -1500 or hu_max > 100000:
                 print(f'[SegmentationModule] HU range issue for {sample_name}: min={hu_min:.1f}, max={hu_max:.1f}')
 
             unique_value_count = torch.unique(sample_ct).numel()

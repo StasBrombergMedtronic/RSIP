@@ -65,7 +65,7 @@ def write_nparray(filename: StrPath, image: torch.Tensor, affine: torch.Tensor):
     affine = affine.detach().cpu().numpy()
     np.save(filename, {'image': image, 'affine': affine})
 
-def write_nifti(filename: StrPath, image: torch.Tensor, affine: torch.Tensor, dtype: torch.dtype = torch.int16) -> None:
+def write_nifti(filename: StrPath, image: torch.Tensor, affine: torch.Tensor, dtype: torch.dtype = torch.float32) -> None:
     filename = Path(filename)
     channel_dim=None
     if image.dim() == 5:
@@ -93,7 +93,7 @@ def read_nifti(filename: StrPath) -> Tuple[torch.Tensor, torch.Tensor]:
     img_obj = reader.read(filename)
     image, meta_data = reader.get_data(img_obj)
     affine = meta_data[MetaKeys.AFFINE]
-    image = torch.as_tensor(image).to(torch.int16)
+    image = torch.as_tensor(image)
     affine = torch.as_tensor(affine)
 
     if image.dim() != 3:
@@ -125,8 +125,8 @@ def convert_ctvolume_to_volume_and_affine(ctvol: CTVolumeDataLoader) -> Tuple[to
 
     volume = np.ascontiguousarray(volume)
     if volume.dtype.byteorder not in ('=', '|', '<'):
-        volume = volume.byteswap().newbyteorder()
-    volume = torch.as_tensor(volume).to(torch.int16)
+        volume = volume.byteswap().view(volume.dtype.newbyteorder())
+    volume = torch.as_tensor(volume)
     affine = torch.as_tensor(affine)
 
     if volume.dim() != 3:
@@ -247,7 +247,7 @@ def write_nifties(filenames: Mapping[str, StrPath], sample: Mapping[str, torch.T
 
     for key, filename in filenames.items():
         # remove batch dimension if present
-        write_nifti(filename, sample[key], affine,  dtype=dtypes.get(key, torch.int16))
+        write_nifti(filename, sample[key], affine,  dtype=dtypes.get(key, torch.float32))
 
 def write_np_arrays(filenames: Mapping[str, StrPath], sample: Mapping[str, torch.Tensor], affine_key: str):
     shapes = {tuple(sample[key].shape[-3:]) for key in filenames.keys()}

@@ -22,7 +22,10 @@ def parse_case_weight_csv(csv_text: str,
                            segmentation_fnames: List[str],
                            min_weight: float) -> Dict[str, List[float]]:
     """Parse the downloaded sheet into per-case label weights."""
-    reader = csv.DictReader(io.StringIO(csv_text))
+    stream = io.StringIO(csv_text)
+    # Skip the first row (merged header row from Google Sheets)
+    next(stream, None)
+    reader = csv.DictReader(stream)
     mapping: Dict[str, List[float]] = {}
 
     for row in reader:
@@ -60,26 +63,22 @@ def build_weight_vector(row: Dict[str, str],
 
 
 def status_column_for_label(label_name: str) -> str:
-    """Map each label filename to the status column that tracks its QA progress."""
+    """Map each label filename to the NAS boolean column."""
     name = label_name.lower()
     if 'vessel' in name:
-        return 'vessels status'
+        return 'nas - vessels'
     if 'airway' in name:
-        return 'airway status'
+        return 'nas - aw'
     if 'lesion' in name:
-        return 'nodules 1 status'
-    return 'pleura status'
+        return 'nas - nodules 1'
+    return 'nas - pleura'
 
 
 def status_to_weight(status_value: str, min_weight: float) -> float:
-    """Convert a status cell (Done/In review/etc.) into a numeric class weight."""
+    """Convert a boolean cell (TRUE/FALSE) into a numeric class weight."""
     normalized = (status_value or '').strip().lower()
-    if not normalized:
-        return min_weight
-
-    if normalized == 'done' or 'review' in normalized:
+    if normalized == 'true':
         return 1.0
-
     return min_weight
 
 

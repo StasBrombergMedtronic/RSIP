@@ -18,8 +18,9 @@ from rsip.src.utils.io import read_scans, write_nifties, read_nifti, write_nifti
 from rsip.src.utils.geometry import sample_points_on_segmentation, roi_centers
 from rsip.src.utils.volumes.label_filtering import filter_vessels_outside_pleura
 from rsip.src.utils.config_base import DynamicFunction
+from rsip.src.config import FineStructureMasksConfig
 
-from .keys import IMG, TRUE_SEG_INDICES, AFFINE, INPUT_SEG_INDICES
+from .keys import IMG, TRUE_SEG_INDICES, AFFINE, INPUT_SEG_INDICES, FINE_STRUCTURE_MASK
 from .patterns import AUG, CENTER
 
 
@@ -29,7 +30,7 @@ class Identityd(Identityd, InvertibleTransform):
         return dict(data)
 
 
-SEGS = [TRUE_SEG_INDICES, INPUT_SEG_INDICES]
+SEGS = [TRUE_SEG_INDICES, INPUT_SEG_INDICES, FINE_STRUCTURE_MASK]
 IMG_AND_SEGS = [IMG, *SEGS]
 
 
@@ -50,7 +51,11 @@ def seg_fnames_to_seg_tensor(true_seg_filenames: List[StrPath], sample_w_all_inp
     """Convert the per-structure segmentation volumes into a single multi-class tensor."""
     seg_tensor = torch.zeros_like(sample_w_all_input_segs[IMG], dtype=torch.int16)
     for i,true_seg_fname in enumerate(true_seg_filenames):
-        seg_tensor[sample_w_all_input_segs[Path(true_seg_fname).name]>0] = (i+1)
+        seg_vol = sample_w_all_input_segs[Path(true_seg_fname).name]
+        # Convert to int16 if uint16 to support comparison operations
+        if seg_vol.dtype == torch.uint16:
+            seg_vol = seg_vol.to(torch.int16)
+        seg_tensor[seg_vol > 0] = (i+1)
     return seg_tensor
 
 
@@ -90,6 +95,7 @@ def apply_lesions_rule(true_seg_filenames: List[StrPath],
         if path.is_file()
         and 'lesions' in path.name.lower()
         and path.name.lower() != target_path.name.lower()
+        and 'split' not in path.name.lower()
         and _is_nifti_file(path)
     )
 
@@ -117,6 +123,9 @@ def _process_lesion_sources(target_path: Path, lesion_sources: List[Path]) -> No
 
     for source in lesion_sources:
         volume, affine = read_nifti(source)
+        # Convert uint16 to int16 to support comparison operations
+        if volume.dtype == torch.uint16:
+            volume = volume.to(torch.int16)
         volumes.append(volume)
         affines.append(affine)
 
@@ -139,7 +148,10 @@ def _process_lesion_sources(target_path: Path, lesion_sources: List[Path]) -> No
 
 def write_majority_consensus(target_path: Path, lesion_sources: List[Path]) -> None:
     """Compute and write the majority-vote consensus segmentation from lesion source files."""
-    volumes , base_affine , votes = _process_lesion_sources(target_path, lesion_sources)
+    result = _process_lesion_sources(target_path, lesion_sources)
+    if result is None:
+        return
+    volumes, base_affine, votes = result
     
     threshold = len(volumes) // 2 + 1
     consensus = (votes >= threshold).to(torch.int16)
@@ -148,7 +160,10 @@ def write_majority_consensus(target_path: Path, lesion_sources: List[Path]) -> N
 
 def write_full_consensus(target_path: Path, lesion_sources: List[Path]) -> None:
     """ Compute and write the full consensus segmentation from lesion source files."""
-    volumes , base_affine , votes = _process_lesion_sources(target_path, lesion_sources)
+    result = _process_lesion_sources(target_path, lesion_sources)
+    if result is None:
+        return
+    volumes, base_affine, votes = result
     
     threshold = len(volumes)
     consensus = (votes >= threshold).to(torch.int16)
@@ -160,6 +175,7 @@ def normalize_orientation(sample: TensorDict, orientation: str) -> Tuple[TensorD
     """Reorient the sample to the requested axis order and return an inverter for later use."""
     sample = _volumes_and_affine_to_metatensors(sample, affine_key=AFFINE)
     transform = Orientationd(IMG_AND_SEGS, orientation, allow_missing_keys=True)
+    sample['image'] = sample['image'].to(torch.float32)  # Orientationd requires float input
     sample = transform(sample)
     inverter = _make_inverter(transform, sample[IMG])
     sample = _metatensors_to_volumes_and_affine(sample, affine_key=AFFINE)
@@ -195,7 +211,8 @@ def prepare_case(sample: Mapping[str, StrPath],
                  num_bg_patches: Optional[int],
                  patch_overlap: Optional[int],
                  num_offline_augs: int,
-                 minimal_segmentation_percentage_in_patch: float) -> None:
+                 minimal_segmentation_percentage_in_patch: float,
+                 fine_structure_masks: Optional[FineStructureMasksConfig] = None) -> None:
     """Prepare a single CT + segmentation sample into normalized, patchable tensors.
 
     The function reads every raw volume, applies spacing/orientation normalization, samples patch centers,
@@ -205,8 +222,8 @@ def prepare_case(sample: Mapping[str, StrPath],
     ON_SEGMENTATION = 'on-segmentation'
     ON_BG = 'on-bg'
 
-    if len(dst_templates) not in {2, 3}:
-        raise ValueError(f'dst_templates should be of length 2 or 3. Got {dst_templates} instead.')
+    if len(dst_templates) not in {2, 3, 4}:
+        raise ValueError(f'dst_templates should be of length 2, 3, or 4. Got {dst_templates} instead.')
 
     # Load and preprocess raw image and segmentation volumes
     ct_filename = sample[IMG]
@@ -236,6 +253,18 @@ def prepare_case(sample: Mapping[str, StrPath],
     sample, _ = normalize_spacing(sample, spacing)
     sample, _ = normalize_orientation(sample, orientation)
     sample[TRUE_SEG_INDICES] = filter_vessels_outside_pleura(sample[TRUE_SEG_INDICES], segmentation_fnames)
+
+    # Compute fine structure masks if configured
+    # Store as a single binary label map where value=1 indicates the combined fine mask
+    if fine_structure_masks is not None and fine_structure_masks.has_any_masks():
+        fine_mask_labels = compute_fine_structure_mask(
+            true_seg=sample[TRUE_SEG_INDICES],
+            segmentation_fnames=segmentation_fnames,
+            fine_structure_masks=fine_structure_masks,
+        )
+
+        # Always save the mask file (even if empty) so DataManager can discover the sample
+        sample[FINE_STRUCTURE_MASK] = fine_mask_labels
 
     # TODO remove this after label mapper has been created
     if sample[TRUE_SEG_INDICES].float().max().item() > 10.0:
@@ -296,6 +325,49 @@ def _crop_full_scan(sample: TensorDict, center: Tuple[int, int, int], patch_size
     sample = _metatensors_to_volumes_and_affine(sample, affine_key=AFFINE)
 
     return sample
+
+
+def compute_fine_structure_mask(true_seg: torch.Tensor,
+                                segmentation_fnames: Sequence[str],
+                                fine_structure_masks: FineStructureMasksConfig) -> torch.Tensor:
+    """Compute a single binary fine-structure mask from the configured target segmentations.
+
+    The resulting mask is the logical AND of applying each configured mask function to
+    its target segmentation(s). The output is a label map with values 0/1 and shape
+    [1, D, H, W].
+    """
+    spatial_shape = true_seg.shape[-3:]
+    combined_mask: Optional[torch.Tensor] = None
+
+    for group in fine_structure_masks.iter_groups():
+        per_target_masks: List[torch.Tensor] = []
+        for seg_fname in group.targets:
+            try:
+                seg_index = segmentation_fnames.index(seg_fname) + 1  # +1 because 0 is background
+            except ValueError:
+                logging.warning(
+                    'Segmentation fname "%s" not found in %s, skipping fine structure mask target.',
+                    seg_fname,
+                    segmentation_fnames,
+                )
+                continue
+
+            target_seg = (true_seg == seg_index).to(torch.float32)
+            channel_mask = group.compute_mask(target_seg)
+            if channel_mask.dim() == 4:
+                channel_mask = channel_mask.squeeze(0)
+            per_target_masks.append(channel_mask > 0)
+
+        if not per_target_masks:
+            continue
+
+        group_mask = torch.stack(per_target_masks, dim=0).all(dim=0)
+        combined_mask = group_mask if combined_mask is None else (combined_mask & group_mask)
+
+    if combined_mask is None:
+        combined_mask = torch.zeros(spatial_shape, dtype=torch.bool, device=true_seg.device)
+
+    return combined_mask.to(torch.int16).unsqueeze(0)
 
 
 def _make_inverter(transform: InvertibleTransform, transformed: MetaTensor) -> Callable[[torch.Tensor], torch.Tensor]:

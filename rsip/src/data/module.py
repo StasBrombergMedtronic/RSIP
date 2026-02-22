@@ -15,8 +15,8 @@ from rsip.src.utils.pytorch import MapDataset
 from rsip.src.utils.data_manager import DataManager
 from rsip.src.utils.io import read_scans
 
-from .patterns import CASE_ID, AUG, SERIES
-from .keys import IMG, TRUE_SEG_INDICES, AFFINE, INPUT_SEG_INDICES, SAMPLE_LABEL_WEIGHTS
+from .patterns import CASE_ID, AUG, SERIES, TRAIN_INPUT_SEG_PATTERN, TRAIN_FINE_MASK_PATTERN
+from .keys import IMG, TRUE_SEG_INDICES, AFFINE, INPUT_SEG_INDICES, SAMPLE_LABEL_WEIGHTS, FINE_STRUCTURE_MASK
 
 
 class SegmentationDataModule(LightningDataModule):
@@ -32,6 +32,7 @@ class SegmentationDataModule(LightningDataModule):
 
         self._manager = DataManager().add_src(src_directory, src_patterns, src_parameters)
         self._train_ratio = train_ratio
+        self._src_patterns = tuple(src_patterns)
         self._use_offline_augs = use_offline_augs
         self._max_num_train_cases = max_num_train_cases if max_num_train_cases is not None else float('inf')
         self._training_cases = (set() if training_cases is None else training_cases)
@@ -65,12 +66,25 @@ class SegmentationDataModule(LightningDataModule):
             training_list = group_random_partition(case_ids, self._train_ratio, seed=42)  # TODO check why `seed` does not seem to have an effect
             self._training_samples, self._validation_samples = [], []
 
-            for (attributes, (img_filename, true_seg_filename, *input_seg_filename)), training in zip(records, training_list):
+            for (attributes, filenames), training in zip(records, training_list):
+                # Unpack filenames: img, true_seg, and optionally input_seg and/or fine_mask
+                img_filename = filenames[0]
+                true_seg_filename = filenames[1]
+                optional_files = filenames[2:]  # Could be input_seg, fine_mask, or both
+                optional_patterns = self._src_patterns[2:]
+                
                 offline_aug = (attributes[AUG] != 'no-aug')
                 sample = {IMG: img_filename, TRUE_SEG_INDICES: true_seg_filename}
 
-                if input_seg_filename:
-                    sample[INPUT_SEG_INDICES] = input_seg_filename[0]
+                # Handle optional files based on their pattern templates
+                for opt_file, pattern in zip(optional_files, optional_patterns):
+                    if opt_file is None:
+                        continue
+                    if pattern == TRAIN_INPUT_SEG_PATTERN:
+                        sample[INPUT_SEG_INDICES] = opt_file
+                    elif pattern == TRAIN_FINE_MASK_PATTERN:
+                        sample[FINE_STRUCTURE_MASK] = opt_file
+                        
                 sample[SAMPLE_LABEL_WEIGHTS] = attributes[CASE_ID]
 
                 # Phantom should never be in the validation set

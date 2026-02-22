@@ -6,7 +6,7 @@ for computing centerlines from segmentation predictions.
 """
 
 from pathlib import Path
-from typing import Annotated, List, Optional, Sequence, Union
+from typing import Annotated, List, Optional, Union
 from warnings import warn
 
 import numpy as np
@@ -18,7 +18,11 @@ from useful_types import StrPath
 from rsip.scripts.models.evaluate import evaluate_using_paths
 from rsip.src.utils.io import load_nifti_np, save_nifti_np
 from rsip.src.centerlines.centerlines import LungPathsFinder
-from rsip.src.centerlines.enums_and_configs import EndpointMethod, TargetMethod
+from rsip.src.centerlines.enums_and_configs import (
+    EndpointMethod,
+    SliceCenteringIntensity,
+    TargetMethod,
+)
 from rsip.src.utils.data_manager.paths import locate_files
 from rsip.src.utils.loggers import set_logger
 from rsip.src.models.evaluation import iter_with_progress
@@ -136,7 +140,7 @@ def compute_centerlines_for_case(
 
         if only_vessels_in_lung:
             # Subtract lung tissue from tube segmentation
-            lung_seg_dialated = binary_dilation(lung_seg, iterations=1)
+            lung_seg_dialated = binary_dilation(lung_seg, iterations=5)
             tube_seg = tube_seg & lung_seg_dialated
 
     # Configure path finder based on centerline type
@@ -146,6 +150,7 @@ def compute_centerlines_for_case(
             is_distance_in_voxels=True,
             endpoints_method=EndpointMethod.LOCAL_MAX_DIST,
             target_method=TargetMethod.LUNG_SEG,
+            slice_centering_intensity=SliceCenteringIntensity.BRIGHT,
             split_tree_to_ccs=True
         )
     elif centerline_type == 'airways':
@@ -335,7 +340,7 @@ def compute_centerlines_using_paths(
 
         except Exception as e:
             warn(f'Error processing case {case_id}: {e}')
-            continue
+            raise e
 
     typer.echo(f'Completed processing {cases_processed} cases.')
 
@@ -417,16 +422,18 @@ def compute_using_paths(
 
 if __name__ == '__main__':
     # Example usage matching my_centerlines.py setup
-    data_dir = Path('C:\\Users\\ITAY_WEISS\\Documents\\lung_seg')
+    data_dir = Path('C:\\Users\\eytans.EYTNAN\\Documents\\lung_seg')
+    test_dir = 'test_data_nii'
     experiment = 'unet_sw0.0_clean_vessels'
-    num_case = 4
+    num_case = 3
 
     compute_using_paths(
         data_path=data_dir,
-        scan_file_pattern='test_data_nii/{series}/{case_id}/CT.nii.gz',
+        scan_file_pattern=f'{test_dir}/{{series}}/{{case_id}}/CT.nii.gz',
         vessel_seg_file_pattern=f'predictions/{experiment}/{{series}}/{{case_id}}/pred.nii.nii.gz',
         vessel_seg_labels=2,
-        probab_mat_file_pattern=f'predictions/{experiment}/{{series}}/{{case_id}}/pred_probmat.nii.nii.gz',
+        # f'predictions/{experiment}/{{series}}/{{case_id}}/pred_probmat.nii.nii.gz',
+        probab_mat_file_pattern=None,
         output_path=data_dir / 'predictions' / experiment,
         lung_seg_file_pattern=f'predictions/{experiment}/{{series}}/{{case_id}}/pred.nii.nii.gz',
         lung_seg_labels=[1, 2, 3, 4],
@@ -436,19 +443,19 @@ if __name__ == '__main__':
 
     compute_using_paths(
         data_path=data_dir,
-        scan_file_pattern='test_data_nii/{series}/{case_id}/CT.nii.gz',
-        vessel_seg_file_pattern='test_data_nii/{series}/{case_id}/vessels_seg.nii.gz',
+        scan_file_pattern=f'{test_dir}/{{series}}/{{case_id}}/CT.nii.gz',
+        vessel_seg_file_pattern=f'{test_dir}/{{series}}/{{case_id}}/vessels_seg.nii.gz',
         vessel_seg_labels=1,
-        output_path=data_dir / 'test_data_nii/{series}/{case_id}',
-        lung_seg_file_pattern='test_data_nii/{series}/{case_id}/lung_tissue_seg.nii.gz',
+        output_path=data_dir / f'{test_dir}/{{series}}/{{case_id}}',
+        lung_seg_file_pattern=f'{test_dir}/{{series}}/{{case_id}}/lung_tissue_seg.nii.gz',
         lung_seg_labels=1,
         centerline_type='vessels',
         only_vessels_in_lung=True,
         max_cases=num_case,
     )
 
-    src_data_dir = 'C:\\Users\\ITAY_WEISS\\Documents\\lung_seg\\test_data_nii'
-    pred_dir = f'C:\\Users\\ITAY_WEISS\\Documents\\lung_seg\\predictions\\{experiment}'
+    src_data_dir = str(data_dir / test_dir)
+    pred_dir = str(data_dir / 'predictions' / experiment)
     evaluate_using_paths(experiment_name=experiment,
                          gt_path=src_data_dir,
                          pleura_gt_file_pattern='{series}/{case_id}/lung_tissue_seg.nii.gz',

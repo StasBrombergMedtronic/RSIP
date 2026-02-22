@@ -69,20 +69,25 @@ class SegmentationPipeline:
         
         with log_duration('HU standardization'):
             # Standardize HU values by matching 5th and 95th percentiles to a set value, and fix outer extreme values
-            result[IMG]=standardize_HU_values(result[IMG].squeeze(0)).unsqueeze(0)
+            result[IMG] = standardize_HU_values(
+                result[IMG].squeeze(0),
+                device=self._device,
+            ).unsqueeze(0)
 
         affine = result.pop(AFFINE)
         pred_sample: TensorDict = {**result, AFFINE: affine}
 
         # Apply models one after the other, use the previous model's output as an (optional) input for the next model
         for model, cfg in self._models_cfgs:
+            binary_mode = getattr(cfg.train, 'binary_mode', False)
             predict(model, pred_sample,
                     device=self._device,
                     spacing=cfg.data.spacing,
                     patch_size=cfg.data.patch_size,
                     use_sliding_window=cfg.infer.use_sliding_window,
                     min_blob_size_mmc=cfg.infer.min_blob_size_mmc,
-                    background_down_weight_factor=cfg.infer.background_down_weight_factor)
+                    background_down_weight_factor=cfg.infer.background_down_weight_factor,
+                    binary_mode=binary_mode)
 
         pred_seg_indices_np = pred_sample[PRED_SEG_INDICES].numpy()[0]
         pred_sample[PRED_SEG_INDICES] = torch.tensor(pred_seg_indices_np).unsqueeze(0)
@@ -92,11 +97,36 @@ class SegmentationPipeline:
         sample.volumes[PRED_SEG_PROBS] = denormalize_orientation(pred_sample[PRED_SEG_PROBS])
         sample.volumes[IMG] = denormalize_orientation(pred_sample[IMG])
 
+        # Proactively release GPU memory before CuPy postprocessing
+        try:
+            del pred_sample
+            torch.cuda.empty_cache()
+            import cupy as cp
+            cp.get_default_memory_pool().free_all_blocks()
+            cp.get_default_pinned_memory_pool().free_all_blocks()
+            if torch.cuda.is_available():
+                free_bytes, total_bytes = torch.cuda.mem_get_info()
+                allocated = torch.cuda.memory_allocated()
+                reserved = torch.cuda.memory_reserved()
+                pool_used = cp.get_default_memory_pool().used_bytes()
+                logging.info(
+                    'GPU memory before postprocessing: free=%.2fGB total=%.2fGB allocated=%.2fGB reserved=%.2fGB cupy_pool_used=%.2fGB',
+                    free_bytes / (1024 ** 3),
+                    total_bytes / (1024 ** 3),
+                    allocated / (1024 ** 3),
+                    reserved / (1024 ** 3),
+                    pool_used / (1024 ** 3),
+                )
+        except Exception:
+            pass
+
         # Post process segmentation
         if self.perform_postprocessing:
             with log_duration('Postprocessing'):
-                seg_names = self._models_cfgs[0][1].data.segmentation_fnames
-                sample = post_process_segmentation(sample, seg_names, self.split_lesions_to_ccs)
+                cfg = self._models_cfgs[0][1]
+                seg_names = cfg.data.segmentation_fnames
+                binary_mode = getattr(cfg.train, 'binary_mode', False)
+                sample = post_process_segmentation(sample, seg_names, self.split_lesions_to_ccs, binary_mode)
 
         if self.compute_centerlines:
             with log_duration('computing centerlines'):

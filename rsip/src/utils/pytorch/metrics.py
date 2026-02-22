@@ -24,3 +24,28 @@ def compute_dice(batched_y_pred: torch.Tensor, batched_y_true: torch.Tensor, num
         raise ValueError(f'Unknown reduction mode: {reduction}')
 
     return dice
+
+
+def compute_masked_dice(y_pred: torch.Tensor, y_true: torch.Tensor, mask: torch.Tensor, 
+                        smooth: float = 1e-5) -> torch.Tensor:
+    """Compute dice coefficient only within the masked region.
+    
+    Args:
+        y_pred: Binary predictions [B, ...] or [B, 1, ...]
+        y_true: Binary ground truth [B, ...] or [B, 1, ...]
+        mask: Binary mask indicating region of interest [B, ...] or [B, 1, ...]
+        smooth: Smoothing factor to avoid division by zero
+        
+    Returns:
+        Dice coefficient within the masked region (scalar tensor)
+    """
+    # Flatten spatial dimensions
+    y_pred_flat = (y_pred * mask).flatten()
+    y_true_flat = (y_true * mask).flatten()
+    
+    intersection = (y_pred_flat * y_true_flat).sum()
+    pred_sum = y_pred_flat.sum()
+    true_sum = y_true_flat.sum()
+    
+    dice = (2.0 * intersection + smooth) / (pred_sum + true_sum + smooth)
+    return dice

@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import networkx as nx
 import numpy as np
 from scipy.spatial import cKDTree
+from skimage.measure import label as sk_label
 
 from evo.skeleton_graph.volume_tree import VolumeTree
 from evo.utils.run_interpolation_tree import interp_graph
@@ -39,13 +40,21 @@ def _sample_mask_points(mask: Optional[np.ndarray],
                         *,
                         sample_prob: float = 0.1,
                         rng: Optional[np.random.Generator] = None,
-                        surface_only: bool = False) -> np.ndarray:
-    """Return a sparse set of mask voxels (in mm) for visualization."""
+                        surface_only: bool = False,
+                        return_component_labels: bool = False) -> np.ndarray:
+    """Return a sparse set of mask voxels (in mm) for visualization.
+
+    When return_component_labels is True, a component id is appended as a 4th column.
+    """
     if mask is None:
-        return np.zeros((0, 3), dtype=float)
+        return np.zeros((0, 4), dtype=float) if return_component_labels else np.zeros((0, 3), dtype=float)
     mask = np.asarray(mask) > 0
     if mask.size == 0:
-        return np.zeros((0, 3), dtype=float)
+        return np.zeros((0, 4), dtype=float) if return_component_labels else np.zeros((0, 3), dtype=float)
+
+    component_labels: Optional[np.ndarray] = None
+    if return_component_labels:
+        component_labels = sk_label(mask, connectivity=1, background=0)
 
     if surface_only:
         inner = (
@@ -60,18 +69,22 @@ def _sample_mask_points(mask: Optional[np.ndarray],
 
     sample_prob = float(sample_prob)
     if sample_prob <= 0.0:
-        return np.zeros((0, 3), dtype=float)
+        return np.zeros((0, 4), dtype=float) if return_component_labels else np.zeros((0, 3), dtype=float)
 
     coords_idx = np.argwhere(mask)
     if coords_idx.size == 0:
-        return np.zeros((0, 3), dtype=float)
+        return np.zeros((0, 4), dtype=float) if return_component_labels else np.zeros((0, 3), dtype=float)
     if sample_prob < 1.0:
         rng = np.random.default_rng(0) if rng is None else rng
         keep = rng.random(coords_idx.shape[0]) < sample_prob
         coords_idx = coords_idx[keep]
         if coords_idx.size == 0:
-            return np.zeros((0, 3), dtype=float)
-    return coords_idx.astype(float) * np.asarray(voxel_size, dtype=float)
+            return np.zeros((0, 4), dtype=float) if return_component_labels else np.zeros((0, 3), dtype=float)
+    coords_mm = coords_idx.astype(float) * np.asarray(voxel_size, dtype=float)
+    if not return_component_labels:
+        return coords_mm
+    labels = component_labels[coords_idx[:, 0], coords_idx[:, 1], coords_idx[:, 2]]
+    return np.column_stack((coords_mm, labels.astype(float)))
 
 
 def _sample_lung_surface_points(lung_mask: np.ndarray,
@@ -84,6 +97,44 @@ def _sample_lung_surface_points(lung_mask: np.ndarray,
         lung_mask, voxel_size, sample_prob=sample_prob, rng=rng, surface_only=True)
 
 
+def _histogram(values: np.ndarray, bins: int = 10) -> Dict[float, int]:
+    if values.size == 0:
+        return {}
+    clean = values[np.isfinite(values)]
+    if clean.size == 0:
+        return {}
+    min_val = float(clean.min())
+    max_val = float(clean.max())
+    if max_val == min_val:
+        return {max_val: int(clean.size)}
+    counts, edges = np.histogram(clean, bins=bins)
+    centers = (edges[:-1] + edges[1:]) / 2.0
+    return {float(center): int(count) for center, count in zip(centers, counts)}
+
+
+def _sample_scan_intensities(nodes: Sequence[Any],
+                             scan: Optional[np.ndarray]) -> np.ndarray:
+    if scan is None:
+        return np.zeros((0,), dtype=float)
+    scan_arr = np.asarray(scan)
+    scan_arr = np.squeeze(scan_arr)
+    if scan_arr.ndim != 3:
+        return np.zeros((0,), dtype=float)
+    shape = scan_arr.shape
+    intensities: List[float] = []
+    for node in nodes:
+        coords = np.asarray(getattr(node, 'zyx_vox', None), dtype=float)
+        if coords.shape != (3,):
+            continue
+        idx = np.rint(coords).astype(int)
+        if np.any(idx < 0) or np.any(idx >= shape):
+            continue
+        intensities.append(float(scan_arr[tuple(idx)]))
+    if not intensities:
+        return np.zeros((0,), dtype=float)
+    return np.asarray(intensities, dtype=float)
+
+
 @dataclass(frozen=True)
 class VesselConnectivityResult(MetricResult):
     recall: float
@@ -94,6 +145,10 @@ class VesselConnectivityResult(MetricResult):
     fp_median: float
     fp_mean: float
     fp_max: float
+    fn_radii_hist: Dict[float, int] = field(default_factory=dict)
+    fp_radii_hist: Dict[float, int] = field(default_factory=dict)
+    fn_intensity_hist: Dict[float, int] = field(default_factory=dict)
+    fp_intensity_hist: Dict[float, int] = field(default_factory=dict)
     gt_lung_trace_points: np.ndarray = field(
         default_factory=lambda: np.zeros((0, 3), dtype=float))
     gt_vessel_trace_points: np.ndarray = field(
@@ -117,6 +172,10 @@ class VesselConnectivityResult(MetricResult):
             'fp_median': self.fp_median,
             'fp_mean': self.fp_mean,
             'fp_max': self.fp_max,
+            'fn_radii_hist': self.fn_radii_hist,
+            'fp_radii_hist': self.fp_radii_hist,
+            'fn_intensity_hist': self.fn_intensity_hist,
+            'fp_intensity_hist': self.fp_intensity_hist,
             'gt_lung_trace_points': self.gt_lung_trace_points.tolist(),
             'gt_vessel_trace_points': self.gt_vessel_trace_points.tolist(),
             'pred_vessel_trace_points': self.pred_vessel_trace_points.tolist(),
@@ -140,6 +199,7 @@ class VesselConnectivityMetric(Metric[VesselConnectivityResult]):
         gt_vessel_mask: Optional[np.ndarray] = None,
         pred_vessel_mask: Optional[np.ndarray] = None,
         vessel_sample_prob: float = 0.15,
+        scan_volume: Optional[np.ndarray] = None,
     ) -> VesselConnectivityResult:
         if not gt_paths:
             raise ValueError(
@@ -195,6 +255,7 @@ class VesselConnectivityMetric(Metric[VesselConnectivityResult]):
             sample_prob=vessel_sample_prob,
             rng=np.random.default_rng(1),
             surface_only=True,
+            return_component_labels=True,
         )
         pred_vessel_trace_points = _sample_mask_points(
             pred_vessel_mask,
@@ -202,13 +263,14 @@ class VesselConnectivityMetric(Metric[VesselConnectivityResult]):
             sample_prob=vessel_sample_prob,
             rng=np.random.default_rng(2),
             surface_only=True,
+            return_component_labels=True,
         )
 
         gt_graph = nx.Graph()
         pred_graph = nx.Graph()
         fn_nodes: set[Any] = set()
         fp_nodes: set[Any] = set()
-        node_to_label: Dict[Any, Tuple[float, float, float, int]] = {}
+        node_to_label: Dict[Any, Tuple[float, float, float, float, int]] = {}
         gt_near_lung_nodes = 0
         pred_near_lung_nodes = 0
 
@@ -221,7 +283,7 @@ class VesselConnectivityMetric(Metric[VesselConnectivityResult]):
             distances, _ = pred_tree.query(tree_vox)
             lung_distances, _ = gt_lung_tree.query(tree_vox)
             for i, node in enumerate(tree_nodes):
-                near_lung = lung_distances[i] < max(1, node.radius)
+                near_lung = lung_distances[i] < max(1, 2 * node.radius)
                 if near_lung:
                     gt_near_lung_nodes += 1
                     if distances[i] >= max(2, 0.4 * node.radius):
@@ -255,7 +317,7 @@ class VesselConnectivityMetric(Metric[VesselConnectivityResult]):
             distances, _ = gt_tree.query(tree_vox)
             lung_distances, _ = pred_lung_tree.query(tree_vox)
             for i, node in enumerate(tree_nodes):
-                near_lung = lung_distances[i] < max(1, node.radius)
+                near_lung = lung_distances[i] < max(1, 2 * node.radius)
                 if near_lung:
                     pred_near_lung_nodes += 1
                     if distances[i] >= max(2, 0.4 * node.radius):
@@ -287,6 +349,15 @@ class VesselConnectivityMetric(Metric[VesselConnectivityResult]):
         pred_tp = max(float(pred_near_lung_nodes) - fp_count, 0.0)
         precision = pred_tp / \
             float(pred_near_lung_nodes) if pred_near_lung_nodes > 0 else 1.0
+
+        fn_radii_hist = _histogram(
+            np.array([node.radius for node in fn_nodes], dtype=float))
+        fp_radii_hist = _histogram(
+            np.array([node.radius for node in fp_nodes], dtype=float))
+        fn_intensity_hist = _histogram(
+            _sample_scan_intensities(fn_nodes, scan_volume))
+        fp_intensity_hist = _histogram(
+            _sample_scan_intensities(fp_nodes, scan_volume))
 
         def _sparsify_interploated_graphs(graph: nx.Graph, missed_graph: nx.Graph, non_interp_trees: List[VolumeTree]) -> Tuple[nx.Graph, nx.Graph]:
             sparsified_graph = nx.Graph()
@@ -326,8 +397,14 @@ class VesselConnectivityMetric(Metric[VesselConnectivityResult]):
 
         def _add_labels(positions: Dict[Any, np.ndarray]) -> None:
             for node, pos in positions.items():
-                node_to_label[node] = (float(pos[0]), float(
-                    pos[1]), float(pos[2]), id(node))
+                radius = float(getattr(node, 'radius', 0.0))
+                node_to_label[node] = (
+                    float(pos[0]),
+                    float(pos[1]),
+                    float(pos[2]),
+                    radius,
+                    id(node),
+                )
 
         gt_positions = {n: np.asarray(
             n.zyx_mm(first_voxel_size), dtype=float) for n in gt_graph.nodes}
@@ -357,6 +434,10 @@ class VesselConnectivityMetric(Metric[VesselConnectivityResult]):
             fp_median=fp_median,
             fp_mean=fp_mean,
             fp_max=fp_max,
+            fn_radii_hist=fn_radii_hist,
+            fp_radii_hist=fp_radii_hist,
+            fn_intensity_hist=fn_intensity_hist,
+            fp_intensity_hist=fp_intensity_hist,
             gt_graph=relabel(gt_graph),
             pred_graph=relabel(pred_graph),
             fn_graph=relabel(fn_graph),

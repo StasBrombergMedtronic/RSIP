@@ -1,5 +1,8 @@
 from rsip.src.centerlines.volume_tree_utils import write_volume_tree_list
-from rsip.src.centerlines.utils import reslice_plane, farthest_point_from_boundary, affine_to_voxel_sizes, fast_binary_closing_gpu, fast_gray_dilation, circularity_score, get_central_component
+from rsip.src.centerlines.utils import (
+    affine_to_voxel_sizes,
+    fast_distance_transform_edt,
+)
 from rsip.src.utils.volumes.mask_ops import remove_small_cc
 from rsip.src.utils.io import load_nifti_np, save_nifti_np, write_ctvolume
 from rsip.src.centerlines.enums_and_configs import EndpointMethod, VelocityInSeg, TargetMethod, SliceCenteringMethod, SliceCenteringIntensity
@@ -11,10 +14,9 @@ import logging
 
 import numpy as np
 from scipy.ndimage import binary_fill_holes
-from scipy.ndimage import distance_transform_edt
 # from cucim.skimage.morphology import distance_transform_edt
 from skimage.morphology import skeletonize
-from scipy.ndimage import binary_dilation, grey_dilation
+from scipy.ndimage import binary_dilation
 import skfmm
 
 logging.basicConfig(level=logging.INFO,
@@ -34,6 +36,9 @@ class LungPathsFinder:
                  possible_locations_mask: np.ndarray | None = None,
                  endpoints_method: EndpointMethod = EndpointMethod.LOCAL_MAX_DIST,
                  velocity_in_seg: VelocityInSeg = VelocityInSeg.HU,
+                 target_map_neighborhood_radius: int = 15,
+                 target_map_neighborhood_velocity: float = 1,
+                 seg_closing_size: int = 9,
                  target_method: TargetMethod = TargetMethod.THICK_TUBES,
                  slice_centering_method: SliceCenteringMethod = SliceCenteringMethod.ONLY_CENTRAL_COMPONENT,
                  slice_centering_intensity: SliceCenteringIntensity = SliceCenteringIntensity.DARK,
@@ -46,6 +51,9 @@ class LungPathsFinder:
         - possible_locations_mask (np.ndarray|None): Optional mask to restrict possible path locations.
         - endpoints_method (EndpointMethod): Method to detect endpoints in the segmentation.
         - velocity_in_seg (VelocityInSeg): Method to compute the velocity map within the segmentation.
+        - target_map_neighborhood_radius (int): Dilation radius around target map for optional velocity boost.
+        - target_map_neighborhood_velocity (float): Velocity assigned to target map neighborhood voxels.
+        - seg_closing_size (int): Cubic closing kernel size for optional seg-closing shell fill in the velocity map.
         - target_method (TargetMethod): Method to create the target map.
         - split_tree_to_ccs (bool): Whether to split the volume tree into connected components.
         '''
@@ -54,7 +62,11 @@ class LungPathsFinder:
         self.target_map_factory = TargetMapFactory(
             method=target_method, target_map_boundary_dist=target_map_boundary_dist, is_distance_in_voxels=is_distance_in_voxels)
         self.velocity_map_factory = VelocityMapFactory(
-            velocity_in_seg=velocity_in_seg, possible_locations_mask=possible_locations_mask)
+            velocity_in_seg=velocity_in_seg,
+            possible_locations_mask=possible_locations_mask,
+            target_map_neighborhood_radius=target_map_neighborhood_radius,
+            target_map_neighborhood_velocity=target_map_neighborhood_velocity,
+            seg_closing_size=seg_closing_size)
         self.endpoint_map_factory = EndpointMapFactory(method=endpoints_method)
         self.volume_tree_creator = VolumeTreeCreator(
             slice_centering_method, split_tree_to_ccs, slice_centering_intensity)
@@ -67,9 +79,9 @@ class LungPathsFinder:
         seg_reachable = tube_seg.copy()
         seg_reachable[~np.isfinite(travel_time)] = 0
 
-        dist_from_boundary = distance_transform_edt(tube_seg > 0)
+        dist_from_boundary = fast_distance_transform_edt(tube_seg > 0)
         voxel_sizes = affine_to_voxel_sizes(affine)
-        dist_from_boundary_mm = distance_transform_edt(
+        dist_from_boundary_mm = fast_distance_transform_edt(
             tube_seg > 0, sampling=voxel_sizes)
 
         return travel_time, seg_reachable, dist_from_boundary, dist_from_boundary_mm
@@ -101,7 +113,7 @@ class LungPathsFinder:
 
         logger.info("Computing velocity map...")
         velocity = self.velocity_map_factory.make_velocity_map(
-            scan=scan, seg=tube_seg, proba_mat=proba_mat)
+            scan=scan, seg=tube_seg, target_map=target_map, proba_mat=proba_mat)
 
         logger.info("Computing geodesics...")
         travel_time, seg_reachable, dist_from_boundary, dist_from_boundary_mm = self._calc_geodesics(

@@ -40,6 +40,10 @@ def _pathify_nested(paths_by_case: Sequence[Sequence[StrPath]], index: int) -> L
     return [Path(path) for path in paths_by_case[index]]
 
 
+def _paths_by_case(paths: Sequence[Path]) -> Dict[str, Path]:
+    return {path.parent.name: path for path in paths}
+
+
 def evaluate_using_data_and_predict_paths(pleura_paths: List[StrPath],
                                           lesion_paths: List[StrPath],
                                           vessel_seg_paths: List[StrPath],
@@ -47,6 +51,8 @@ def evaluate_using_data_and_predict_paths(pleura_paths: List[StrPath],
                                           predict_paths: List[StrPath],
                                           vessels_graph_gt_paths: List[List[StrPath]],
                                           vessels_graph_pred_paths: List[List[StrPath]],
+                                          case_paths: Optional[List[StrPath]] = None,
+                                          scan_paths: Optional[List[StrPath]] = None,
                                           process_pleura: bool = True,
                                           process_lesions: bool = True,
                                           process_vessels: bool = True) -> List[EvaluationRecord]:
@@ -63,11 +69,15 @@ def evaluate_using_data_and_predict_paths(pleura_paths: List[StrPath],
     airway_paths : list[str | Path]
         Ground-truth airway segmentation volumes.
     predict_paths : list[str | Path]
-        Predicted volume paths, aligned with `pleura_paths` order.
+        Predicted volume paths, aligned with `case_paths` (or `pleura_paths`) order.
     vessels_graph_gt_paths : list[list[str | Path]]
         Per-case vessel graph ground-truth paths.
     vessels_graph_pred_paths : list[list[str | Path]]
         Per-case vessel graph prediction paths.
+    case_paths : list[str | Path], optional
+        Paths used to align cases and predictions. Defaults to `pleura_paths`.
+    scan_paths : list[str | Path], optional
+        CT scan paths used for spacing fallback and vessel intensity histograms.
     process_pleura : bool
         Whether to compute pleura metrics.
     process_lesions : bool
@@ -81,39 +91,40 @@ def evaluate_using_data_and_predict_paths(pleura_paths: List[StrPath],
         Metrics and metadata for each case.
     """
     pleura_gt_paths = _pathify_many(pleura_paths)
+    case_paths_list = _pathify_many(
+        case_paths) if case_paths is not None else pleura_gt_paths
+    scan_paths_list = _pathify_many(scan_paths) if scan_paths else []
     pred_paths = _pathify_many(predict_paths)
-    lesion_map = {
-        path.parent.name: path for path in _pathify_many(lesion_paths)
-    }
-    vessel_seg_map = {
-        path.parent.name: path for path in _pathify_many(vessel_seg_paths)
-    }
-    airway_map = {
-        path.parent.name: path for path in _pathify_many(airway_paths)
-    }
+    lesion_map = _paths_by_case(_pathify_many(lesion_paths))
+    vessel_seg_map = _paths_by_case(_pathify_many(vessel_seg_paths))
+    airway_map = _paths_by_case(_pathify_many(airway_paths))
+    pleura_map = _paths_by_case(pleura_gt_paths)
+    scan_map = _paths_by_case(scan_paths_list)
 
-    if len(pleura_gt_paths) != len(pred_paths):
+    if len(case_paths_list) != len(pred_paths):
         raise ValueError(
-            'Number of GT (pleura) paths and prediction paths must match.')
+            'Number of case paths and prediction paths must match.')
 
-    cases: List[Tuple[Path, Path, Optional[Path], List[Path], List[Path]]] = [
+    cases: List[Tuple[Path, Path, Optional[Path], Optional[Path], Optional[Path], Optional[Path], Optional[Path], List[Path], List[Path]]] = [
         (
+            case_path,
             pred,
-            pleura,
-            lesion_map.get(pleura.parent.name),
-            vessel_seg_map.get(pleura.parent.name),
-            airway_map.get(pleura.parent.name),
+            pleura_map.get(case_path.parent.name),
+            lesion_map.get(case_path.parent.name),
+            vessel_seg_map.get(case_path.parent.name),
+            airway_map.get(case_path.parent.name),
+            scan_map.get(case_path.parent.name),
             _pathify_nested(vessels_graph_gt_paths, index),
             _pathify_nested(vessels_graph_pred_paths, index),
         )
-        for index, (pleura, pred) in enumerate(zip(pleura_gt_paths, pred_paths))
+        for index, (case_path, pred) in enumerate(zip(case_paths_list, pred_paths))
     ]
 
     evaluations: List[EvaluationRecord] = []
     iterable = iter_with_progress(
         cases, desc='Evaluating', enable=len(cases) > 1)
 
-    for pred_path, pleura_path, lesion_path, vessel_seg_path, airway_path, vessels_graph_gt, vessels_graph_pred in iterable:
+    for case_path, pred_path, pleura_path, lesion_path, vessel_seg_path, airway_path, scan_path, vessels_graph_gt, vessels_graph_pred in iterable:
         metrics = evaluate_single_gt_pred_pair(
             pleura_gt_path=pleura_path,
             pred_path=pred_path,
@@ -122,31 +133,33 @@ def evaluate_using_data_and_predict_paths(pleura_paths: List[StrPath],
             airway_gt_path=airway_path,
             vessels_graph_gt_paths=vessels_graph_gt,
             vessels_graph_pred_paths=vessels_graph_pred,
+            scan_path=scan_path,
             process_pleura=process_pleura,
             process_lesions=process_lesions,
             process_vessels=process_vessels,
         )
         evaluations.append(
             EvaluationRecord(
-                gt_path=pleura_path,
+                gt_path=case_path,
                 pred_path=pred_path,
                 lesion_path=lesion_path,
                 vessels_graph_gt_paths=vessels_graph_gt,
                 vessels_graph_pred_paths=vessels_graph_pred,
                 metrics=metrics,
-                case_id=_infer_case_id(pleura_path, pred_path),
+                case_id=_infer_case_id(case_path, pred_path),
             )
         )
     return evaluations
 
 
-def evaluate_single_gt_pred_pair(pleura_gt_path: StrPath,
+def evaluate_single_gt_pred_pair(pleura_gt_path: Optional[StrPath],
                                  lesion_gt_path: Optional[StrPath],
                                  vessels_graph_gt_paths: List[StrPath],
                                  vessels_graph_pred_paths: List[StrPath],
                                  vessel_seg_gt_path: Optional[StrPath],
                                  airway_gt_path: Optional[StrPath],
                                  pred_path: StrPath,
+                                 scan_path: Optional[StrPath] = None,
                                  process_pleura: bool = True,
                                  process_lesions: bool = True,
                                  process_vessels: bool = True) -> EvaluationMetrics:
@@ -159,33 +172,42 @@ def evaluate_single_gt_pred_pair(pleura_gt_path: StrPath,
     pleura_gt_data, _, pleura_gt_header = load_nifti_np(
         str(pleura_gt_path), IAL_orientation=True) if pleura_gt_path is not None else (None, None, None)
 
-    lesion_gt_data, _, _ = load_nifti_np(
+    lesion_gt_data, _, lesion_gt_header = load_nifti_np(
         str(lesion_gt_path), IAL_orientation=True) if lesion_gt_path is not None else (None, None, None)
 
-    vessel_seg_gt_data, _, _ = load_nifti_np(
+    vessel_seg_gt_data, _, vessel_seg_gt_header = load_nifti_np(
         str(vessel_seg_gt_path), IAL_orientation=True) if vessel_seg_gt_path is not None else (None, None, None)
 
-    airway_gt_data, _, _ = load_nifti_np(
+    airway_gt_data, _, airway_gt_header = load_nifti_np(
         str(airway_gt_path), IAL_orientation=True) if airway_gt_path is not None else (None, None, None)
 
-    pred_data, _, _ = load_nifti_np(str(pred_path), IAL_orientation=True)
-    spacing = pleura_gt_header.get_zooms()[:3]
+    pred_data, _, pred_header = load_nifti_np(
+        str(pred_path), IAL_orientation=True)
+
+    spacing = None
+    for header in (pleura_gt_header, lesion_gt_header, vessel_seg_gt_header, airway_gt_header, pred_header):
+        if header is not None:
+            spacing = header.get_zooms()[:3]
+            break
 
     pleura_metric = None
     if process_pleura:
-        pleura_gt_bool = pleura_gt_data.astype(bool)
-        if airway_gt_data is not None:
-            pleura_gt_bool &= ~airway_gt_data.astype(bool)
-        if vessel_seg_gt_data is not None:
-            pleura_gt_bool &= ~vessel_seg_gt_data.astype(bool)
-        if lesion_gt_data is not None:
-            pleura_gt_bool &= ~lesion_gt_data.astype(bool)
+        if pleura_gt_data is None:
+            warn('Skipping pleura metric because pleura GT was not provided for this case.')
+        else:
+            pleura_gt_bool = pleura_gt_data.astype(bool)
+            if airway_gt_data is not None:
+                pleura_gt_bool &= ~airway_gt_data.astype(bool)
+            if vessel_seg_gt_data is not None:
+                pleura_gt_bool &= ~vessel_seg_gt_data.astype(bool)
+            if lesion_gt_data is not None:
+                pleura_gt_bool &= ~lesion_gt_data.astype(bool)
 
-        pleura_metric = PleuraErrorMetric().evaluate(
-            pred=pred_data,
-            gt=pleura_gt_bool,
-            spacing=spacing,
-        )
+            pleura_metric = PleuraErrorMetric().evaluate(
+                pred=pred_data,
+                gt=pleura_gt_bool,
+                spacing=spacing,
+            )
 
     lesion_metric = None
     if process_lesions and lesion_gt_path is not None:
@@ -197,18 +219,42 @@ def evaluate_single_gt_pred_pair(pleura_gt_path: StrPath,
 
     vessel_metric = None
     if process_vessels and vessels_graph_gt_paths and vessels_graph_pred_paths:
-        lung_mask = pleura_gt_data.astype(bool)
-        gt_vessel_mask = vessel_seg_gt_data.astype(
-            bool) if vessel_seg_gt_data is not None else None
-        pred_vessel_mask = pred_data == VESSEL_CLASS_LABEL if pred_data is not None else None
-        vessel_metric = VesselConnectivityMetric().evaluate(
-            pred_paths=vessels_graph_pred_paths,
-            gt_paths=vessels_graph_gt_paths,
-            gt_lung_mask=lung_mask,
-            pred_lung_mask=pred_data == 1,
-            gt_vessel_mask=gt_vessel_mask,
-            pred_vessel_mask=pred_vessel_mask,
-        )
+        if pleura_gt_data is None:
+            warn(
+                'Skipping vessel metric because pleura GT (lung mask) was not provided for this case.')
+        else:
+            lung_mask = pleura_gt_data.astype(bool)
+            gt_vessel_mask = vessel_seg_gt_data.astype(
+                bool) if vessel_seg_gt_data is not None else None
+            pred_vessel_mask = pred_data == VESSEL_CLASS_LABEL if pred_data is not None else None
+            scan_data = None
+            scan_candidate = None
+            scan_source = None
+            if scan_path is not None:
+                scan_candidate = Path(scan_path)
+                scan_source = 'pattern'
+            elif pleura_gt_path is not None:
+                scan_candidate = Path(pleura_gt_path).parent / 'CT.nii.gz'
+            if scan_candidate is not None:
+                if scan_candidate.exists():
+                    try:
+                        scan_data, _, _ = load_nifti_np(
+                            str(scan_candidate), IAL_orientation=True)
+                    except Exception as exc:  # pragma: no cover - best effort scan load
+                        warn(
+                            f'Failed to load CT scan for vessel intensity histogram from {scan_candidate}: {exc}')
+                elif scan_source is not None:
+                    warn(
+                        f'CT scan not found for vessel intensity histogram at {scan_candidate}')
+            vessel_metric = VesselConnectivityMetric().evaluate(
+                pred_paths=vessels_graph_pred_paths,
+                gt_paths=vessels_graph_gt_paths,
+                gt_lung_mask=lung_mask,
+                pred_lung_mask=pred_data == 1,
+                gt_vessel_mask=gt_vessel_mask,
+                pred_vessel_mask=pred_vessel_mask,
+                scan_volume=scan_data,
+            )
     elif process_vessels:
         warn('Skipping vessel metric because vessel graphs were not provided for this case.')
 
@@ -227,6 +273,8 @@ def create_report_using_data_and_predict_paths(pleura_paths: List[StrPath],
                                                vessels_graph_gt_paths: List[List[StrPath]],
                                                vessels_graphs_pred_paths: List[List[StrPath]],
                                                dst_directory: StrPath,
+                                               case_paths: Optional[List[StrPath]] = None,
+                                               scan_paths: Optional[List[StrPath]] = None,
                                                experiment_name: Optional[str] = None,
                                                include_figures: bool = False,
                                                process_pleura: bool = True,
@@ -242,6 +290,8 @@ def create_report_using_data_and_predict_paths(pleura_paths: List[StrPath],
         predict_paths=predict_paths,
         vessels_graph_gt_paths=vessels_graph_gt_paths,
         vessels_graph_pred_paths=vessels_graphs_pred_paths,
+        case_paths=case_paths,
+        scan_paths=scan_paths,
         process_pleura=process_pleura,
         process_lesions=process_lesions,
         process_vessels=process_vessels,
@@ -259,7 +309,11 @@ def create_report_using_data_and_predict_paths(pleura_paths: List[StrPath],
     )
 
 
-def _infer_case_id(gt_path: Path, pred_path: Path) -> str:
+def _infer_case_id(gt_path: Optional[Path], pred_path: Path) -> str:
+    if gt_path is not None:
+        series = gt_path.parent.parent.name
+        case_id_part = gt_path.parent.name
+        return f'{series}_{case_id_part}'
     series = pred_path.parent.parent.name
     case_id_part = pred_path.parent.name
     return f'{series}_{case_id_part}'
@@ -345,7 +399,9 @@ def _discover_gt_pred_pairs(gt_directory: StrPath,
 def evaluate_using_paths(gt_path: Annotated[str, Option(
         '--gt-path', prompt=True, help='Directory that stores the ground-truth volumes.')] = '/workspace/data',
         pleura_gt_file_pattern: Annotated[str, Option(
-            '--pleura-gt-file-pattern', prompt=True, help='Glob pattern (relative to --gt-path) that selects pleura CT volumes.')] = RAW_IMG_PATTERN,
+            '--pleura-gt-file-pattern', prompt=True, help='Glob pattern (relative to --gt-path) that selects pleura segmentation volumes.')] = RAW_IMG_PATTERN,
+        scan_file_pattern: Annotated[str, Option(
+            '--scan-file-pattern', prompt=True, help='Glob pattern (relative to --gt-path) that selects CT scan volumes.')] = RAW_IMG_PATTERN,
         lesion_gt_file_pattern: Annotated[str, Option(
             '--lesion-gt-file-pattern', prompt=True, help='Glob pattern (relative to --gt-path) that selects lesion segmentation files.')] = '{series}/{case_id}/lesions_seg.nii.gz',
         vessels_graph_gt_file_pattern: Annotated[str, Option(
@@ -378,18 +434,31 @@ def evaluate_using_paths(gt_path: Annotated[str, Option(
     """CLI entrypoint: discover files, run evaluation, and save a report."""
     set_logger()
 
-    gt_paths, pred_paths = _discover_gt_pred_pairs(
+    case_pattern = pleura_gt_file_pattern if process_pleura else scan_file_pattern
+    if not case_pattern:
+        raise ValueError(
+            'Case discovery pattern is empty; provide --scan-file-pattern or --pleura-gt-file-pattern.')
+
+    case_paths, pred_paths = _discover_gt_pred_pairs(
         gt_directory=gt_path,
-        gt_pattern=pleura_gt_file_pattern,
+        gt_pattern=case_pattern,
         predict_directory=predict_path,
         pred_pattern=pred_file_pattern,
     )
 
     # Limit number of cases if specified
     if max_cases is not None:
-        gt_paths = gt_paths[:max_cases]
+        case_paths = case_paths[:max_cases]
         pred_paths = pred_paths[:max_cases]
 
+    pleura_paths: List[Path] = []
+    use_pleura = bool(pleura_gt_file_pattern) and (
+        process_pleura or pleura_gt_file_pattern != scan_file_pattern)
+    if use_pleura:
+        pleura_paths = _discover_paths(gt_path, pleura_gt_file_pattern)
+
+    scan_paths = _discover_paths(
+        gt_path, scan_file_pattern) if scan_file_pattern else []
     lesion_paths = _discover_paths(gt_path, lesion_gt_file_pattern)
     vessel_seg_paths = _discover_paths(gt_path, vessels_seg_gt_file_pattern)
     airway_paths = _discover_paths(gt_path, airway_gt_file_pattern)
@@ -400,18 +469,20 @@ def evaluate_using_paths(gt_path: Annotated[str, Option(
         predict_path, vessels_pred_file_pattern)
 
     vessels_gt_lists = [vessels_graph_gt_map.get(
-        Path(gt).parent.name, []) for gt in gt_paths]
+        Path(case_path).parent.name, []) for case_path in case_paths]
     vessels_pred_lists = [vessels_graph_pred_map.get(
-        Path(pred).parent.name, []) for pred in pred_paths]
+        Path(case_path).parent.name, []) for case_path in case_paths]
 
     report_path = create_report_using_data_and_predict_paths(
-        pleura_paths=gt_paths,
+        pleura_paths=pleura_paths,
         lesion_paths=lesion_paths,
         predict_paths=pred_paths,
         vessels_graph_gt_paths=vessels_gt_lists,
         vessels_graphs_pred_paths=vessels_pred_lists,
         vessel_seg_paths=vessel_seg_paths,
         airway_paths=airway_paths,
+        case_paths=case_paths,
+        scan_paths=scan_paths,
         dst_directory=report_dir,
         experiment_name=experiment_name,
         include_figures=include_figures,

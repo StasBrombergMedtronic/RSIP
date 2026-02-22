@@ -28,8 +28,7 @@ def download_sheet_csv(url: str) -> str:
 
 	decoded = _decode_csv_payload(payload)
 	sanitized = _collapse_multiline_cells(decoded)
-	snapshot_path = _persist_csv_snapshot(normalized_url, sanitized)
-	logging.info('Saved Google Sheet snapshot to %s', snapshot_path)
+	logging.info('Downloaded and sanitized Google Sheet CSV from %s', normalized_url)
 
 	return sanitized
 
@@ -49,22 +48,6 @@ def normalize_sheet_url(url: str) -> str:
 		return url
 
 	return f'https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&gid={gid}'
-
-
-
-def _persist_csv_snapshot(url: str, csv_text: str) -> Path:
-	"""Persist the sanitized CSV text in rsip/data using a deterministic filename."""
-	_DATA_DIRECTORY.mkdir(parents=True, exist_ok=True)
-	sheet_id, gid = _extract_sheet_identifiers(parse.urlparse(url))
-	encoded = csv_text.encode('utf-8')
-	if sheet_id:
-		filename = f'{sheet_id}-gid{gid}.csv'
-	else:
-		checksum = hashlib.sha1(encoded).hexdigest()[:8]
-		filename = f'unknown-sheet-{checksum}.csv'
-	path = _DATA_DIRECTORY / filename
-	path.write_bytes(encoded)
-	return path
 
 
 def _decode_csv_payload(payload: bytes) -> str:

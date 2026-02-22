@@ -1,10 +1,20 @@
+from abc import ABC, abstractmethod
+from typing import Iterable, Tuple, Optional, Dict, Any, List
+
 import torch
-from typing import Iterable, Tuple, Optional, Dict, Any
 from monai.losses import TverskyLoss as MonaiTverskyLoss
 
 
+class BatchAwareLoss(torch.nn.Module, ABC):
+    """Losses that require extra batch context should implement this base class."""
+
+    @abstractmethod
+    def forward(self, y_pred: torch.Tensor, y_true: torch.Tensor, batch: Optional[Dict[str, Any]] = None) -> torch.Tensor:
+        raise NotImplementedError
+
+
 class WeightedLossWrapper(torch.nn.Module):
-    def __init__(self, weights_and_losses: Iterable[Tuple[float, torch.nn.Module]], ignore_empty_channels: bool = False):
+    def __init__(self, weights_and_losses: Iterable[Tuple[float, torch.nn.Module]], ignore_empty_channels: bool = False, binary_mode: bool = False):
         super().__init__()
 
         self._losses = torch.nn.ModuleList()
@@ -18,7 +28,13 @@ class WeightedLossWrapper(torch.nn.Module):
         #self._weights.div_(self._weights.sum())
 
         self.ignore_empty_channels = ignore_empty_channels
+        self._binary_mode = binary_mode
         self._sample_label_weights: Optional[torch.Tensor] = None
+        self._batch: Optional[Dict[str, Any]] = None
+
+    def set_batch(self, batch: Optional[Dict[str, Any]]) -> None:
+        """Store batch for losses that need additional context (e.g., masks)."""
+        self._batch = batch
 
     def set_sample_label_weights(self, weights: Optional[torch.Tensor]) -> None:
         """Attach per-sample class weights that will be fused with the static loss weights."""
@@ -37,8 +53,22 @@ class WeightedLossWrapper(torch.nn.Module):
         if class_weights.numel() != y_pred.shape[1]:
             raise ValueError(f'Number of class weights ({class_weights.numel()}) does not match number of output channels ({y_pred.shape[1]})')
 
-        loss_val = loss(y_pred, y_true)
-        loss_val = loss_val.mean(dim=(2, 3, 4), keepdim=True)  # Some losses apply `reduction=None` also to spatial dimensions, so they need to be reduced manually
+        if isinstance(loss, BatchAwareLoss):
+            if self._batch is None:
+                raise ValueError('Batch-aware loss was used without batch context.')
+            loss_val = loss(y_pred, y_true, batch=self._batch)
+        else:
+            loss_val = loss(y_pred, y_true)
+        
+        # Handle different loss output shapes
+        if loss_val.dim() > 2:
+            # Spatial loss output [B, C, H, W, D] - reduce spatial dims
+            loss_val = loss_val.mean(dim=(2, 3, 4), keepdim=True)
+        elif loss_val.dim() == 0:
+            # Scalar loss - already reduced, just return with weights applied
+            # For scalar losses, we can't apply per-class weights, so just apply first weight
+            return loss_val * class_weights[0]
+        
         #add 0,2,3,4 dims to class weights
         sample_weights = self._compute_sample_weights(y_pred)
         class_weights = class_weights.view(1, -1)
@@ -72,6 +102,11 @@ class WeightedLossWrapper(torch.nn.Module):
             if reference_tensor.shape[0] != 1:
                 raise ValueError('Got a single sample weight vector but batch size is larger than one.')
             weights = weights.unsqueeze(0)
+
+        # For binary mode, sample weights may have background channel that we need to strip
+        if self._binary_mode and weights.shape[1] == reference_tensor.shape[1] + 1:
+            # Remove background weight (first channel)
+            weights = weights[:, 1:]
 
         if weights.shape[1] != reference_tensor.shape[1]:
             raise ValueError(f'Sample label weights ({weights.shape[1]}) must match number of output channels ({reference_tensor.shape[1]}).')
@@ -137,3 +172,226 @@ class FocalTverskyLoss(torch.nn.Module):
         tv_loss = _expand_to_reference_dims(tv_loss, y_pred)
         tv_loss = torch.clamp(tv_loss, min=0.0) + self._epsilon
         return torch.pow(tv_loss, self._gamma)
+
+
+class MaskedDiceLoss(BatchAwareLoss):
+    """Dice loss computed only in masked regions (e.g., fine structures like small branches).
+    
+    The mask is a binary label map (value=1) applied to target channels. This loss
+    emphasizes fit to specific anatomical regions for multiple classes.
+    """
+    
+    def __init__(self,
+                 target_channels: Optional[List[int]] = None,
+                 smooth: float = 1e-5,
+                 ignore_empty_mask: bool = True,
+                 softmax: bool = False):
+        """
+        Args:
+            target_channels: List of channel indices for which to compute masked dice.
+                            Defaults to [1] if not specified.
+            smooth: Smoothing term to avoid division by zero.
+            ignore_empty_mask: If True, skip loss computation when mask is empty.
+            softmax: If True, apply softmax to predictions (use when model outputs logits).
+        """
+        super().__init__()
+        self._target_channels = target_channels if target_channels is not None else [1]
+        self._smooth = smooth
+        self._ignore_empty_mask = ignore_empty_mask
+        self._softmax = softmax
+    
+    def forward(self, y_pred: torch.Tensor, y_true: torch.Tensor, 
+                batch: Optional[Dict[str, Any]] = None) -> torch.Tensor:
+        """
+        Args:
+            y_pred: Predictions [B, C, H, W, D]
+            y_true: Ground truth [B, C, H, W, D]
+                 batch: Batch dict containing FINE_STRUCTURE_MASK key.
+                     Mask is a binary label map [B, 1, H, W, D] where value = 1.
+        
+        Returns:
+            Per-channel masked dice loss [B, C, 1, 1, 1] for WeightedLossWrapper compatibility.
+        """
+        # Import here to avoid circular dependency
+        from rsip.src.data import FINE_STRUCTURE_MASK
+        
+        batch_size = y_pred.shape[0]
+        num_channels = y_pred.shape[1]
+        device = y_pred.device
+        dtype = y_pred.dtype
+        
+        # Apply softmax if predictions are logits
+        if self._softmax:
+            y_pred = torch.nn.functional.softmax(y_pred, dim=1)
+        
+        # Initialize output: [B, C, 1, 1, 1] - zeros for non-target channels
+        loss_output = torch.zeros(batch_size, num_channels, 1, 1, 1, device=device, dtype=dtype)
+        
+        # Extract label-map mask from batch
+        if batch is None or FINE_STRUCTURE_MASK not in batch:
+            raise ValueError('MaskedDiceLoss requires FINE_STRUCTURE_MASK in the batch.')
+        mask_labels = batch[FINE_STRUCTURE_MASK]
+        if mask_labels.dim() == 4:
+            mask_labels = mask_labels.unsqueeze(1)  # [B, 1, H, W, D]
+        
+        # Compute masked dice loss for each target channel
+        for channel in self._target_channels:
+            if channel >= num_channels:
+                continue
+            
+            # Shared binary mask for all target channels
+            channel_mask = (mask_labels > 0).float()
+            
+            pred = y_pred[:, channel:channel+1]
+            target = y_true[:, channel:channel+1]
+            
+            pred_masked = pred * channel_mask
+            target_masked = target * channel_mask
+            
+            for b in range(batch_size):
+                if self._ignore_empty_mask and channel_mask[b].sum() == 0:
+                    continue
+                if target_masked[b].sum() == 0:
+                    continue
+                
+                intersection = (pred_masked[b] * target_masked[b]).sum()
+                pred_sum = pred_masked[b].sum()
+                target_sum = target_masked[b].sum()
+                
+                dice = (2.0 * intersection + self._smooth) / (pred_sum + target_sum + self._smooth)
+                loss_output[b, channel, 0, 0, 0] = 1.0 - dice
+        
+        return loss_output
+    
+    
+class AsymmetricSDMLoss(torch.nn.Module):
+    """Asymmetric Signed Distance Map (SDM) Loss.
+    
+    Penalizes prediction errors weighted by the signed distance to the boundary,
+    with separate weights for errors inside vs outside the ground truth region.
+    
+    L = E[λ_out · 1_{ϕ>0} · |p - y| · ϕ + λ_in · 1_{ϕ<0} · |p - y| · |ϕ|]
+    
+    Where:
+        - ϕ is the signed distance map (positive outside, negative inside GT)
+        - p is the prediction probability
+        - y is the ground truth (binary)
+        - λ_out weights errors outside the ground truth (false positives)
+        - λ_in weights errors inside the ground truth (false negatives)
+    
+    This loss encourages the model to focus more on boundary regions and allows
+    asymmetric penalization of false positives vs false negatives.
+    """
+    
+    def __init__(self,
+                 lambda_out: float = 1.0,
+                 lambda_in: float = 1.0,
+                 include_background: bool = False,
+                 normalize_sdm: bool = True,
+                 smooth: float = 1e-6):
+        """
+        Args:
+            lambda_out: Weight for errors outside the ground truth (false positives).
+            lambda_in: Weight for errors inside the ground truth (false negatives).
+            include_background: If True, include background channel (channel 0) in loss.
+            normalize_sdm: If True, normalize SDM values to [0, 1] range per sample.
+            smooth: Small constant to avoid numerical issues.
+        """
+        super().__init__()
+        self._lambda_out = lambda_out
+        self._lambda_in = lambda_in
+        self._include_background = include_background
+        self._normalize_sdm = normalize_sdm
+        self._smooth = smooth
+    
+    def _compute_sdm(self, y_true: torch.Tensor) -> torch.Tensor:
+        """Compute signed distance map from binary ground truth.
+        
+        Positive values are outside the object, negative values are inside.
+        Uses distance transform approximation via convolution for efficiency.
+        
+        Args:
+            y_true: Binary ground truth tensor [B, C, H, W, D]
+        
+        Returns:
+            Signed distance map tensor [B, C, H, W, D]
+        """
+        from scipy import ndimage
+        import numpy as np
+        
+        device = y_true.device
+        dtype = y_true.dtype
+        
+        # Convert to numpy for distance transform computation
+        y_np = y_true.detach().cpu().numpy()
+        
+        sdm = np.zeros_like(y_np, dtype=np.float32)
+        
+        for b in range(y_np.shape[0]):
+            for c in range(y_np.shape[1]):
+                mask = y_np[b, c].astype(bool)
+                
+                if mask.any() and (~mask).any():
+                    # Distance from outside points to nearest inside point
+                    dist_outside = ndimage.distance_transform_edt(~mask)
+                    # Distance from inside points to nearest outside point  
+                    dist_inside = ndimage.distance_transform_edt(mask)
+                    # Signed distance: positive outside, negative inside
+                    sdm[b, c] = dist_outside - dist_inside
+                elif mask.all():
+                    # All foreground - use negative distance from boundary
+                    sdm[b, c] = -ndimage.distance_transform_edt(mask)
+                else:
+                    # All background - use positive distance from boundary
+                    sdm[b, c] = ndimage.distance_transform_edt(~mask)
+        
+        return torch.from_numpy(sdm).to(device=device, dtype=dtype)
+    
+    def forward(self, y_pred: torch.Tensor, y_true: torch.Tensor) -> torch.Tensor:
+        """
+        Args:
+            y_pred: Prediction probabilities [B, C, H, W, D], values in [0, 1]
+            y_true: Ground truth [B, C, H, W, D], binary values
+        
+        Returns:
+            Loss tensor [B, C] (per batch item and channel)
+        """
+        start_channel = 0 if self._include_background else 1
+        
+        if y_pred.shape[1] <= start_channel:
+            return torch.tensor(0.0, device=y_pred.device, dtype=y_pred.dtype)
+        
+        # Extract relevant channels
+        pred = y_pred[:, start_channel:]
+        target = y_true[:, start_channel:]
+        
+        # Compute signed distance map
+        sdm = self._compute_sdm(target)
+        
+        # Optionally normalize SDM to prevent large gradients
+        if self._normalize_sdm:
+            sdm_abs_max = sdm.abs().amax(dim=(2, 3, 4), keepdim=True).clamp(min=self._smooth)
+            sdm = sdm / sdm_abs_max
+        
+        # Prediction error magnitude
+        error = (pred - target).abs()
+        
+        # Separate masks for outside (ϕ > 0) and inside (ϕ < 0)
+        outside_mask = (sdm > 0).float()
+        inside_mask = (sdm < 0).float()
+        
+        # Asymmetric weighted loss
+        # Outside: penalize false positives weighted by distance from boundary
+        loss_outside = self._lambda_out * outside_mask * error * sdm
+        
+        # Inside: penalize false negatives weighted by distance from boundary
+        loss_inside = self._lambda_in * inside_mask * error * sdm.abs()
+        
+        # Combined loss
+        loss = loss_outside + loss_inside
+        
+        # Return per-channel loss (shape [B, C]) for compatibility with WeightedLossWrapper
+        # Expand to [B, C, 1, 1, 1] to match expected format
+        loss_per_channel = loss.mean(dim=(2, 3, 4))
+        
+        return _expand_to_reference_dims(loss_per_channel, y_pred[:, start_channel:])

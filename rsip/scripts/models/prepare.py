@@ -20,7 +20,7 @@ from rsip.src.utils.sample_weights_utils import (default_case_weights,
                                            normalize_case_id,
                                            parse_case_weight_csv,
                                            write_case_weight_mapping)
-from rsip.src.data import prepare_case, RAW_IMG_PATTERN, RAW_SEG_PATTERN_BASE, TRAIN_IMG_PATTERN, TRAIN_TRUE_SEG_PATTERN, AUG, CENTER, TRAIN_INPUT_SEG_PATTERN, RAW_INPUT_SEG_PATTERN, IMG, TRUE_SEG_INDICES, INPUT_SEG_INDICES, CASE_ID
+from rsip.src.data import prepare_case, RAW_IMG_PATTERN, RAW_SEG_PATTERN_BASE, TRAIN_IMG_PATTERN, TRAIN_TRUE_SEG_PATTERN, AUG, CENTER, TRAIN_INPUT_SEG_PATTERN, RAW_INPUT_SEG_PATTERN, IMG, TRUE_SEG_INDICES, INPUT_SEG_INDICES, CASE_ID, TRAIN_FINE_MASK_PATTERN, FINE_STRUCTURE_MASK
 
 
 def main(gpu: Annotated[int, Option(prompt=True, min=0)]=0,
@@ -65,7 +65,7 @@ def main(gpu: Annotated[int, Option(prompt=True, min=0)]=0,
 
     manager.add_src(src_data_directory, [RAW_IMG_PATTERN,] + raw_seg_patterns)
     manager.set_dst(dst_data_directory,
-                    [TRAIN_IMG_PATTERN, TRAIN_TRUE_SEG_PATTERN, RAW_INPUT_SEG_PATTERN, TRAIN_INPUT_SEG_PATTERN],
+                    [TRAIN_IMG_PATTERN, TRAIN_TRUE_SEG_PATTERN, RAW_INPUT_SEG_PATTERN, TRAIN_INPUT_SEG_PATTERN, TRAIN_FINE_MASK_PATTERN],
                     cfg.data.model_dump())
     [actual_dst_directory, *_] = manager.dst_directories
     actual_dst_directory = Path(actual_dst_directory)
@@ -118,7 +118,7 @@ def main(gpu: Annotated[int, Option(prompt=True, min=0)]=0,
         src_img_filename =src_filenames[0]
         #(src_img_filename, src_lung_tissue_seg_filename, src_vessels_seg_filename, src_lesions_seg_filename)
         src_seg_filenames = src_filenames[1:]
-        dst_img_patch_template, dst_true_seg_patch_template, dst_input_seg_filename, dst_input_seg_patch_filename = manager.form_dst_paths(attrs, skip=[AUG, CENTER])
+        dst_img_patch_template, dst_true_seg_patch_template, dst_input_seg_filename, dst_input_seg_patch_filename, dst_fine_mask_patch_template = manager.form_dst_paths(attrs, skip=[AUG, CENTER])
 
 
         case_id = attrs[CASE_ID]
@@ -141,6 +141,9 @@ def main(gpu: Annotated[int, Option(prompt=True, min=0)]=0,
 
         if need_input_seg_patches:
             dst_template[INPUT_SEG_INDICES] = dst_input_seg_patch_filename
+
+        if cfg.data.fine_structure_masks is not None and cfg.data.fine_structure_masks.has_any_masks():
+            dst_template[FINE_STRUCTURE_MASK] = dst_fine_mask_patch_template
 
         samples.append(sample)
         dst_templates.append(dst_template)
@@ -169,10 +172,13 @@ def main(gpu: Annotated[int, Option(prompt=True, min=0)]=0,
     data_kwargs = cfg.data.model_dump(exclude=['input_seg',
                                                'localization_experiment_name',
                                                'lesions_rule',
+                                               'fine_structure_masks',
                                                'sample_weight_source',
-                                                'sample_min_weight',
-                                                'sample_weights_fname'])
+                                               'sample_min_weight',
+                                               'sample_weights_fname'])
+    # Keep config objects intact; model_dump serializes them to lists.
     data_kwargs['lesions_rule'] = cfg.data.lesions_rule
+    data_kwargs['fine_structure_masks'] = cfg.data.fine_structure_masks
 
     (loop_over(zip(samples, dst_templates)).
      next_call_with(unpacking='*').
