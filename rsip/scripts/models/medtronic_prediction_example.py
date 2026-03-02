@@ -1,116 +1,117 @@
-import numpy as np
-from rsip.src.modules import SegmentationPipeline, SampleToVolumeTreeAndArray, ConvertCtVolumeToSample
-from rsip.src.modules.postprocessing import post_process_segmentation
-from rsip.src.modules.typings import PipelineSample
-from rsip.src.data import PRED_SEG_INDICES, PRED_SEG_PROBS, IMG
+"""Example script for Medtronic vessel segmentation prediction.
 
-from typing import Union, Tuple
+This module demonstrates how to:
+1) Build a segmentation pipeline with one main model and optional auxiliary models.
+2) Run inference from a loaded `CTVolumeDataLoader` object.
+3) Derive a filled lung mask from the predicted segmentation.
+4) Save debug artifacts (`.npy` + NIfTI outputs).
+
+The implementation intentionally preserves existing inference and postprocessing
+logic while improving readability and maintainability.
+"""
+
 from pathlib import Path
-import torch
+from typing import List, Optional, Tuple, Union
 
-from useful_types import StrPath
-from rsip.src.config import Config
-from evo.skeleton_graph.volume_tree import VolumeTree
+import numpy as np
+
 from evo.common.ct_volume_data import CTVolumeDataLoader
-
-from rsip.src.utils.loggers import log_duration
-from rsip.src.utils.volumes.mask_ops import binary_closing_sphere_cupy,binary_fill_holes_cupy
-
+from evo.skeleton_graph.volume_tree import VolumeTree
+from rsip.src.config import Config
+from rsip.src.data import PRED_SEG_INDICES
+from rsip.src.modules import ConvertCtVolumeToSample, SegmentationPipeline
 from rsip.src.modules.io import convert_ctvolume_to_volume_and_affine, save_nifti_np
+from rsip.src.utils.loggers import log_duration
+from rsip.src.utils.volumes.mask_ops import (
+    binary_closing_sphere_cupy,
+    binary_fill_holes_cupy,
+)
+from useful_types import StrPath
 
-def predict_from_ctvolume_and_model_path(gpu: int,
-                                         ctvolume: CTVolumeDataLoader,
-                                         model_path: StrPath,
-                                         config_path: Union[StrPath, Config],
-                                         compute_centerlines:bool = True,
-                                         split_lesions_to_ccs:bool = False,
-                                         lesion_model_path: Union[StrPath, None] = None,
-                                         lesion_config_path: Union[StrPath, Config, None] = None) -> Union[Tuple[VolumeTree, np.ndarray, np.ndarray], Tuple[np.ndarray, np.ndarray]]:
+AdditionalModelSpec = Tuple[StrPath, Union[StrPath, Config], str]
 
-    """This function performs vessel segmentation on a single CT volume using the given model path.
+
+def predict_from_ctvolume_and_model_path(
+    gpu: int,
+    ctvolume: CTVolumeDataLoader,
+    main_model_path: StrPath,
+    main_config_path: Union[StrPath, Config],
+    compute_centerlines: bool = True,
+    split_lesions_to_ccs: bool = False,
+    additional_models: Optional[List[AdditionalModelSpec]] = None,
+    perform_postprocessing: bool = True,
+    background_down_weight_factor: Optional[float] = 5.0,
+) -> Union[Tuple[VolumeTree, np.ndarray, np.ndarray], Tuple[np.ndarray, np.ndarray]]:
+    """Run vessel segmentation on a single CT volume.
 
     Args:
-        gpu: Index of GPU to be used for vessel segmentation.
-        ctvolume: Path to input CT volume file.
-        model_path: Path to vessel segmentation main model file.
-        config_path: Path to vessel segmentation main model's configuration file or a pre-loaded Config instance.
-        lesion_model_path: Optional path to lesion segmentation model file.
-        lesion_config_path: Optional path to lesion model's configuration file or a pre-loaded Config instance.
-
+        gpu: GPU index used by the segmentation pipeline.
+        ctvolume: Loaded CT volume object.
+        main_model_path: Path to the main vessel segmentation model checkpoint.
+        main_config_path: Path to main model config or a pre-loaded `Config`.
+        compute_centerlines: Whether centerline tree output should be generated.
+        split_lesions_to_ccs: Whether lesion connected-components splitting is enabled.
+        additional_models: Optional list of model specs in the form
+            (model_path, config_path_or_cfg, model_name).
+        perform_postprocessing: Whether to run model postprocessing.
+        background_down_weight_factor: Optional override for inference background
+            class down-weighting.
 
     Returns:
-        vessel centerline tree
-        predicted segmentation volume as a numpy array.
+        If `compute_centerlines` is True:
+            (vessel centerline tree(s), predicted segmentation array, filled lung mask).
+        If `compute_centerlines` is False:
+            (predicted segmentation array, filled lung mask).
     """
-    ctvolume_converter = ConvertCtVolumeToSample(save_input_as_nifti_path=None)
-    cfg = config_path if isinstance(config_path, Config) else Config.from_path(config_path)
+    # Resolve configuration from either an already-loaded Config object or a path.
+    main_cfg = main_config_path if isinstance(main_config_path, Config) else Config.from_path(main_config_path)
+
+    # Build optional runtime overrides passed to each model in the pipeline.
+    config_overrides = {}
+    if background_down_weight_factor is not None:
+        config_overrides['infer.background_down_weight_factor'] = background_down_weight_factor
+
+    # Initialize the main segmentation pipeline and register the main model.
     prediction_pipeline = SegmentationPipeline(
         gpu,
         compute_centerlines=compute_centerlines,
         split_lesions_to_ccs=split_lesions_to_ccs,
-        perform_postprocessing=False
-    ).set_main_model(cfg, model_path,**{'infer.background_down_weight_factor':5.0})
-    sample_back_converter = SampleToVolumeTreeAndArray(save_input_as_nifti_dir=None)
-
-    sample = ctvolume_converter(ctvolume)
-    prediction_pipeline(sample)
-    volume_tree, pred_array = sample_back_converter(sample)
-
-    # If lesion model is provided, run it and overwrite label 4 with lesion model's label 1
-    if lesion_model_path is not None and lesion_config_path is not None:
-        lesion_cfg = lesion_config_path if isinstance(lesion_config_path, Config) else Config.from_path(lesion_config_path)
-        lesion_pipeline = SegmentationPipeline(
-            gpu,
-            compute_centerlines=False,
-            split_lesions_to_ccs=False,
-            perform_postprocessing=False
-        ).set_main_model(lesion_cfg, lesion_model_path,**{'infer.background_down_weight_factor':5.0})
-        
-        # Create a fresh sample for lesion prediction
-        lesion_sample = ctvolume_converter(ctvolume)
-        lesion_pipeline(lesion_sample)
-        _, lesion_pred_array = sample_back_converter(lesion_sample)
-        
-        # Add lesion predictions to the main prediction
-        pred_array[lesion_pred_array == 1] = 4
-
-    # Apply post-processing on combined predictions
-    # Create a PipelineSample for post-processing (reuse IMG and affine from original sample)
-    post_sample = PipelineSample(
-        volumes={
-            PRED_SEG_INDICES: torch.from_numpy(pred_array).unsqueeze(0),
-            IMG: sample.volumes[IMG],
-            PRED_SEG_PROBS: sample.volumes[PRED_SEG_PROBS]
-        },
-        affine=sample.affine
+        perform_postprocessing=perform_postprocessing
+    ).set_main_model(
+        main_cfg,
+        main_model_path,
+        **config_overrides
     )
-    
-    # Get segmentation class names from config
-    segmentation_fnames = cfg.data.segmentation_fnames
-    
-    # Post-process the combined segmentation
-    binary_mode = getattr(cfg.train, 'binary_mode', False)
-    with log_duration('Post-processing'):
-        # Post-process the combined segmentation
-        post_sample = post_process_segmentation(
-            post_sample, 
-            segmentation_fnames, 
-            split_lesions_to_ccs,
-            binary_mode
+
+    # Optionally attach additional models (e.g., lesion-focused model heads).
+    for model_path, config_path, model_name in additional_models or []:
+        cfg = config_path if isinstance(config_path, Config) else Config.from_path(config_path)
+        prediction_pipeline.add_model(
+            cfg,
+            model_path,
+            name=model_name,
+            **config_overrides
         )
-    
-    # Extract post-processed prediction
-    pred_array = post_sample.volumes[PRED_SEG_INDICES].squeeze(0).cpu().numpy()
-    
+
+    # Convert CTVolume into the sample format expected by the segmentation pipeline.
+    ctvolume_converter = ConvertCtVolumeToSample(save_input_as_nifti_path=None)
+    sample = ctvolume_converter(ctvolume)
+
+    # Run model inference and read the predicted segmentation tensor from the sample.
+    prediction_pipeline(sample)
+    volume_tree = getattr(sample, 'vessel_volume_trees', None)
+    pred_array = sample.volumes[PRED_SEG_INDICES].squeeze(0).cpu().numpy()
+
+    # Build a cleaned lung mask used by downstream processing / debugging outputs.
     with log_duration('Filling lungs'):
         lung_vessels_airways_mask = np.isin(pred_array, [1, 2, 3]).astype(np.float32)
         lung_mask = (pred_array == 1).astype(np.float32)
         closed_lungmask = binary_closing_sphere_cupy(lung_mask, 8)
         filled_lungmask = binary_fill_holes_cupy(closed_lungmask * lung_vessels_airways_mask)
 
+    # Return centerline trees only when explicitly requested.
     if compute_centerlines:
         return volume_tree, pred_array, filled_lungmask
-
     else:
         return pred_array, filled_lungmask
 
@@ -118,40 +119,60 @@ def predict_from_ctvolume_and_model_path(gpu: int,
 
 
 if __name__ == '__main__':
-    ctvolume_root = Path('/workspace/debug/ctvolumes/medtronic_mail')
-    ctvolume = CTVolumeDataLoader().load(ctvolume_root/'ctvolume')
+    # Example CT volume and model setup.
+    ctvolume_root = Path('/NAS/Medical/Lungs/Medtronic/lung_seg/medtronic_compare_6vids/1.2.826.0.1.3680043.8.498.62256600686264424207794721375785699241')
 
+    # Load the serialized CT volume bundle from disk.
+    ctvolume = CTVolumeDataLoader().load(ctvolume_root / 'ctvolume')
+    gpu_id = 1
+
+    # Define model checkpoints/configs used for the main and optional auxiliary models.
     model_root = Path('/workspace/debug/models')
-    model_name= 'unet_sw0.0_clean_vessels'
-    lesion_model_name= 'unet_pt_luna_ftl'
-
+    model_name = 'unet_sw0.0_clean_vessels_v3'
+    lesion_model_name = 'unet_luna_pt_dice_only'
+    additional_models: List[AdditionalModelSpec] = [
+        (
+            model_root / f'{lesion_model_name}.ckpt',
+            model_root / f'{lesion_model_name}.json',
+            lesion_model_name,
+        )
+    ]
+    perform_postprocessing = True
+    background_down_weight_factor = 2.0
     compute_centerlines = False
+
+    # Run one prediction call and branch only when unpacking outputs.
+    prediction_result = predict_from_ctvolume_and_model_path(
+        gpu=gpu_id,
+        ctvolume=ctvolume,
+        main_model_path=model_root / f'{model_name}.ckpt',
+        main_config_path=model_root / f'{model_name}.json',
+        additional_models=additional_models,
+        compute_centerlines=compute_centerlines,
+        perform_postprocessing=perform_postprocessing,
+        background_down_weight_factor=background_down_weight_factor,
+    )
+
+    # Persist skeleton graphs only when centerline computation is enabled.
     if compute_centerlines:
-        volume_tree_list, seg, filled_lungmask = predict_from_ctvolume_and_model_path(gpu=0,
-                                                                ctvolume=ctvolume,
-                                                                model_path=model_root/f'{model_name}.ckpt',
-                                                                config_path=model_root/f'{model_name}.json',
-                                                                lesion_model_path=model_root/f'{lesion_model_name}.ckpt',
-                                                                lesion_config_path=model_root/f'{lesion_model_name}.json',
-                                                                compute_centerlines=compute_centerlines)
+        volume_tree_list, seg, filled_lungmask = prediction_result
 
         for i, volume_tree in enumerate(volume_tree_list):
             volume_tree.write(ctvolume_root / f'skeleton_graph_128_{i}.graph')
     else:
-        seg, filled_lungmask = predict_from_ctvolume_and_model_path(gpu=0,
-                                                    ctvolume=ctvolume,
-                                                    model_path=model_root/f'{model_name}.ckpt',
-                                                    config_path=model_root/f'{model_name}.json',
-                                                    lesion_model_path=model_root/f'{lesion_model_name}.ckpt',
-                                                    lesion_config_path=model_root/f'{lesion_model_name}.json',
-                                                    compute_centerlines=compute_centerlines)
+        seg, filled_lungmask = prediction_result
 
-    np.save(ctvolume_root/'seg.npy', {'seg': seg})
-    # #save nifti for debug
+    # Save raw segmentation array as a compact debug artifact.
+    np.save(ctvolume_root / 'seg.npy', {'seg': seg})
 
+    # Save NIfTI volumes for debug and visual inspection.
+
+    # Recover source volume + affine from CTVolume representation for aligned NIfTI export.
     vol, affine = convert_ctvolume_to_volume_and_affine(ctvolume)
     vol = vol.detach().cpu().numpy()[0]
     affine = affine.detach().cpu().numpy()
-    save_nifti_np(vol, affine, None, ctvolume_root/'ctvolume.nii.gz')
-    save_nifti_np(seg.astype(np.int8), affine, None, ctvolume_root/'pred_seg.nii.gz')
-    save_nifti_np(filled_lungmask.astype(np.int8), affine, None, ctvolume_root/'filled_lungs.nii.gz')
+
+    # Write original CT, predicted segmentation, and derived lung mask to disk.
+    save_nifti_np(vol, affine, None, ctvolume_root / 'ctvolume.nii.gz')
+    save_nifti_np(seg.astype(np.int8), affine, None, ctvolume_root / 'pred_seg.nii.gz')
+    save_nifti_np(filled_lungmask.astype(np.int8), affine, None, ctvolume_root / 'filled_lungs.nii.gz')

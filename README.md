@@ -80,6 +80,23 @@ python scripts/models/predict.py many-using-model-path
 python scripts/models/predict.py one-using-model-path
 ```
 
+Multi-model inference is supported in both `many-*` commands using
+comma-separated experiment names:
+
+- `many-using-model-path`: `--additional-experiments "exp_a,exp_b"`
+- `many-using-experiment-name`: `--additional-experiments "exp_a,exp_b"`
+
+Additional models are merged automatically:
+
+- existing `segmentation_fnames` are overwritten by the additional model.
+- new `segmentation_fnames` are appended as new label IDs on top of
+	existing predictions.
+
+The prediction pipeline performs a single preprocessing pass (including HU
+standardization), runs all models sequentially on the same preprocessed input,
+and performs a single postprocessing pass on the final merged segmentation.
+Per-model completion and total case prediction time are logged.
+
 ##### `scripts/evaluate.py`
 
 TODO

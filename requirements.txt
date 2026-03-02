@@ -1,3 +1,5 @@
+numpy==1.26.4
+scipy==1.11.3
 lightning==2.4.0
 nvitop==1.3.2
 clearml==1.16.5
@@ -19,3 +21,4 @@ platformdirs==4.3.6
 scikit-fmm==2024.5.29
 cupy-cuda12x==13.6.0
 plotly==5.24.1
+openpyxl==3.1.5

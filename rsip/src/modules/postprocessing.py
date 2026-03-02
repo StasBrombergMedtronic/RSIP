@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
-from typing import Sequence
+from typing import Optional, Sequence, Union
 
 import cupy as cp
 import cupyx.scipy.ndimage as cndi
@@ -48,7 +49,8 @@ class SegmentationPostProcessor:
             sample: PipelineSample,
             segmentation_fnames: Sequence[str],
             split_lesions_to_ccs: bool,
-            binary_mode: bool = False):
+            binary_mode: bool = False,
+            precomputed_lung_mask: Optional[torch.Tensor] = None):
         """Initialize post-processor with sample data and configuration.
 
         Args:
@@ -61,6 +63,7 @@ class SegmentationPostProcessor:
         self.segmentation_fnames = segmentation_fnames
         self.split_lesions_to_ccs = split_lesions_to_ccs
         self.binary_mode = binary_mode
+        self.precomputed_lung_mask = precomputed_lung_mask
 
         # Move predicted labels to CuPy for GPU morphological operations.
         self.pred = _torch_to_cupy(sample.volumes[PRED_SEG_INDICES])[0]
@@ -107,15 +110,22 @@ class SegmentationPostProcessor:
             Binary CuPy mask of dilated lung for filtering other structures.
         """
         if self.lungs_label is not None:
-            lung_mask = self.one_hot[self.lungs_label].astype(bool)
-            final_lung_mask = self._get_largest_central_lung_ccs(lung_mask, max_components=2)
-            self.processed_one_hot[self.lungs_label] = final_lung_mask.astype(cp.uint8)
+            if self.precomputed_lung_mask is not None:
+                refined_lung_mask = cp.asarray(self.precomputed_lung_mask.detach().cpu().numpy()).astype(bool).squeeze(0)
+            else:
+                refined_lung_mask = self._compute_refined_lung_mask()
+
+            self.processed_one_hot[self.lungs_label] = refined_lung_mask.astype(cp.uint8)
 
             # Dilate the lung mask for filtering other structures.
-            return _dilate_lung_mask(final_lung_mask)
+            return _dilate_lung_mask(refined_lung_mask)
         else:
             # Fallback: try to load lung segmentation from nifti file.
             return self._load_fallback_lung_hull()
+
+    def _compute_refined_lung_mask(self) -> cp.ndarray:
+        lung_mask = self.one_hot[self.lungs_label].astype(bool)
+        return self._get_largest_central_lung_ccs(lung_mask, max_components=2)
 
     def _load_fallback_lung_hull(self) -> cp.ndarray:
         """Load lung segmentation from nifti file if available.
@@ -256,7 +266,9 @@ class SegmentationPostProcessor:
             mask: cp.ndarray,
             max_components: int = 2,
             min_voxels: int = 1e6,
-            axial_boundary_margin: int = 10) -> cp.ndarray:
+            axial_boundary_margin: int = 2,
+            max_axial_boundary_fraction: float = 0.01,
+            boundary_fraction_fallback_tol: float = 0.005) -> cp.ndarray:
         """Extract the 1-2 largest, most central connected components as lung mask.
 
         This handles the typical case of two separate lung lobes, or a single
@@ -264,7 +276,8 @@ class SegmentationPostProcessor:
 
         The filtering pipeline:
             1. Filter by minimum size.
-            2. Remove CCs that touch or are too close to axial (y-x) boundaries.
+            2. Prefer CCs with low axial boundary contact fraction within
+               `axial_boundary_margin`.
             3. Return up to max_components most central remaining CCs.
 
         Args:
@@ -272,8 +285,12 @@ class SegmentationPostProcessor:
             max_components: Maximum number of components to keep (typically 2).
             min_voxels: Minimum voxels for a component to be considered a lung.
             axial_boundary_margin: Minimum distance (in voxels) from the axial
-                (y and x) boundaries. CCs with any voxel within this margin are
-                excluded.
+                (y and x) boundaries used to define boundary-contact voxels.
+            max_axial_boundary_fraction: Maximum allowed fraction of CC voxels
+                that lie within the axial boundary margin.
+            boundary_fraction_fallback_tol: If no CC passes
+                `max_axial_boundary_fraction`, keep CCs whose boundary-contact
+                fraction is within this tolerance from the minimum fraction.
 
         Returns:
             Binary CuPy mask containing only the selected lung component(s).
@@ -290,45 +307,77 @@ class SegmentationPostProcessor:
         # Step 1: Filter components by minimum size.
         size_valid_mask = component_sizes >= min_voxels
         valid_indices = component_indices[size_valid_mask]
-        valid_sizes = component_sizes[size_valid_mask]
 
         if valid_indices.size == 0:
             # Fallback: take the single largest component regardless of size.
             largest_idx = int(cp.argmax(component_sizes).item()) + 1
             return labeled == largest_idx
 
-        # Step 2: Filter out CCs that touch or are too close to axial boundaries.
+        # Step 2: Quantify how much each CC occupies axial boundary bands.
         shape_z, shape_y, shape_x = mask.shape
         filtered_indices = []
-        filtered_sizes = []
+        boundary_fractions = []
 
-        for idx, size in zip(valid_indices.tolist(), valid_sizes.tolist()):
+        for idx in valid_indices.tolist():
             coords = cp.argwhere(labeled == idx)
             if coords.size == 0:
                 continue
 
-            y_min = int(cp.min(coords[:, 1]).item())
-            y_max = int(cp.max(coords[:, 1]).item()) + 1
-            x_min = int(cp.min(coords[:, 2]).item())
-            x_max = int(cp.max(coords[:, 2]).item()) + 1
-
-            touches_boundary = (
-                y_min < axial_boundary_margin
-                or y_max > shape_y - axial_boundary_margin
-                or x_min < axial_boundary_margin
-                or x_max > shape_x - axial_boundary_margin
+            y = coords[:, 1]
+            x = coords[:, 2]
+            in_axial_margin = (
+                (y < axial_boundary_margin)
+                | (y >= (shape_y - axial_boundary_margin))
+                | (x < axial_boundary_margin)
+                | (x >= (shape_x - axial_boundary_margin))
             )
+            boundary_fraction = float(cp.mean(in_axial_margin.astype(cp.float32)).item())
 
-            if not touches_boundary:
+            if boundary_fraction <= float(max_axial_boundary_fraction):
                 filtered_indices.append(idx)
-                filtered_sizes.append(size)
+                boundary_fractions.append(boundary_fraction)
 
-        # If all CCs touch boundaries, fall back to size-filtered candidates.
+        # If all CCs exceed threshold, fall back to the least boundary-touching ones.
         if not filtered_indices:
-            filtered_indices = valid_indices.tolist()
-            filtered_sizes = valid_sizes.tolist()
+            min_fraction = None
+            all_indices = []
+            all_fractions = []
 
-        # Step 3: Select most central components.
+            for idx in valid_indices.tolist():
+                coords = cp.argwhere(labeled == idx)
+                if coords.size == 0:
+                    continue
+
+                y = coords[:, 1]
+                x = coords[:, 2]
+                in_axial_margin = (
+                    (y < axial_boundary_margin)
+                    | (y >= (shape_y - axial_boundary_margin))
+                    | (x < axial_boundary_margin)
+                    | (x >= (shape_x - axial_boundary_margin))
+                )
+                frac = float(cp.mean(in_axial_margin.astype(cp.float32)).item())
+                all_indices.append(idx)
+                all_fractions.append(frac)
+                if min_fraction is None or frac < min_fraction:
+                    min_fraction = frac
+
+            if min_fraction is None:
+                largest_idx = int(cp.argmax(component_sizes).item()) + 1
+                return labeled == largest_idx
+
+            tol = float(boundary_fraction_fallback_tol)
+            filtered_indices = [
+                idx for idx, frac in zip(all_indices, all_fractions)
+                if frac <= (min_fraction + tol)
+            ]
+            boundary_fractions = [
+                frac for frac in all_fractions
+                if frac <= (min_fraction + tol)
+            ]
+
+        # Step 3: Select up to max_components that are central among the
+        # boundary-contact-filtered candidates.
         volume_center = cp.asarray([shape_z / 2.0, shape_y / 2.0, shape_x / 2.0], dtype=cp.float32)
         centroid_distances = []
         for idx in filtered_indices:
@@ -337,9 +386,12 @@ class SegmentationPostProcessor:
             distance = cp.linalg.norm(centroid - volume_center)
             centroid_distances.append(float(distance.item()))
 
-        order = cp.argsort(cp.asarray(centroid_distances, dtype=cp.float32))[:max_components]
-        order_list = order.tolist()
-        selected = cp.asarray([filtered_indices[i] for i in order_list], dtype=labeled.dtype)
+        # Rank by centrality first, then by lower boundary-contact fraction.
+        ranked = sorted(
+            zip(filtered_indices, boundary_fractions, centroid_distances),
+            key=lambda item: (item[2], item[1])
+        )
+        selected = cp.asarray([idx for idx, _, _ in ranked[:max_components]], dtype=labeled.dtype)
 
         return cp.isin(labeled, selected)
 
@@ -348,7 +400,9 @@ def post_process_segmentation(
         sample: PipelineSample,
         segmentation_fnames: Sequence[str],
         split_lesions_to_ccs: bool,
-        binary_mode: bool = False) -> PipelineSample:
+    binary_mode: bool = False,
+    precomputed_lung_mask: Optional[torch.Tensor] = None,
+    device: Optional[Union[str, torch.device, int]] = None) -> PipelineSample:
     """Post-process raw network predictions using only the predicted segmentation.
 
     This is a convenience wrapper around SegmentationPostProcessor class.
@@ -362,8 +416,63 @@ def post_process_segmentation(
     Returns:
         The same `sample` with refined `PRED_SEG_INDICES` and probabilities.
     """
-    processor = SegmentationPostProcessor(sample, segmentation_fnames, split_lesions_to_ccs, binary_mode)
-    return processor.process()
+    cupy_device: Optional[int] = _resolve_cupy_device(sample, device)
+
+    try:
+        if cupy_device is None:
+            processor = SegmentationPostProcessor(sample,
+                                                  segmentation_fnames,
+                                                  split_lesions_to_ccs,
+                                                  binary_mode,
+                                                  precomputed_lung_mask=precomputed_lung_mask)
+            return processor.process()
+
+        with cp.cuda.Device(cupy_device):
+            processor = SegmentationPostProcessor(sample,
+                                                  segmentation_fnames,
+                                                  split_lesions_to_ccs,
+                                                  binary_mode,
+                                                  precomputed_lung_mask=precomputed_lung_mask)
+            return processor.process()
+    except cp.cuda.memory.OutOfMemoryError as exc:
+        logging.warning(
+            'CuPy postprocessing OOM on cuda:%s (%s). Returning raw segmentation without postprocessing for this case.',
+            cupy_device if cupy_device is not None else 'unknown',
+            exc,
+        )
+        return sample
+
+
+def extract_processed_lung_mask(
+        sample: PipelineSample,
+        segmentation_fnames: Sequence[str],
+    binary_mode: bool = False,
+    device: Optional[Union[str, torch.device, int]] = None) -> Optional[torch.Tensor]:
+    """Return postprocessed lung mask only (shape [1, z, y, x]) for reuse.
+
+    This applies only lung refinement (largest central CCs) and avoids full
+    multi-label postprocessing.
+    """
+    cupy_device: Optional[int] = _resolve_cupy_device(sample, device)
+    if cupy_device is None:
+        processor = SegmentationPostProcessor(sample, segmentation_fnames, split_lesions_to_ccs=False, binary_mode=binary_mode)
+    else:
+        with cp.cuda.Device(cupy_device):
+            processor = SegmentationPostProcessor(sample, segmentation_fnames, split_lesions_to_ccs=False, binary_mode=binary_mode)
+
+    if processor.lungs_label is None:
+        return None
+
+    if cupy_device is None:
+        lung_mask_cp = processor._compute_refined_lung_mask().astype(cp.uint8)
+        lung_mask_np = cp.asnumpy(lung_mask_cp)
+    else:
+        with cp.cuda.Device(cupy_device):
+            lung_mask_cp = processor._compute_refined_lung_mask().astype(cp.uint8)
+            lung_mask_np = cp.asnumpy(lung_mask_cp)
+
+    device = sample.volumes[PRED_SEG_INDICES].device
+    return torch.tensor(lung_mask_np, device=device, dtype=torch.uint8).unsqueeze(0)
 
 
 def _filter_ccs_by_overlap(
@@ -500,6 +609,33 @@ def _torch_to_cupy(tensor: torch.Tensor) -> cp.ndarray:
         return cp.from_dlpack(torch.utils.dlpack.to_dlpack(tensor_detached.contiguous()))
     return cp.asarray(tensor_detached.cpu().numpy())
 
+def _resolve_cupy_device(
+        sample: PipelineSample,
+        device: Optional[Union[str, torch.device, int]]) -> Optional[int]:
+    """Resolve which CUDA device CuPy should use for postprocessing."""
+    if not torch.cuda.is_available():
+        return None
+
+    if isinstance(device, int):
+        return int(device)
+
+    if isinstance(device, str):
+        if device.startswith('cuda:'):
+            return int(device.split(':', 1)[1])
+        if device == 'cuda':
+            return torch.cuda.current_device()
+        return None
+
+    if isinstance(device, torch.device):
+        if device.type != 'cuda':
+            return None
+        return torch.cuda.current_device() if device.index is None else int(device.index)
+
+    pred_tensor = sample.volumes[PRED_SEG_INDICES]
+    if isinstance(pred_tensor, torch.Tensor) and pred_tensor.device.type == 'cuda':
+        return torch.cuda.current_device() if pred_tensor.device.index is None else int(pred_tensor.device.index)
+
+    return torch.cuda.current_device()
 
 def _cupy_to_torch(array: cp.ndarray, device: torch.device) -> torch.Tensor:
     """Convert CuPy array to torch tensor with DLPack when possible."""
