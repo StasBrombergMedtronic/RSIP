@@ -306,25 +306,32 @@ def morphological_closing_2d(mask: torch.Tensor, kernel: torch.Tensor) -> torch.
     Returns:
         Closed mask
     """
-    # Helper functions for padding/cropping (defined inline to keep self-contained)
-    def _pad_hw(m: torch.Tensor, pad_y: int, pad_x: int) -> torch.Tensor:
-        if m.dim() == 2:
-            return F.pad(m, (pad_x, pad_x, pad_y, pad_y), mode='constant', value=False)
-        else:  # 3D: (D, H, W)
-            return F.pad(m, (pad_x, pad_x, pad_y, pad_y, 0, 0), mode='constant', value=False)
-    
-    def _crop_hw(m: torch.Tensor, pad_y: int, pad_x: int) -> torch.Tensor:
-        if m.dim() == 2:
-            return m[pad_y:-pad_y, pad_x:-pad_x]
-        else:  # 3D: (D, H, W)
-            return m[:, pad_y:-pad_y, pad_x:-pad_x]
-    
-    pad_y = kernel.shape[-2] // 2
-    pad_x = kernel.shape[-1] // 2
-    padded = _pad_hw(mask, pad_y, pad_x)
-    dilated = binary_dilation_torch_2d(padded, kernel)
-    eroded = binary_erosion_torch_2d(dilated, kernel)
-    return _crop_hw(eroded, pad_y, pad_x)
+    # Fast CUDA path via CuPy while preserving explicit boundary padding behavior.
+    cp_mask = cp.from_dlpack(mask.contiguous()).astype(cp.bool_, copy=False)
+    cp_kernel = cp.asarray(kernel.detach().cpu().numpy(), dtype=cp.bool_)
+
+    pad_y = cp_kernel.shape[-2] // 2
+    pad_x = cp_kernel.shape[-1] // 2
+
+    if cp_mask.ndim == 2:
+        padded = cp.pad(cp_mask, ((pad_y, pad_y), (pad_x, pad_x)), mode='constant', constant_values=False)
+        closed = cndi.binary_closing(padded, structure=cp_kernel)
+        y_slice = slice(pad_y, -pad_y) if pad_y > 0 else slice(None)
+        x_slice = slice(pad_x, -pad_x) if pad_x > 0 else slice(None)
+        cropped = closed[y_slice, x_slice]
+    elif cp_mask.ndim == 3:
+        padded = cp.pad(cp_mask, ((0, 0), (pad_y, pad_y), (pad_x, pad_x)), mode='constant', constant_values=False)
+        structure = cp.zeros((3, cp_kernel.shape[-2], cp_kernel.shape[-1]), dtype=cp.bool_)
+        structure[1] = cp_kernel
+        closed = cndi.binary_closing(padded, structure=structure)
+        y_slice = slice(pad_y, -pad_y) if pad_y > 0 else slice(None)
+        x_slice = slice(pad_x, -pad_x) if pad_x > 0 else slice(None)
+        cropped = closed[:, y_slice, x_slice]
+    else:
+        raise ValueError("Expected 2D or 3D mask for morphological closing.")
+
+    closed_torch = torch.from_dlpack(cropped)
+    return closed_torch.to(device=mask.device, dtype=torch.bool)
 
 
 # =============================================================================

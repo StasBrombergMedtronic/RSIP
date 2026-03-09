@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import List, Optional, Tuple, Union
 
 import numpy as np
+from scipy import ndimage
 
 from evo.common.ct_volume_data import CTVolumeDataLoader
 from evo.skeleton_graph.volume_tree import VolumeTree
@@ -41,7 +42,7 @@ def predict_from_ctvolume_and_model_path(
     additional_models: Optional[List[AdditionalModelSpec]] = None,
     perform_postprocessing: bool = True,
     background_down_weight_factor: Optional[float] = 5.0,
-) -> Union[Tuple[VolumeTree, np.ndarray, np.ndarray], Tuple[np.ndarray, np.ndarray]]:
+) -> Union[Tuple[VolumeTree, np.ndarray], np.ndarray]:
     """Run vessel segmentation on a single CT volume.
 
     Args:
@@ -59,10 +60,32 @@ def predict_from_ctvolume_and_model_path(
 
     Returns:
         If `compute_centerlines` is True:
-            (vessel centerline tree(s), predicted segmentation array, filled lung mask).
+            (vessel centerline tree(s), Medtronic composite label map).
         If `compute_centerlines` is False:
-            (predicted segmentation array, filled lung mask).
+            Medtronic composite label map.
     """
+    def build_medtronic_labelmap(seg: np.ndarray, filled_lungmask: np.ndarray) -> np.ndarray:
+        """Build output as 128*pleura + 1*vessels + 2*AW + lesion CC labels from 3.
+
+        Expected class indices in `seg`:
+            1 = lung/pleura, 2 = vessels, 3 = airway, >3 = lesions.
+        """
+        pleura_mask = filled_lungmask > 0
+        vessel_mask = seg == 2
+        airway_mask = seg == 3
+        lesion_mask = seg > 3
+
+        composite_labelmap = np.zeros(seg.shape, dtype=np.uint16)
+        composite_labelmap += (pleura_mask.astype(np.uint16) * 128)
+        composite_labelmap += vessel_mask.astype(np.uint16)
+        composite_labelmap += (airway_mask.astype(np.uint16) * 2)
+
+        lesion_cc_labels, lesion_cc_count = ndimage.label(lesion_mask, structure=np.ones((3, 3, 3), dtype=np.int8))
+        if lesion_cc_count > 0:
+            composite_labelmap += np.where(lesion_cc_labels > 0, lesion_cc_labels + 2, 0).astype(np.uint16)
+
+        return composite_labelmap
+
     # Resolve configuration from either an already-loaded Config object or a path.
     main_cfg = main_config_path if isinstance(main_config_path, Config) else Config.from_path(main_config_path)
 
@@ -109,11 +132,13 @@ def predict_from_ctvolume_and_model_path(
         closed_lungmask = binary_closing_sphere_cupy(lung_mask, 8)
         filled_lungmask = binary_fill_holes_cupy(closed_lungmask * lung_vessels_airways_mask)
 
+    composite_labelmap = build_medtronic_labelmap(pred_array, filled_lungmask)
+
     # Return centerline trees only when explicitly requested.
     if compute_centerlines:
-        return volume_tree, pred_array, filled_lungmask
+        return volume_tree, composite_labelmap
     else:
-        return pred_array, filled_lungmask
+        return composite_labelmap
 
 
 
@@ -155,15 +180,15 @@ if __name__ == '__main__':
 
     # Persist skeleton graphs only when centerline computation is enabled.
     if compute_centerlines:
-        volume_tree_list, seg, filled_lungmask = prediction_result
+        volume_tree_list, composite_labelmap = prediction_result
 
         for i, volume_tree in enumerate(volume_tree_list):
             volume_tree.write(ctvolume_root / f'skeleton_graph_128_{i}.graph')
     else:
-        seg, filled_lungmask = prediction_result
+        composite_labelmap = prediction_result
 
     # Save raw segmentation array as a compact debug artifact.
-    np.save(ctvolume_root / 'seg.npy', {'seg': seg})
+    np.save(ctvolume_root / 'seg.npy', {'seg': composite_labelmap})
 
     # Save NIfTI volumes for debug and visual inspection.
 
@@ -174,5 +199,4 @@ if __name__ == '__main__':
 
     # Write original CT, predicted segmentation, and derived lung mask to disk.
     save_nifti_np(vol, affine, None, ctvolume_root / 'ctvolume.nii.gz')
-    save_nifti_np(seg.astype(np.int8), affine, None, ctvolume_root / 'pred_seg.nii.gz')
-    save_nifti_np(filled_lungmask.astype(np.int8), affine, None, ctvolume_root / 'filled_lungs.nii.gz')
+    save_nifti_np(composite_labelmap, affine, None, ctvolume_root / 'pred_seg.nii.gz')
