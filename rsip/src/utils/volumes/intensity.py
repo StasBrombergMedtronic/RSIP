@@ -3,6 +3,9 @@ from typing import Tuple
 import torch
 from skimage import morphology
 
+import cupy as cp
+from cupyx.scipy import ndimage as cndi
+
 from .mask_ops import morphological_closing_2d
 
 _FOV_STRUCTURE_2D = morphology.disk(15)
@@ -131,12 +134,6 @@ def _largest_components_per_slice_gpu(mask: torch.Tensor) -> torch.Tensor:
 
     if not mask.is_cuda:
         raise ValueError("GPU largest components requires a CUDA tensor.")
-
-    try:
-        import cupy as cp
-        from cupyx.scipy import ndimage as cndi
-    except Exception as exc:
-        raise RuntimeError("CuPy is required for GPU connected components.") from exc
 
     device_index = mask.device.index or 0
     with cp.cuda.Device(device_index):

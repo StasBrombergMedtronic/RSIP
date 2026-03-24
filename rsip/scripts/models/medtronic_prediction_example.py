@@ -14,12 +14,12 @@ from pathlib import Path
 from typing import List, Optional, Tuple, Union
 
 import numpy as np
-from scipy import ndimage
 
 from evo.common.ct_volume_data import CTVolumeDataLoader
 from evo.skeleton_graph.volume_tree import VolumeTree
 from rsip.src.config import Config
 from rsip.src.data import PRED_SEG_INDICES
+from rsip.src.data.medtronic_labelmap_conversion import build_medtronic_labelmap
 from rsip.src.modules import ConvertCtVolumeToSample, SegmentationPipeline
 from rsip.src.modules.io import convert_ctvolume_to_volume_and_affine, save_nifti_np
 from rsip.src.utils.loggers import log_duration
@@ -64,28 +64,6 @@ def predict_from_ctvolume_and_model_path(
         If `compute_centerlines` is False:
             Medtronic composite label map.
     """
-    def build_medtronic_labelmap(seg: np.ndarray, filled_lungmask: np.ndarray) -> np.ndarray:
-        """Build output as 128*pleura + 1*vessels + 2*AW + lesion CC labels from 3.
-
-        Expected class indices in `seg`:
-            1 = lung/pleura, 2 = vessels, 3 = airway, >3 = lesions.
-        """
-        pleura_mask = filled_lungmask > 0
-        vessel_mask = seg == 2
-        airway_mask = seg == 3
-        lesion_mask = seg > 3
-
-        composite_labelmap = np.zeros(seg.shape, dtype=np.uint16)
-        composite_labelmap += (pleura_mask.astype(np.uint16) * 128)
-        composite_labelmap += vessel_mask.astype(np.uint16)
-        composite_labelmap += (airway_mask.astype(np.uint16) * 2)
-
-        lesion_cc_labels, lesion_cc_count = ndimage.label(lesion_mask, structure=np.ones((3, 3, 3), dtype=np.int8))
-        if lesion_cc_count > 0:
-            composite_labelmap += np.where(lesion_cc_labels > 0, lesion_cc_labels + 2, 0).astype(np.uint16)
-
-        return composite_labelmap
-
     # Resolve configuration from either an already-loaded Config object or a path.
     main_cfg = main_config_path if isinstance(main_config_path, Config) else Config.from_path(main_config_path)
 
@@ -145,14 +123,16 @@ def predict_from_ctvolume_and_model_path(
 
 if __name__ == '__main__':
     # Example CT volume and model setup.
-    ctvolume_root = Path('/NAS/Medical/Lungs/Medtronic/lung_seg/medtronic_compare_6vids/1.2.826.0.1.3680043.8.498.62256600686264424207794721375785699241')
+   # ctvolume_root = Path('/NAS/Medical/Lungs/Medtronic/lung_seg/medtronic_compare_6vids/1.2.826.0.1.3680043.8.498.62256600686264424207794721375785699241')
+    ctvolume_root = Path('C:/git/gfxEngine/medGfxEngine/volumes/shared/128_mdt/')
+
 
     # Load the serialized CT volume bundle from disk.
     ctvolume = CTVolumeDataLoader().load(ctvolume_root / 'ctvolume')
-    gpu_id = 1
+    gpu_id = 0
 
     # Define model checkpoints/configs used for the main and optional auxiliary models.
-    model_root = Path('/workspace/debug/models')
+    model_root = Path('C:/Users/Arie/Desktop/mdt_lungs/mdt_lungs_src/rsip/models')
     model_name = 'unet_sw0.0_clean_vessels_v3'
     lesion_model_name = 'unet_luna_pt_dice_only'
     additional_models: List[AdditionalModelSpec] = [

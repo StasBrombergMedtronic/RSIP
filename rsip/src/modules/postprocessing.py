@@ -266,8 +266,8 @@ class SegmentationPostProcessor:
             mask: cp.ndarray,
             max_components: int = 2,
             min_voxels: int = 1e6,
-            axial_boundary_margin: int = 2,
-            max_axial_boundary_fraction: float = 0.01,
+            axial_boundary_margin: int = 5,
+            max_axial_boundary_fraction: float = 0.005,
             boundary_fraction_fallback_tol: float = 0.005) -> cp.ndarray:
         """Extract the 1-2 largest, most central connected components as lung mask.
 
