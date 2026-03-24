@@ -6,7 +6,7 @@ import torch
 TensorDict: TypeAlias = Dict[str, torch.Tensor]
 
 
-class FileCache(Protocol):
+class FileCache(Protocol): #pragma: no cover
     def __getitem__(self, key: Union[str, Tuple[str]]) -> Optional[str]:
         ...
 

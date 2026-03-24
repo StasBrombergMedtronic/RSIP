@@ -72,8 +72,15 @@ class LungPathsFinder:
             slice_centering_method, split_tree_to_ccs, slice_centering_intensity)
 
     def _calc_geodesics(self, target_map: np.ndarray, tube_seg: np.ndarray, affine: np.ndarray, velocity: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        if not np.any(target_map):
+            raise ValueError("Target map is empty; unable to compute geodesics.")
+
         phi = np.where(target_map, -1.0, 1.0)
-        travel_time = skfmm.travel_time(phi, speed=velocity).filled(np.inf)
+        travel_time = skfmm.travel_time(phi, speed=velocity)
+        if hasattr(travel_time, "filled"):
+            travel_time = travel_time.filled(np.inf)
+        else:
+            travel_time = np.asarray(travel_time)
         travel_time[target_map.astype(bool)] = -1
 
         seg_reachable = tube_seg.copy()
@@ -142,7 +149,7 @@ class LungPathsFinder:
         }
 
 
-def main():
+def main(): # pragma: no cover
     # centerline_type = 'airways'
     centerline_type = 'vessels'
 
@@ -220,5 +227,5 @@ def main():
         print("Difference from reference paths:", diff)
 
 
-if __name__ == "__main__":
+if __name__ == "__main__": # pragma: no cover
     main()

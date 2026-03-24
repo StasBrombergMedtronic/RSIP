@@ -1,0 +1,49 @@
+[run]
+source =
+    rsip/src
+
+omit =
+    rsip/scripts/*
+    rsip/data/*
+    rsip/models/*
+    rsip/.vscode/*
+    rsip/third_party/*
+    rsip/tests/*
+
+    rsip/src/models/callbacks.py
+    rsip/src/utils/data_manager/*
+    rsip/src/utils/experiment_manager/*
+    rsip/src/utils/clearml_utils.py
+    rsip/src/utils/google_drive_io.py
+    rsip/src/utils/probabilistic.py
+    rsip/src/utils/sample_weights_utils.py
+    rsip/src/utils/volumes/augmentations.py
+    rsip/src/utils/volumes/drawing.py
+    rsip/src/utils/colors.py 
+    rsip/src/utils/loggers.py
+    rsip/src/utils/mesh_smoothing.py
+    rsip/src/utils/pytorch/cldice_loss.py
+    rsip/src/utils/pytorch/losses.py
+    rsip/src/utils/pytorch/metrics.py 
+    rsip/src/utils/pytorch/data.py
+    rsip/src/utils/multi_model_utils.py
+    rsip/src/centerlines/volume_tree_utils.py
+    
+
+    rsip/src/data/augmentations.py
+    rsip/src/data/prepare.py
+
+    rsip/src/models/evaluation/*
+    rsip/src/models/metrics/*
+    rsip/src/utils/vtk_visualizer.py 
+
+    rsip/src/data/module.py
+    
+
+
+    **/site-packages/**
+
+[report]
+show_missing = True
+exclude_lines =
+    pragma: no cover

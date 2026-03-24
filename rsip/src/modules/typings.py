@@ -15,6 +15,6 @@ class PipelineSample:
     attributes: Optional[Dict[str, str]] = None
 
 
-class Module(Protocol):
+class Module(Protocol): #pragma: no cover
     def __call__(self, sample: PipelineSample) -> None:
         ...

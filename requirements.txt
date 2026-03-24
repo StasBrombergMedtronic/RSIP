@@ -15,10 +15,14 @@ seaborn==0.13.2
 scikit-learn==1.5.2
 scikit-image==0.24.0
 TotalSegmentator==2.4.0
-flet[cli,desktop]==0.25.2
+PySide6==6.7.2
 vtk==9.4.0
 platformdirs==4.3.6
 scikit-fmm==2024.5.29
 cupy-cuda12x==13.6.0
 plotly==5.24.1
 openpyxl==3.1.5
+openpyxl==3.1.5
+pytest==9.0.2
+pytest-cov==7.0.0
+

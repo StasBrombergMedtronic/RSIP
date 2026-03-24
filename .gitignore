@@ -11,3 +11,5 @@ build
 rsip/scripts/gui/storage
 rsip/third_party/*
 /rsip/models
+large_test_files/*
+.coverage

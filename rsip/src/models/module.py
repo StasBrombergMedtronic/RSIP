@@ -98,18 +98,18 @@ class SegmentationModule(LightningModule):
         logits = self._net(tensor)
         return logits
 
-    def training_step(self, batch: TensorDict) -> TensorDict:
+    def training_step(self, batch: TensorDict) -> TensorDict:  # pragma: no cover
         return self._step(batch)
 
-    def validation_step(self, batch: TensorDict) -> TensorDict:
+    def validation_step(self, batch: TensorDict) -> TensorDict:  # pragma: no cover
         return self._step(batch)
 
-    def configure_optimizers(self):
+    def configure_optimizers(self):  # pragma: no cover
         optimizer = torch.optim.Adam(self.parameters(), lr=self._lr, weight_decay=self._weight_decay)
         lr_scheduler = torch.optim.lr_scheduler.ExponentialLR(optimizer, gamma=0.99)
         return [optimizer], [lr_scheduler]
 
-    def _step(self, batch: TensorDict) -> TensorDict:
+    def _step(self, batch: TensorDict) -> TensorDict:  # pragma: no cover
         if self._loss is None:
             raise TypeError('Trying to compute loss when no loss function was set.')
 
@@ -304,7 +304,7 @@ class SegmentationModule(LightningModule):
         return sum(proc.channel_count for proc in self._additional_input_processors)
     
 
-    def _smooth_gt_for_loss(self, y_true: torch.Tensor) -> torch.Tensor:
+    def _smooth_gt_for_loss(self, y_true: torch.Tensor) -> torch.Tensor:  # pragma: no cover
         """Apply mild 3D Gaussian smoothing to stabilize the loss signal.
         
         Uses GaussianFilter with per-channel processing to prevent mixing between labels,

@@ -1,0 +1,189 @@
+{
+    "data": {
+        "segmentation_fnames": [
+            "vessels_seg.nii.gz",
+            "airways_seg.nii.gz",
+            "lesions_seg.nii.gz"
+        ],
+        "fine_structure_masks": [
+            [
+                [
+                    "vessels_seg.nii.gz"
+                ],
+                [
+                    "rsip.src.data.mask_functions",
+                    "keep_small_structures",
+                    {
+                        "radius": 2,
+                        "min_component_size": 3
+                    }
+                ]
+            ],
+            [
+                [
+                    "airways_seg.nii.gz"
+                ],
+                [
+                    "rsip.src.data.mask_functions",
+                    "keep_all_but_large_structures",
+                    {
+                        "radius": 4
+                    }
+                ]
+            ]
+        ],
+        "lesions_rule": [
+            "rsip.src.data.prepare",
+            "write_majority_consensus",
+            {}
+        ],
+        "orientation": "RAS",
+        "patch_size": [
+            64,
+            64,
+            64
+        ],
+        "spacing": [
+            1.0,
+            1.0,
+            1.5
+        ],
+        "patch_overlap": 16,
+        "num_patches_per_label": {
+            "vessels_seg.nii.gz": 2,
+            "airways_seg.nii.gz": 3,
+            "lesions_seg.nii.gz": 1
+        },
+        "num_bg_patches": 4,
+        "num_offline_augs": 2,
+        "minimal_segmentation_percentage_in_patch": 0.05,
+        "min_voxel_count": 25,
+        "input_seg": true,
+        "localization_experiment_name": "lung-localizer-v1",
+        "sample_weights_fname": "custom-class-weights.json",
+        "sample_weight_source": "case",
+        "sample_min_weight": 0.15
+    },
+    "net": {
+        "net_type": "DynUNet",
+        "net_kwargs": {
+            "filters": [
+                32,
+                64,
+                128
+            ],
+            "dropout": 0.1
+        },
+        "additional_input_channels": [
+            [
+                "rsip.src.models.additional_input_channels",
+                "build_ct_mip_channel",
+                {
+                    "mip_dimensions": [
+                        1,
+                        2
+                    ],
+                    "mip_kernel_size": 5,
+                    "preprocess_with_conv": true
+                }
+            ],
+            [
+                "rsip.src.models.additional_input_channels",
+                "build_frangi_channel",
+                {
+                    "frangi_sigmas": [
+                        1.0,
+                        2.5
+                    ],
+                    "frangi_invert_output": true,
+                    "frangi_black_vesselness": false
+                }
+            ]
+        ]
+    },
+    "train": {
+        "max_num_train_cases": 12,
+        "max_epochs": 100,
+        "train_ratio": 0.8,
+        "lr": 0.0003,
+        "weight_decay": 0.0001,
+        "batch_size": 2,
+        "use_offline_augs": true,
+        "ignore_empty_channels": true,
+        "precision": "16-mixed",
+        "deep_supervision_weight_mode": "exp",
+        "pretrained_experiment_name": "pretrain-lungs-v2",
+        "augmentations": [
+            [
+                0.5,
+                [
+                    "rsip.src.data.augmentations",
+                    "rand_flip",
+                    {
+                        "spatial_axis": 0
+                    }
+                ]
+            ],
+            [
+                0.25,
+                [
+                    "rsip.src.data.augmentations",
+                    "reduce_vessel_contrast",
+                    {
+                        "resize_factor": 4,
+                        "mask_density": 0.2
+                    }
+                ]
+            ]
+        ],
+        "losses": [
+            [
+                [
+                    1.0,
+                    0.6,
+                    0.3,
+                    0.8
+                ],
+                [
+                    "rsip.src.utils.pytorch.losses",
+                    "FocalTverskyLoss",
+                    {
+                        "include_background": true,
+                        "tversky_alpha": 0.3,
+                        "tversky_beta": 0.7,
+                        "focal_gamma": 1.5
+                    }
+                ]
+            ],
+            [
+                [
+                    0.0,
+                    1.0,
+                    1.0,
+                    0.0
+                ],
+                [
+                    "rsip.src.utils.pytorch.losses",
+                    "MaskedDiceLoss",
+                    {
+                        "target_channels": [
+                            1,
+                            2
+                        ],
+                        "smooth": 1e-05,
+                        "ignore_empty_mask": true,
+                        "softmax": true
+                    }
+                ]
+            ]
+        ],
+        "smooth_gt_masks": true,
+        "binary_mode": false
+    },
+    "infer": {
+        "use_sliding_window": true,
+        "min_blob_size_mmc": 12.5,
+        "background_down_weight_factor": 0.75,
+        "perform_postprocessing_clearml_metrics": false
+    }
+}
