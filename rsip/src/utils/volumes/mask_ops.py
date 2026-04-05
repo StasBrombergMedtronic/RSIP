@@ -306,31 +306,35 @@ def morphological_closing_2d(mask: torch.Tensor, kernel: torch.Tensor) -> torch.
     Returns:
         Closed mask
     """
-    # Fast CUDA path via CuPy while preserving explicit boundary padding behavior.
-    cp_mask = cp.from_dlpack(mask.contiguous()).astype(cp.bool_, copy=False)
-    cp_kernel = cp.asarray(kernel.detach().cpu().numpy(), dtype=cp.bool_)
+    if not mask.is_cuda:
+        raise ValueError("Expected CUDA tensor for CuPy morphological closing.")
 
-    pad_y = cp_kernel.shape[-2] // 2
-    pad_x = cp_kernel.shape[-1] // 2
+    device_index = mask.device.index or 0
+    with cp.cuda.Device(device_index):
+        cp_mask = cp.from_dlpack(mask.contiguous()).astype(cp.bool_, copy=False)
+        cp_kernel = cp.asarray(kernel.detach().cpu().numpy(), dtype=cp.bool_)
 
-    if cp_mask.ndim == 2:
-        padded = cp.pad(cp_mask, ((pad_y, pad_y), (pad_x, pad_x)), mode='constant', constant_values=False)
-        closed = cndi.binary_closing(padded, structure=cp_kernel)
-        y_slice = slice(pad_y, -pad_y) if pad_y > 0 else slice(None)
-        x_slice = slice(pad_x, -pad_x) if pad_x > 0 else slice(None)
-        cropped = closed[y_slice, x_slice]
-    elif cp_mask.ndim == 3:
-        padded = cp.pad(cp_mask, ((0, 0), (pad_y, pad_y), (pad_x, pad_x)), mode='constant', constant_values=False)
-        structure = cp.zeros((3, cp_kernel.shape[-2], cp_kernel.shape[-1]), dtype=cp.bool_)
-        structure[1] = cp_kernel
-        closed = cndi.binary_closing(padded, structure=structure)
-        y_slice = slice(pad_y, -pad_y) if pad_y > 0 else slice(None)
-        x_slice = slice(pad_x, -pad_x) if pad_x > 0 else slice(None)
-        cropped = closed[:, y_slice, x_slice]
-    else:
-        raise ValueError("Expected 2D or 3D mask for morphological closing.")
+        pad_y = cp_kernel.shape[-2] // 2
+        pad_x = cp_kernel.shape[-1] // 2
 
-    closed_torch = torch.from_dlpack(cropped)
+        if cp_mask.ndim == 2:
+            padded = cp.pad(cp_mask, ((pad_y, pad_y), (pad_x, pad_x)), mode='constant', constant_values=False)
+            closed = cndi.binary_closing(padded, structure=cp_kernel)
+            y_slice = slice(pad_y, -pad_y) if pad_y > 0 else slice(None)
+            x_slice = slice(pad_x, -pad_x) if pad_x > 0 else slice(None)
+            cropped = closed[y_slice, x_slice]
+        elif cp_mask.ndim == 3:
+            padded = cp.pad(cp_mask, ((0, 0), (pad_y, pad_y), (pad_x, pad_x)), mode='constant', constant_values=False)
+            structure = cp.zeros((3, cp_kernel.shape[-2], cp_kernel.shape[-1]), dtype=cp.bool_)
+            structure[1] = cp_kernel
+            closed = cndi.binary_closing(padded, structure=structure)
+            y_slice = slice(pad_y, -pad_y) if pad_y > 0 else slice(None)
+            x_slice = slice(pad_x, -pad_x) if pad_x > 0 else slice(None)
+            cropped = closed[:, y_slice, x_slice]
+        else:
+            raise ValueError("Expected 2D or 3D mask for morphological closing.")
+
+        closed_torch = torch.from_dlpack(cropped)
     return closed_torch.to(device=mask.device, dtype=torch.bool)
 
 
@@ -518,6 +522,34 @@ def binary_fill_holes_cupy(volume: np.ndarray, structure: Optional[cp.ndarray | 
     
     filled = cp.asnumpy(filled_gpu)
     return filled.astype(np.uint8)
+
+
+def create_filled_lung_mask(
+    segmentation: np.ndarray,
+    lung_label: int = 1,
+    preserved_labels: tuple[int, ...] = (1, 2, 3, 4),
+    closing_radius: int = 8,
+) -> np.ndarray:
+    """Create a filled lung mask from a labeled segmentation volume.
+
+    The lung region is closed morphologically from ``lung_label`` voxels, then
+    internal holes are filled while preserving the label support used to define
+    the thoracic region.
+
+    Args:
+        segmentation: Labeled segmentation volume.
+        lung_label: Label used as the base lung tissue mask.
+        preserved_labels: Labels retained when preparing the mask for filling.
+        closing_radius: Radius of the spherical closing kernel.
+
+    Returns:
+        Filled lung mask as a uint8 array.
+    """
+    preserved_mask = np.isin(segmentation, preserved_labels).astype(np.float32)
+    lung_mask = (segmentation == lung_label).astype(np.float32)
+    closed_lung_mask = binary_closing_sphere_cupy(lung_mask, closing_radius)
+    filled_lung_mask = binary_fill_holes_cupy(closed_lung_mask * preserved_mask)
+    return filled_lung_mask.astype(np.uint8)
 
 
 def gray_dilation_cupy(volume: np.ndarray, size: int) -> np.ndarray:

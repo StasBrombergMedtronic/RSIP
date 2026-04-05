@@ -13,3 +13,4 @@ rsip/third_party/*
 /rsip/models
 large_test_files/*
 .coverage
+.codex_condarc

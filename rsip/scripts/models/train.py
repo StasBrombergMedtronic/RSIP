@@ -21,7 +21,7 @@ from rsip.src.models import SegmentationModule, SegmentationCallback
 
 def main(gpu: Annotated[int, Option(prompt=True, min=0)],
          main: Annotated[bool, Option(prompt=True)]=True,
-         experiment_manager: Annotated[ExperimentManager, Option(prompt=True)] = ExperimentManager.CLEARML,
+         experiment_manager: Annotated[ExperimentManager, Option(prompt=True)] = ExperimentManager.CLEARML.value,
          experiment_name: Annotated[str, Option(prompt=True)] = '',
          scan_directory: Annotated[str, Option(prompt=True)] = '/NAS/Medical/Lungs/Medtronic/lung_seg/test_data_nii/',
          patch_directory: Annotated[str, Option(prompt=True)] = '/projects/mdt_lungs_seg/ssd/data_prepared/') -> None:

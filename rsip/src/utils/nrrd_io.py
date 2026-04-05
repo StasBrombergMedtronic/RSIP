@@ -1,0 +1,176 @@
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Sequence
+
+import numpy as np
+
+import nrrd
+
+
+SEGMENT_KEY_PATTERN = re.compile(r"^Segment(\d+)_Name$")
+
+
+@dataclass(frozen=True)
+class NrrdSegment:
+    """Metadata describing one segment entry in a Slicer segmentation NRRD."""
+
+    segment_index: int
+    segment_key: str
+    name: str
+    label_value: int
+    layer: int
+
+
+def read_nrrd(path: Path) -> tuple[np.ndarray, dict[str, Any]]:
+    """Read an NRRD file and return its array payload and normalized header."""
+    if nrrd is None:
+        raise ImportError("Reading NRRD files requires the 'nrrd' package to be installed.")
+
+    data, header = nrrd.read(str(path))
+    return np.asarray(data), dict(header)
+
+
+def parse_segment_definitions(header: dict[str, Any]) -> list[NrrdSegment]:
+    """Extract segment metadata from a Slicer segmentation NRRD header."""
+    segments: list[NrrdSegment] = []
+    for key, value in header.items():
+        match = SEGMENT_KEY_PATTERN.match(str(key))
+        if not match:
+            continue
+
+        segment_index = int(match.group(1))
+        segment_key = f"Segment{segment_index}"
+        segments.append(
+            NrrdSegment(
+                segment_index=segment_index,
+                segment_key=segment_key,
+                name=str(value),
+                label_value=int(header.get(f"{segment_key}_LabelValue", segment_index + 1)),
+                layer=int(header.get(f"{segment_key}_Layer", 0)),
+            )
+        )
+
+    segments.sort(key=lambda segment: segment.segment_index)
+    return segments
+
+
+def extract_segment_mask(
+    segmentation: np.ndarray,
+    header: dict[str, Any],
+    segment: NrrdSegment,
+) -> np.ndarray:
+    """Return the boolean mask for a single segment definition."""
+    return extract_segment_mask_by_value(
+        segmentation=segmentation,
+        header=header,
+        label_value=segment.label_value,
+        layer=segment.layer,
+    )
+
+
+def extract_segment_mask_by_value(
+    segmentation: np.ndarray,
+    header: dict[str, Any],
+    label_value: int,
+    layer: int,
+) -> np.ndarray:
+    """Return the boolean mask for one segment label/layer pair."""
+    segmentation = np.asarray(segmentation)
+    if segmentation.ndim == 3:
+        return segmentation == label_value
+    if segmentation.ndim != 4:
+        raise ValueError(
+            f"Expected lesion segmentation to be 3D or 4D, got shape {segmentation.shape}"
+        )
+
+    kinds = [str(kind).lower() for kind in header.get("kinds", [])]
+    list_axis = 0 if kinds[:1] == ["list"] or segmentation.shape[0] <= segmentation.shape[-1] else segmentation.ndim - 1
+
+    if list_axis == 0:
+        return segmentation[layer] == label_value
+    return segmentation[..., layer] == label_value
+
+
+def merge_segment_masks(
+    segmentation: np.ndarray,
+    header: dict[str, Any],
+    segments: Sequence[NrrdSegment],
+) -> np.ndarray:
+    """Combine multiple segment masks into a single 3D boolean mask."""
+    segmentation = np.asarray(segmentation)
+
+    if segmentation.ndim == 3:
+        merged = np.zeros(segmentation.shape, dtype=bool)
+    elif segmentation.ndim == 4:
+        kinds = [str(kind).lower() for kind in header.get("kinds", [])]
+        list_axis = 0 if kinds[:1] == ["list"] or segmentation.shape[0] <= segmentation.shape[-1] else segmentation.ndim - 1
+        merged_shape = segmentation.shape[1:] if list_axis == 0 else segmentation.shape[:-1]
+        merged = np.zeros(merged_shape, dtype=bool)
+    else:
+        raise ValueError(
+            f"Expected lesion segmentation to be 3D or 4D, got shape {segmentation.shape}"
+        )
+
+    for segment in segments:
+        merged |= extract_segment_mask(segmentation, header, segment)
+    return merged
+
+
+def nrrd_affine_to_ras(header: dict[str, Any]) -> np.ndarray | None:
+    """Convert an NRRD spatial header into an RAS affine matrix when possible."""
+    space_directions = header.get("space directions")
+    space_origin = header.get("space origin")
+    if space_directions is None or space_origin is None:
+        return None
+
+    kinds = [str(kind).lower() for kind in header.get("kinds", [])]
+    domain_vectors: list[np.ndarray] = []
+    for axis, direction in enumerate(space_directions):
+        kind = kinds[axis] if axis < len(kinds) else "domain"
+        if kind == "list":
+            continue
+
+        try:
+            vector = np.asarray(direction, dtype=np.float64)
+        except (TypeError, ValueError):
+            continue
+
+        if vector.shape != (3,) or not np.all(np.isfinite(vector)):
+            continue
+        domain_vectors.append(vector)
+
+    if len(domain_vectors) != 3:
+        try:
+            matrix = np.asarray(space_directions, dtype=np.float64)
+        except (TypeError, ValueError):
+            return None
+
+        if matrix.shape != (3, 3) or not np.all(np.isfinite(matrix)):
+            return None
+        domain_vectors = [matrix[index] for index in range(3)]
+
+    affine = np.eye(4, dtype=np.float64)
+    affine[:3, :3] = np.stack(domain_vectors, axis=1)
+    affine[:3, 3] = np.asarray(space_origin, dtype=np.float64)
+    return _space_affine_to_ras(header.get("space")) @ affine
+
+
+def _space_affine_to_ras(space: object) -> np.ndarray:
+    transform = np.eye(4, dtype=np.float64)
+    if not isinstance(space, str):
+        return transform
+
+    axis_terms = space.lower().replace("_", "-").split("-")
+    if len(axis_terms) < 3:
+        return transform
+
+    if axis_terms[0].startswith("left"):
+        transform[0, 0] = -1.0
+    if axis_terms[1].startswith("posterior"):
+        transform[1, 1] = -1.0
+    if axis_terms[2].startswith("inferior"):
+        transform[2, 2] = -1.0
+    return transform

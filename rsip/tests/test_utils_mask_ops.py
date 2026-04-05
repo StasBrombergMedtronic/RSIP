@@ -204,6 +204,7 @@ def test_cupy_binary_helpers_cover_structure_sphere_fill_and_gray_dilation():
     volume[1:4, 1:4, 1:4] = 1
     volume[2, 2, 2] = 0
     structure = np.ones((3, 3, 3), dtype=np.uint8)
+    segmentation = volume.copy()
 
     class FakeCP:
         bool_ = np.bool_
@@ -251,6 +252,7 @@ def test_cupy_binary_helpers_cover_structure_sphere_fill_and_gray_dilation():
         closed_cube = mask_ops.binary_closing_cupy(volume, size=3)
         filled_default = mask_ops.binary_fill_holes_cupy(volume)
         filled_struct = mask_ops.binary_fill_holes_cupy(volume, structure=structure)
+        filled_lung = mask_ops.create_filled_lung_mask(segmentation, closing_radius=1)
         gray = mask_ops.gray_dilation_cupy(volume.astype(np.float32), size=3)
     finally:
         mask_ops.cp = original_cp
@@ -262,6 +264,7 @@ def test_cupy_binary_helpers_cover_structure_sphere_fill_and_gray_dilation():
     assert closed_cube.shape == volume.shape
     assert filled_default[2, 2, 2] == 1
     assert filled_struct[2, 2, 2] == 1
+    assert filled_lung[2, 2, 2] == 1
     assert gray.shape == volume.shape
 
 

@@ -25,8 +25,8 @@ class SegmentationPostProcessor:
     and connected component filtering. The processing pipeline:
 
     1. Extracts and refines lung mask (1-2 largest central components)
-    2. Computes lung convex hull as anatomical boundary
-    3. Filters vessels, airways, and lesions using hull overlap
+    2. Refines and dilates the lung mask as an anatomical boundary
+    3. Filters vessels, airways, and lesions using lung-mask overlap
     4. Applies tubularity/branching filters to tubular structures
     5. Reassembles mutually exclusive label map with corrected probabilities
 
@@ -92,11 +92,11 @@ class SegmentationPostProcessor:
         Returns:
             The same sample with refined PRED_SEG_INDICES and probabilities.
         """
-        # Step 1: Extract and refine lung mask, compute convex hull.
-        lung_hull = self._extract_lung_mask()
+        # Step 1: Extract and refine the lung mask used for anatomical filtering.
+        dilated_lung_mask = self._extract_lung_mask()
 
-        # Step 2: Process each anatomical structure using lung hull as reference.
-        lesion_ccs = self._process_anatomical_structures(lung_hull)
+        # Step 2: Process each anatomical structure using the dilated lung mask as reference.
+        lesion_ccs = self._process_anatomical_structures(dilated_lung_mask)
 
         # Step 3: Finalize segmentation and update sample.
         self._finalize_segmentation(lesion_ccs)
@@ -120,14 +120,14 @@ class SegmentationPostProcessor:
             # Dilate the lung mask for filtering other structures.
             return _dilate_lung_mask(refined_lung_mask)
         else:
-            # Fallback: try to load lung segmentation from nifti file.
-            return self._load_fallback_lung_hull()
+            # Fallback: try to load a lung segmentation mask from nifti file.
+            return self._load_fallback_lung_mask()
 
     def _compute_refined_lung_mask(self) -> cp.ndarray:
         lung_mask = self.one_hot[self.lungs_label].astype(bool)
         return self._get_largest_central_lung_ccs(lung_mask, max_components=2)
 
-    def _load_fallback_lung_hull(self) -> cp.ndarray:
+    def _load_fallback_lung_mask(self) -> cp.ndarray:
         """Load lung segmentation from nifti file if available.
 
         Returns:
@@ -148,11 +148,11 @@ class SegmentationPostProcessor:
         # Final fallback: use full volume.
         return cp.ones(self.pred.shape, dtype=bool)
 
-    def _process_anatomical_structures(self, lung_hull: cp.ndarray) -> cp.ndarray | None:
+    def _process_anatomical_structures(self, dilated_lung_mask: cp.ndarray) -> cp.ndarray | None:
         """Process all anatomical structures (vessels, airways, lesions).
 
         Args:
-            lung_hull: Binary CuPy mask of lung convex hull for filtering.
+            dilated_lung_mask: Binary CuPy mask of the refined, dilated lung used for filtering.
 
         Returns:
             Lesion connected components if split_lesions_to_ccs is True, else None.
@@ -165,26 +165,26 @@ class SegmentationPostProcessor:
                 # Already processed in _extract_lung_mask.
                 continue
             elif self.vessels_label is not None and label_idx == self.vessels_label:
-                self.processed_one_hot[label_idx] = self._process_vessels(lung_hull)
+                self.processed_one_hot[label_idx] = self._process_vessels(dilated_lung_mask)
             elif self.airways_label is not None and label_idx == self.airways_label:
-                self.processed_one_hot[label_idx] = self._process_airways(lung_hull)
+                self.processed_one_hot[label_idx] = self._process_airways(dilated_lung_mask)
             elif self.lesions_label is not None and label_idx == self.lesions_label:
-                lesion_ccs = self._process_lesions(lung_hull)
+                lesion_ccs = self._process_lesions(dilated_lung_mask)
             else:
                 self.processed_one_hot[label_idx] = self.one_hot[label_idx]
 
         return lesion_ccs
 
-    def _process_vessels(self, lung_hull: cp.ndarray) -> cp.ndarray:
+    def _process_vessels(self, dilated_lung_mask: cp.ndarray) -> cp.ndarray:
         """Filter and refine vessel segmentation.
 
         Args:
-            lung_hull: Binary CuPy mask of lung convex hull.
+            dilated_lung_mask: Binary CuPy mask of the refined, dilated lung.
 
         Returns:
             Refined vessel mask.
         """
-        filtered_vessels = _filter_ccs_by_overlap(self.one_hot[self.vessels_label], lung_hull)
+        filtered_vessels = _filter_ccs_by_overlap(self.one_hot[self.vessels_label], dilated_lung_mask)
         return _filter_tubular_branchy_ccs(
             filtered_vessels,
             spacing=self.spacing,
@@ -192,16 +192,16 @@ class SegmentationPostProcessor:
             tubular_thresh=0.9,
             branchy_thresh=0.9)
 
-    def _process_airways(self, lung_hull: cp.ndarray) -> cp.ndarray:
+    def _process_airways(self, dilated_lung_mask: cp.ndarray) -> cp.ndarray:
         """Filter and refine airway segmentation.
 
         Args:
-            lung_hull: Binary CuPy mask of lung convex hull.
+            dilated_lung_mask: Binary CuPy mask of the refined, dilated lung.
 
         Returns:
             Refined airway mask.
         """
-        filtered_airways = _filter_ccs_by_overlap(self.one_hot[self.airways_label], lung_hull)
+        filtered_airways = _filter_ccs_by_overlap(self.one_hot[self.airways_label], dilated_lung_mask)
         return _filter_tubular_branchy_ccs(
             filtered_airways,
             spacing=self.spacing,
@@ -209,16 +209,16 @@ class SegmentationPostProcessor:
             tubular_thresh=0.9,
             branchy_thresh=0.9)
 
-    def _process_lesions(self, lung_hull: cp.ndarray) -> cp.ndarray | None:
+    def _process_lesions(self, dilated_lung_mask: cp.ndarray) -> cp.ndarray | None:
         """Filter and refine lesion segmentation.
 
         Args:
-            lung_hull: Binary CuPy mask of lung convex hull.
+            dilated_lung_mask: Binary CuPy mask of the refined, dilated lung.
 
         Returns:
             Lesion connected components if split_lesions_to_ccs is True, else None.
         """
-        filtered_lesions = _filter_ccs_by_overlap(self.one_hot[self.lesions_label], lung_hull)
+        filtered_lesions = _filter_ccs_by_overlap(self.one_hot[self.lesions_label], dilated_lung_mask)
         # Remove small lesion components (keep only > 2 voxels).
         filtered_lesions = remove_small_ccs_cp(filtered_lesions, min_voxels=3, connectivity=1)
         self.processed_one_hot[self.lesions_label] = filtered_lesions
@@ -265,7 +265,7 @@ class SegmentationPostProcessor:
             self,
             mask: cp.ndarray,
             max_components: int = 2,
-            min_voxels: int = 1e6,
+            min_voxels: int = 5e5,
             axial_boundary_margin: int = 5,
             max_axial_boundary_fraction: float = 0.005,
             boundary_fraction_fallback_tol: float = 0.005) -> cp.ndarray:

@@ -25,7 +25,7 @@ from rsip.src.data import prepare_case, RAW_IMG_PATTERN, RAW_SEG_PATTERN_BASE, T
 
 def main(gpu: Annotated[int, Option(prompt=True, min=0)]=0,
          main: Annotated[bool, Option(prompt=True)]=True,
-         experiment_manager: Annotated[ExperimentManager, Option(prompt=True)] = ExperimentManager.CLEARML,
+         experiment_manager: Annotated[ExperimentManager, Option(prompt=True)] = ExperimentManager.CLEARML.value,
          src_data_directory: Annotated[str, Option(prompt=True)] = '/NAS/Medical/Lungs/Medtronic/lung_seg/data_nii',
          test_data_directory: Annotated[Optional[str], Option(prompt=True)] = '/NAS/Medical/Lungs/Medtronic/lung_seg/test_data_nii/',
          dst_data_directory: Annotated[Path, Option(prompt=True)] = '/projects/mdt_lungs_seg/ssd/data_prepared',

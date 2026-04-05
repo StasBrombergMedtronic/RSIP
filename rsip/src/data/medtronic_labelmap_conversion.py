@@ -2,11 +2,23 @@ from __future__ import annotations
 
 import numpy as np
 from scipy import ndimage
-import warnings
 
 
 def build_medtronic_labelmap(seg: np.ndarray, filled_lungmask: np.ndarray) -> np.ndarray:
-    """Build output as 128*pleura + 1*vessels + 2*AW + lesion CC labels from 3."""
+    """Encode semantic labels into the Medtronic composite labelmap format.
+
+    The composite uses bit 128 for the filled lung mask and reserves the lower
+    7 bits as a payload:
+    - 0: pleura only / background outside encoded structures
+    - 1: vessels
+    - 2: airways
+    - 3..127: lesion connected-component ids
+
+    The input ``seg`` is expected to use the codebase semantic labels where
+    vessels are 2, airways are 3, and lesions are any value greater than 3.
+    Lesions are re-labeled into connected components so the composite preserves
+    distinct lesions, subject to the available 7-bit payload space.
+    """
     pleura_mask = filled_lungmask > 0
     vessel_mask = seg == 2
     airway_mask = seg == 3
@@ -14,15 +26,17 @@ def build_medtronic_labelmap(seg: np.ndarray, filled_lungmask: np.ndarray) -> np
 
     composite_labelmap = np.zeros(seg.shape, dtype=np.uint8)
     composite_labelmap += pleura_mask.astype(np.uint8) * 128
-    composite_labelmap += vessel_mask.astype(np.uint8) * 2
-    composite_labelmap += airway_mask.astype(np.uint8) * 3
+    composite_labelmap += vessel_mask.astype(np.uint8) * 1
+    composite_labelmap += airway_mask.astype(np.uint8) * 2
 
     lesion_cc_labels, lesion_cc_count = ndimage.label(lesion_mask, structure=np.ones((3, 3, 3), dtype=np.int8))
-    if lesion_cc_count > 255 - 3:
-        warnings.warn(f"Lesion CC count ({lesion_cc_count}) exceeds available label space. Some lesions will be merged.")
+    if lesion_cc_count > (128 - 3):
+        raise ValueError(
+            f"Lesion CC count ({lesion_cc_count}) exceeds the available Medtronic payload space of 125 lesions."
+        )
 
     if lesion_cc_count > 0:
-        composite_labelmap += np.where(lesion_cc_labels > 0, lesion_cc_labels + 3, 0).astype(np.uint8)
+        composite_labelmap += np.where(lesion_cc_labels > 0, lesion_cc_labels + 2, 0).astype(np.uint8)
 
     return composite_labelmap
 
@@ -30,10 +44,12 @@ def build_medtronic_labelmap(seg: np.ndarray, filled_lungmask: np.ndarray) -> np
 def decode_medtronic_labelmap(composite_labelmap: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Decode a Medtronic composite labelmap into semantic labels and lung mask.
 
-    The forward Medtronic encoding stores pleura in bit 128 and collapses lesion
-    connected-component ids into values greater than 3. Decoding restores the
-    semantic classes expected by build_medtronic_labelmap but intentionally maps
-    all lesion payloads back to the single lesion label 4.
+    The composite format stores the filled lung mask in bit 128 and uses the
+    lower 7 bits as payload values ``0..127``. Payload 1 decodes to vessels,
+    payload 2 decodes to airways, and any payload greater than 2 decodes to the
+    semantic lesion label 4. Individual lesion connected-component ids are not
+    preserved on decode; they are intentionally collapsed back to a single
+    lesion class.
     """
     composite_labelmap = np.asarray(composite_labelmap)
     if composite_labelmap.ndim != 3:
@@ -48,8 +64,8 @@ def decode_medtronic_labelmap(composite_labelmap: np.ndarray) -> tuple[np.ndarra
     filled_lungmask = (composite_uint >= 128).astype(np.uint8)
 
     seg = np.zeros(composite_labelmap.shape, dtype=np.uint8)
-    seg[payload == 2] = 2
-    seg[payload == 3] = 3
-    seg[payload > 3] = 4
+    seg[payload == 1] = 2
+    seg[payload == 2] = 3
+    seg[payload > 2] = 4
 
     return seg, filled_lungmask

@@ -1,14 +1,10 @@
 import numpy as np
 import pytest
-from evo.common.ct_volume_data import CTVolumeDataLoader
 
-from rsip.scripts.file_conversions.convert_files import ANNOTATION_FILENAMES, medtronic_outputs_to_annotation_folder
 from rsip.src.data.medtronic_labelmap_conversion import build_medtronic_labelmap, decode_medtronic_labelmap
-from rsip.src.utils.io import convert_ctvolume_to_volume_and_affine
-from rsip.src.utils.io import load_nifti_np, save_nifti_np, write_ctvolume
 
 
-def test_build_medtronic_labelmap_preserves_original_label_rules():
+def test_build_medtronic_labelmap_uses_current_payload_conventions():
     seg = np.zeros((4, 4, 4), dtype=np.uint8)
     filled_lungmask = np.zeros((4, 4, 4), dtype=np.uint8)
 
@@ -22,18 +18,19 @@ def test_build_medtronic_labelmap_preserves_original_label_rules():
     result = build_medtronic_labelmap(seg, filled_lungmask)
 
     assert result.dtype == np.uint8
-    assert result[1, 1, 1] == 128+2
-    assert result[1, 1, 2] == 128+3
-    assert result[2, 2, 2] >= 128+4
-    assert result[2, 2, 3] >= 128+4
-    assert result[0, 0, 0] >= 4 #outside of lung mask. no need to add 128
+    assert result[1, 1, 1] == 128 + 1
+    assert result[1, 1, 2] == 128 + 2
+    assert result[2, 2, 2] == result[2, 2, 3]
+    assert result[2, 2, 2] > 128 + 2
+    assert result[0, 0, 0] > 2
+    assert result[0, 0, 0] < 128
 
 
 def test_decode_medtronic_labelmap_restores_semantic_classes():
     composite = np.zeros((2, 2, 3), dtype=np.uint8)
     composite[0, 0, 0] = 128
-    composite[0, 0, 1] = 130
-    composite[0, 0, 2] = 131
+    composite[0, 0, 1] = 129
+    composite[0, 0, 2] = 130
     composite[0, 1, 0] = 4
     composite[0, 1, 1] = 140
 
@@ -55,5 +52,18 @@ def test_decode_medtronic_labelmap_restores_semantic_classes():
     assert np.array_equal(filled_lungmask, expected_lungmask)
 
 
+def test_build_medtronic_labelmap_raises_when_lesion_components_exceed_capacity():
+    seg = np.zeros((11, 11, 11), dtype=np.uint8)
+    seg[::2, ::2, ::2] = 4
+
+    with pytest.raises(ValueError, match="exceeds the available Medtronic payload space"):
+        build_medtronic_labelmap(seg, np.zeros_like(seg))
+
+
+def test_decode_medtronic_labelmap_rejects_non_3d_input():
+    with pytest.raises(ValueError, match="Expected a 3D Medtronic labelmap"):
+        decode_medtronic_labelmap(np.zeros((2, 2), dtype=np.uint8))
+
+
 if __name__ == "__main__":
-    test_build_medtronic_labelmap_preserves_original_label_rules()
+    test_build_medtronic_labelmap_uses_current_payload_conventions()

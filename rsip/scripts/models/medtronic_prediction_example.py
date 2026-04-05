@@ -23,10 +23,7 @@ from rsip.src.data.medtronic_labelmap_conversion import build_medtronic_labelmap
 from rsip.src.modules import ConvertCtVolumeToSample, SegmentationPipeline
 from rsip.src.modules.io import convert_ctvolume_to_volume_and_affine, save_nifti_np
 from rsip.src.utils.loggers import log_duration
-from rsip.src.utils.volumes.mask_ops import (
-    binary_closing_sphere_cupy,
-    binary_fill_holes_cupy,
-)
+from rsip.src.utils.volumes.mask_ops import create_filled_lung_mask
 from useful_types import StrPath
 
 AdditionalModelSpec = Tuple[StrPath, Union[StrPath, Config], str]
@@ -105,10 +102,7 @@ def predict_from_ctvolume_and_model_path(
 
     # Build a cleaned lung mask used by downstream processing / debugging outputs.
     with log_duration('Filling lungs'):
-        lung_vessels_airways_mask = np.isin(pred_array, [1, 2, 3]).astype(np.float32)
-        lung_mask = (pred_array == 1).astype(np.float32)
-        closed_lungmask = binary_closing_sphere_cupy(lung_mask, 8)
-        filled_lungmask = binary_fill_holes_cupy(closed_lungmask * lung_vessels_airways_mask)
+        filled_lungmask = create_filled_lung_mask(pred_array)
 
     composite_labelmap = build_medtronic_labelmap(pred_array, filled_lungmask)
 

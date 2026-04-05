@@ -20,7 +20,7 @@ from rsip.src.centerlines.centerlines import LungPathsFinder
 from rsip.src.utils.volumes.intensity import standardize_HU_values
 
 from .postprocessing import post_process_segmentation
-from .segmentation_collaborators import LungBboxPlanner, ModelOutputMerger
+from .multi_model_prediction_merge import LungBboxPlanner, ModelOutputMerger
 from .typings import PipelineSample
 
 ModelEntry = Tuple[torch.nn.Module, Config, str]

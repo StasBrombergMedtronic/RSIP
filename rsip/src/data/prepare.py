@@ -15,6 +15,7 @@ from monai.transforms import Compose, Orientationd, Spacingd, SpatialCropd, Inve
 
 from rsip.src.typings import TensorDict
 from rsip.src.utils.io import read_scans, write_nifties, read_nifti, write_nifti
+from rsip.src.utils.nrrd_io import merge_segment_masks, nrrd_affine_to_ras, parse_segment_definitions, read_nrrd
 from rsip.src.utils.geometry import sample_points_on_segmentation, roi_centers
 from rsip.src.utils.volumes.label_filtering import filter_vessels_outside_pleura
 from rsip.src.utils.config_base import DynamicFunction
@@ -32,6 +33,8 @@ class Identityd(Identityd, InvertibleTransform):
 
 SEGS = [TRUE_SEG_INDICES, INPUT_SEG_INDICES, FINE_STRUCTURE_MASK]
 IMG_AND_SEGS = [IMG, *SEGS]
+_OVERLAP_SEG_NRRD_NAME = 'lesions_overlap.seg.nrrd'
+_OVERLAP_EXCLUDED_NAME_FRAGMENTS = ('maybe', 'not a nodule')
 
 
 def create_sample_w_all_input_segs(sample: Mapping[str, StrPath], true_seg_filenames: List[StrPath]) -> Mapping[str, StrPath]:
@@ -72,7 +75,9 @@ def apply_lesions_rule(true_seg_filenames: List[StrPath],
             segmentation will receive the consensus mask.
         lesions_rule: Tuple describing the callable performing lesion aggregation.
             This follows the dynamic function convention `[module, name, kwargs]`.
-            If falsy, the function simply returns.
+            If falsy, the function simply returns. The rule receives any sibling
+            lesion NIfTI files that were discovered, but it may also ignore that
+            list and inspect other case-local files such as segmentation NRRDs.
     """
 
     if not lesions_rule:
@@ -98,9 +103,6 @@ def apply_lesions_rule(true_seg_filenames: List[StrPath],
         and 'split' not in path.name.lower()
         and _is_nifti_file(path)
     )
-
-    if not lesion_sources:
-        return
 
     _, lesions_rule_fn, _ = lesions_rule
 
@@ -169,6 +171,52 @@ def write_full_consensus(target_path: Path, lesion_sources: List[Path]) -> None:
     consensus = (votes >= threshold).to(torch.int16)
 
     write_nifti(target_path, consensus, base_affine)
+
+
+def write_overlap_nrrd(target_path: Path, lesion_sources: List[Path]) -> None:
+    """Create the lesion target NIfTI from the sibling overlap-segmentation NRRD.
+
+    The rule reads ``lesions_overlap.seg.nrrd`` from the target directory,
+    excludes any segments whose names contain ``maybe`` or ``not a nodule``
+    case-insensitively, merges the remaining segment masks, and writes the
+    result to ``target_path``. If the NRRD file is absent, the rule falls back
+    to full consensus across the provided lesion NIfTI source files.
+    """
+    nrrd_path = target_path.parent / _OVERLAP_SEG_NRRD_NAME
+    if not nrrd_path.exists():
+        logging.warning(
+            f'Overlap lesion rule requested but NRRD file was not found: {nrrd_path}. '
+            'Falling back to full consensus.'
+        )
+        write_full_consensus(target_path, lesion_sources)
+        return
+
+    segmentation, header = read_nrrd(nrrd_path)
+    segments = parse_segment_definitions(header)
+    included_segments = [
+        segment for segment in segments
+        if not _segment_name_contains_any(segment.name, _OVERLAP_EXCLUDED_NAME_FRAGMENTS)
+    ]
+    mask = merge_segment_masks(segmentation, header, included_segments)
+
+    affine = nrrd_affine_to_ras(header)
+    if affine is None:
+        raise ValueError(
+            f'Could not infer affine for overlap lesion mask from {nrrd_path}. '
+            'The NRRD has no spatial metadata.'
+        )
+
+    write_nifti(
+        target_path,
+        torch.from_numpy(mask.astype('int16')).unsqueeze(0),
+        torch.as_tensor(affine),
+        dtype=torch.int16,
+    )
+
+
+def _segment_name_contains_any(name: str, fragments: Sequence[str]) -> bool:
+    lower_name = name.lower()
+    return any(fragment in lower_name for fragment in fragments)
 
 
 def normalize_orientation(sample: TensorDict, orientation: str) -> Tuple[TensorDict, Callable[[torch.Tensor], torch.Tensor]]:

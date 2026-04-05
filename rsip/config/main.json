@@ -1,14 +1,23 @@
 {
     "data": {
         "segmentation_fnames": [
-            "lesions_seg.nii.gz"
+            "AirwaysSegmentation.nii.gz"
         ],
-        "additional_masks": null,
-        "lesions_rule": [
-            "rsip.src.data.prepare",
-            "write_majority_consensus",
-            {}
+        "fine_structure_masks": [
+            [
+                [
+                    "AirwaysSegmentation.nii.gz"
+                ],
+                [
+                    "rsip.src.data.mask_functions",
+                    "keep_all_but_large_structures",
+                    {
+                        "radius": 3
+                    }
+                ]
+            ]
         ],
+        "lesions_rule": null,
         "orientation": "RAS",
         "patch_size": [
             160,
@@ -18,12 +27,12 @@
         "spacing": null,
         "patch_overlap": null,
         "num_patches_per_label": {
-            "lesions_seg.nii.gz": 8
+            "AirwaysSegmentation.nii.gz": 8
         },
         "num_bg_patches": 1,
         "num_offline_augs": 0,
         "minimal_segmentation_percentage_in_patch": 0.005,
-        "min_voxel_count": 2,
+        "min_voxel_count": 10,
         "input_seg": false,
         "localization_experiment_name": "roi after annotations fixed norm spacing 70 train cases",
         "sample_weights_fname": "class-weights.json",
@@ -31,29 +40,17 @@
         "sample_min_weight": 0.0
     },
     "net": {
-        "net_type": "MedNeXt",
+        "net_type": "DynUNet",
         "net_kwargs": {
-            "spatial_dims": 3,
-            "init_filters": 16,
-            "encoder_expansion_ratio": 2,
-            "decoder_expansion_ratio": 2,
-            "bottleneck_expansion_ratio": 2,
-            "kernel_size": 5,
-            "blocks_down": [
-                2,
-                2,
-                2,
-                2
+            "filters": [
+                16,
+                32,
+                64,
+                128,
+                256,
+                512
             ],
-            "blocks_bottleneck": 2,
-            "blocks_up": [
-                2,
-                2,
-                2,
-                2
-            ],
-            "use_residual_connection": true,
-            "norm_type": "group"
+            "res_block": true
         },
         "additional_input_channels": []
     },
@@ -61,45 +58,118 @@
         "max_num_train_cases": null,
         "max_epochs": 150,
         "train_ratio": 0.9,
-        "lr": 0.0005,
-        "weight_decay": 5e-05,
+        "lr": 0.001,
+        "weight_decay": 5e-5,
         "batch_size": 16,
         "use_offline_augs": false,
         "ignore_empty_channels": false,
         "precision": null,
         "deep_supervision_weight_mode": null,
-        "pretrained_experiment_name": "unet_ftl_luna",
-        "augmentations": [],
+        "pretrained_experiment_name": null,
+        "augmentations": [
+            [
+                0.2,
+                [
+                    "rsip.src.data.augmentations",
+                    "rand_3d_elastic",
+                    {
+                        "sigma_range": [
+                            3.0,
+                            5.0
+                        ],
+                        "magnitude_range": [
+                            0.25,
+                            1.0
+                        ]
+                    }
+                ]
+            ],
+            [
+                0.15,
+                [
+                    "rsip.src.data.augmentations",
+                    "rand_gaussian_noise",
+                    {}
+                ]
+            ],
+            [
+                0.15,
+                [
+                    "rsip.src.data.augmentations",
+                    "rand_gaussian_smooth",
+                    {}
+                ]
+            ],
+            [
+                0.2,
+                [
+                    "rsip.src.data.augmentations",
+                    "rand_adjust_contrast",
+                    {}
+                ]
+            ],
+            [
+                0.2,
+                [
+                    "rsip.src.data.augmentations",
+                    "simulate_low_resolution",
+                    {
+                        "spatial_axes": [
+                            0
+                        ]
+                    }
+                ]
+            ]
+        ],
         "losses": [
             [
                 [
+                    1.0,
                     1.0
                 ],
                 [
                     "monai.losses",
                     "DiceLoss",
                     {
-                        "sigmoid": true,
-                        "include_background": false,
+                        "include_background": true,
+                        "softmax": true,
                         "reduction": "none"
                     }
                 ]
             ],
             [
                 [
-                    0.5
+                    0.0,
+                    1.0
                 ],
                 [
-                    "torch.nn",
-                    "BCEWithLogitsLoss",
+                    "monai.losses",
+                    "FocalLoss",
                     {
+                        "include_background": true,
+                        "use_softmax": true,
                         "reduction": "none"
+                    }
+                ]
+            ],
+            [
+                [
+                    0.0,
+                    0.8
+                ],
+                [
+                    "rsip.src.utils.pytorch.losses",
+                    "MaskedDiceLoss",
+                    {
+                        "target_channels": [
+                            1
+                        ],
+                        "softmax": true
                     }
                 ]
             ]
         ],
-        "smooth_gt_masks": false,
-        "binary_mode": true
+        "smooth_gt_masks": false
     },
     "infer": {
         "use_sliding_window": true,

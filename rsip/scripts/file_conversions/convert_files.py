@@ -5,6 +5,7 @@ import warnings
 from pathlib import Path
 from typing import Optional
 
+import nibabel as nib
 import numpy as np
 from evo.common.ct_volume_data import CTVolumeDataLoader
 from useful_types import StrPath
@@ -12,6 +13,7 @@ from useful_types import StrPath
 from rsip.src.data.medtronic_labelmap_conversion import build_medtronic_labelmap, decode_medtronic_labelmap
 from rsip.src.utils.io import load_nifti_np, save_nifti_np, write_ctvolume
 from rsip.src.utils.io import convert_ctvolume_to_volume_and_affine
+from rsip.src.utils.volumes.mask_ops import create_filled_lung_mask
 
 ANNOTATION_FILENAMES = {
     "lesions": "lesions_seg.nii.gz",
@@ -38,7 +40,7 @@ def nifti_to_ctvolume(nifti_path: StrPath, output_path: Optional[StrPath] = None
     nifti_path = Path(nifti_path)
     output_path = Path(output_path) if output_path is not None else nifti_path.parent / "ctvolume"
 
-    volume, affine, _ = load_nifti_np(nifti_path)
+    volume, affine, _ = load_nifti_np(nifti_path, IAL_orientation=True)
     write_ctvolume(output_path, volume, affine=affine, to_big_endian_u2=True)
 
     return output_path
@@ -53,7 +55,9 @@ def annotation_folder_to_medtronic_outputs(
 
     Use this when you already have separate annotation masks in a case folder and
     need to export the Medtronic composite representation in one or both storage
-    formats.
+    formats. The composite encoding uses lung-mask bit 128, payload 1 for
+    vessels, payload 2 for airways, and payloads 3..127 for lesion connected
+    components.
     """
     annotation_folder = Path(annotation_folder)
     nifti_output_path = Path(nifti_output_path) if nifti_output_path is not None else annotation_folder / "medtronic_labelmap.nii.gz"
@@ -63,7 +67,7 @@ def annotation_folder_to_medtronic_outputs(
     for key, filename in ANNOTATION_FILENAMES.items():
         path = annotation_folder / filename
         if path.is_file():
-            volume, affine, _ = load_nifti_np(path)
+            volume, affine, _ = load_nifti_np(path, IAL_orientation=True)
             loaded[key] = (volume, affine)
 
     if not loaded:
@@ -79,11 +83,10 @@ def annotation_folder_to_medtronic_outputs(
             raise ValueError(f'Annotation "{name}" has a different affine matrix.')
 
     seg = np.zeros(reference_shape, dtype=np.int16)
-    filled_lungmask = np.zeros(reference_shape, dtype=np.uint8)
 
     if "lung" in loaded:
         lung_mask = loaded["lung"][0] > 0
-        filled_lungmask = lung_mask.astype(np.uint8)
+        seg[lung_mask] = 1
 
     if "vessels" in loaded:
         seg[loaded["vessels"][0] > 0] = 2
@@ -94,9 +97,13 @@ def annotation_folder_to_medtronic_outputs(
     if "lesions" in loaded:
         seg[loaded["lesions"][0] > 0] = 4
 
+    filled_lungmask = create_filled_lung_mask(seg)
     medtronic_labelmap = build_medtronic_labelmap(seg, filled_lungmask)
+    assert medtronic_labelmap.dtype == np.uint8, (
+        f"Expected Medtronic labelmap to be uint8 before CTVolume export, got {medtronic_labelmap.dtype}."
+    )
     save_nifti_np(medtronic_labelmap, reference_affine, None, nifti_output_path)
-    write_ctvolume(ctvolume_output_path, medtronic_labelmap, affine=reference_affine, to_big_endian_u2=True)
+    write_ctvolume(ctvolume_output_path, medtronic_labelmap, affine=reference_affine, to_big_endian_u2=False)
 
     return nifti_output_path, ctvolume_output_path
 
@@ -108,7 +115,9 @@ def medtronic_outputs_to_annotation_folder(
     """Decode a Medtronic NIfTI or CTVolume labelmap into separate annotation masks.
 
     Use this when you receive a Medtronic composite labelmap and need the
-    individual annotation files expected elsewhere in the codebase.
+    individual annotation files expected elsewhere in the codebase. Decoding
+    restores vessel, airway, and lung masks exactly, but collapses all encoded
+    lesion connected components back into a single binary lesion mask.
     """
     medtronic_path = Path(medtronic_path)
     output_annotation_folder = Path(output_annotation_folder)
@@ -165,6 +174,20 @@ def _assert_same_nifti(left_path: StrPath, right_path: StrPath) -> None:
         raise AssertionError(f"NIfTI round-trip changed affine:\n{left_affine}\nvs\n{right_affine}")
 
 
+def _assert_different_nifti(left_path: StrPath, right_path: StrPath) -> None:
+    """Assert that two NIfTI files differ in either voxel order or affine."""
+    left_volume, left_affine, _ = load_nifti_np(left_path)
+    right_volume, right_affine, _ = load_nifti_np(right_path)
+
+    if np.array_equal(left_volume, right_volume) and np.allclose(left_affine, right_affine):
+        raise AssertionError("Expected NIfTI round-trip to change a non-IAL input, but files are identical.")
+
+
+def _is_ial_nifti(path: StrPath) -> bool:
+    """Return True when a NIfTI affine already uses IAL axis codes."""
+    return nib.aff2axcodes(nib.load(path).affine) == ("I", "A", "L")
+
+
 if __name__ == "__main__":
     """Example usage for both conversion directions.
 
@@ -196,7 +219,10 @@ if __name__ == "__main__":
 
         nifti_to_ctvolume(original_nifti_path, roundtrip_ctvolume_path)
         ctvolume_to_nifti(roundtrip_ctvolume_path, roundtrip_nifti_path)
-        _assert_same_nifti(original_nifti_path, roundtrip_nifti_path)
+        if _is_ial_nifti(original_nifti_path):
+            _assert_same_nifti(original_nifti_path, roundtrip_nifti_path)
+        else:
+            _assert_different_nifti(original_nifti_path, roundtrip_nifti_path)
 
         # Example 1: annotation folder -> Medtronic NIfTI + CTVolume
         annotation_labelmap_path, annotation_ctvolume_path = annotation_folder_to_medtronic_outputs(
