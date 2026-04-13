@@ -12,7 +12,8 @@ import torch
 
 from rsip.src.data import PRED_SEG_INDICES, PRED_SEG_PROBS, FILENAME
 from rsip.src.utils.label_utils import get_label_index_from_fnames
-from rsip.src.utils.volumes.mask_ops import spacing_from_affine, to_one_hot, remove_small_ccs_cp
+from rsip.src.utils.volumes.lesion_filtering import filter_lesion_mask
+from rsip.src.utils.volumes.mask_ops import spacing_from_affine, to_one_hot
 
 from .typings import PipelineSample
 
@@ -210,7 +211,7 @@ class SegmentationPostProcessor:
             branchy_thresh=0.9)
 
     def _process_lesions(self, dilated_lung_mask: cp.ndarray) -> cp.ndarray | None:
-        """Filter and refine lesion segmentation.
+        """Filter and refine lesion segmentation with the shared lesion eligibility rule.
 
         Args:
             dilated_lung_mask: Binary CuPy mask of the refined, dilated lung.
@@ -219,8 +220,10 @@ class SegmentationPostProcessor:
             Lesion connected components if split_lesions_to_ccs is True, else None.
         """
         filtered_lesions = _filter_ccs_by_overlap(self.one_hot[self.lesions_label], dilated_lung_mask)
-        # Remove small lesion components (keep only > 2 voxels).
-        filtered_lesions = remove_small_ccs_cp(filtered_lesions, min_voxels=3, connectivity=1)
+        filtered_lesions = cp.asarray(
+            filter_lesion_mask(cp.asnumpy(filtered_lesions), spacing=self.spacing),
+            dtype=cp.uint8,
+        )
         self.processed_one_hot[self.lesions_label] = filtered_lesions
 
         if self.split_lesions_to_ccs:

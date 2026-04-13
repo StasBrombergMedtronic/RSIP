@@ -13,14 +13,33 @@ from useful_types import StrPath
 from rsip.src.data.medtronic_labelmap_conversion import build_medtronic_labelmap, decode_medtronic_labelmap
 from rsip.src.utils.io import load_nifti_np, save_nifti_np, write_ctvolume
 from rsip.src.utils.io import convert_ctvolume_to_volume_and_affine
-from rsip.src.utils.volumes.mask_ops import create_filled_lung_mask
+from rsip.src.utils.nrrd_io import load_segmentation_nrrd_mask
 
 ANNOTATION_FILENAMES = {
-    "lesions": "lesions_seg.nii.gz",
+    "lesions": "lesions_overlap.seg.nrrd",
     "lung": "lung_tissue_seg.nii.gz",
     "vessels": "vessels_seg.nii.gz",
     "airways": "AirwaysSegmentation.nii.gz",
 }
+
+
+def _load_annotation_volume(path: Path, annotation_key: str) -> tuple[np.ndarray, np.ndarray]:
+    if annotation_key == "lesions" and path.name.endswith(".nrrd"):
+        return load_segmentation_nrrd_mask(path)
+    volume, affine, _ = load_nifti_np(path, IAL_orientation=True)
+    return volume, affine
+
+
+def _get_output_annotation_path(output_annotation_folder: Path, annotation_key: str) -> Path:
+    if annotation_key == "lesions":
+        return output_annotation_folder / "lesions_seg.nii.gz"
+    return output_annotation_folder / ANNOTATION_FILENAMES[annotation_key]
+
+
+def _load_medtronic_ctvolume(path: Path) -> tuple[np.ndarray, np.ndarray]:
+    ctvolume = CTVolumeDataLoader().load(path, override_type=np.uint8)
+    volume, affine_tensor = convert_ctvolume_to_volume_and_affine(ctvolume)
+    return volume.detach().cpu().numpy()[0], affine_tensor.detach().cpu().numpy()
 
 
 def ctvolume_to_nifti(ctvolume_path: StrPath, output_path: Optional[StrPath] = None) -> Path:
@@ -67,7 +86,7 @@ def annotation_folder_to_medtronic_outputs(
     for key, filename in ANNOTATION_FILENAMES.items():
         path = annotation_folder / filename
         if path.is_file():
-            volume, affine, _ = load_nifti_np(path, IAL_orientation=True)
+            volume, affine = _load_annotation_volume(path, key)
             loaded[key] = (volume, affine)
 
     if not loaded:
@@ -84,6 +103,7 @@ def annotation_folder_to_medtronic_outputs(
 
     seg = np.zeros(reference_shape, dtype=np.int16)
 
+    lung_mask = np.zeros(reference_shape, dtype=bool)
     if "lung" in loaded:
         lung_mask = loaded["lung"][0] > 0
         seg[lung_mask] = 1
@@ -97,8 +117,7 @@ def annotation_folder_to_medtronic_outputs(
     if "lesions" in loaded:
         seg[loaded["lesions"][0] > 0] = 4
 
-    filled_lungmask = create_filled_lung_mask(seg)
-    medtronic_labelmap = build_medtronic_labelmap(seg, filled_lungmask)
+    medtronic_labelmap = build_medtronic_labelmap(seg, lung_mask)
     assert medtronic_labelmap.dtype == np.uint8, (
         f"Expected Medtronic labelmap to be uint8 before CTVolume export, got {medtronic_labelmap.dtype}."
     )
@@ -125,10 +144,7 @@ def medtronic_outputs_to_annotation_folder(
     if medtronic_path.suffix == ".nii" or medtronic_path.name.endswith(".nii.gz"):
         medtronic_labelmap, affine, _ = load_nifti_np(medtronic_path)
     else:
-        ctvolume = CTVolumeDataLoader().load(medtronic_path)
-        volume, affine_tensor = convert_ctvolume_to_volume_and_affine(ctvolume)
-        medtronic_labelmap = volume.detach().cpu().numpy()[0]
-        affine = affine_tensor.detach().cpu().numpy()
+        medtronic_labelmap, affine = _load_medtronic_ctvolume(medtronic_path)
 
     seg, filled_lungmask = decode_medtronic_labelmap(medtronic_labelmap)
     output_annotation_folder.mkdir(parents=True, exist_ok=True)
@@ -141,13 +157,14 @@ def medtronic_outputs_to_annotation_folder(
     }
 
     for key, mask in masks.items():
+        output_path = _get_output_annotation_path(output_annotation_folder, key)
         if not np.any(mask):
             warnings.warn(
                 f'Decoded annotation "{key}" is empty. Saving an empty mask to '
-                f'{output_annotation_folder / ANNOTATION_FILENAMES[key]}.',
+                f'{output_path}.',
                 stacklevel=2,
             )
-        save_nifti_np(mask, affine, None, output_annotation_folder / ANNOTATION_FILENAMES[key])
+        save_nifti_np(mask, affine, None, output_path)
 
     return output_annotation_folder
 

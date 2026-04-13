@@ -1,6 +1,8 @@
+import numpy as np
 import pytest
 import torch
 
+from rsip.src.models.metrics import LesionDetectionMetric
 from rsip.src.utils.pytorch.metrics import (
     REDUCTION_NONE,
     compute_dice,
@@ -63,3 +65,23 @@ def test_compute_dice_rejects_unknown_reduction():
 
     with pytest.raises(ValueError, match="Unknown reduction mode"):
         compute_dice(y_pred, y_true, num_classes=2, reduction="invalid")
+
+
+def test_lesion_detection_metric_uses_shared_eligibility_filter():
+    gt = np.zeros((24, 24, 24), dtype=np.uint8)
+    gt[2:6, 2:6, 2:6] = 1
+    gt[10:18, 10:11, 10:11] = 1
+
+    pred = np.zeros_like(gt)
+    pred[2:6, 2:6, 2:6] = 4
+    pred[10:18, 10:11, 10:11] = 4
+
+    result = LesionDetectionMetric().evaluate(pred, gt, spacing=(1.0, 1.0, 1.0))
+
+    assert result.gt_lesions_total == 2
+    assert result.gt_lesions_evaluated == 1
+    assert result.pred_lesions_total == 2
+    assert result.pred_lesions_evaluated == 1
+    assert result.tp == 1
+    assert result.fn == 0
+    assert result.fp == 0

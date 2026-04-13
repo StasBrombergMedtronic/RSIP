@@ -5,7 +5,14 @@ from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
-from scipy.ndimage import label as ndi_label
+
+from rsip.src.utils.volumes.lesion_filtering import (
+    DEFAULT_MIN_MAJOR_AXIS_MM,
+    DEFAULT_MIN_MINOR_AXIS_MM,
+    DEFAULT_MINOR_AXIS_VOLUME_OVERRIDE_MM3,
+    keep_lesion_component,
+    label_lesion_components,
+)
 
 from .metric_base import Metric, MetricResult
 
@@ -41,22 +48,29 @@ class LesionDetectionResult(MetricResult):
     recall: float
     false_detections: int
     matches: List[LesionMatch] = field(default_factory=list)
-    min_diameter_mm: float = 3.0
-    min_minor_axis_mm: float = 0.0
+    min_diameter_mm: float = DEFAULT_MIN_MAJOR_AXIS_MM
+    min_minor_axis_mm: float = DEFAULT_MIN_MINOR_AXIS_MM
+    minor_axis_volume_override_mm3: float = DEFAULT_MINOR_AXIS_VOLUME_OVERRIDE_MM3
     dice_threshold: float = 0.5
 
 
 class LesionDetectionMetric(Metric[LesionDetectionResult]):
+    """Lesion detection metric using the same lesion eligibility rule as prepare and prediction."""
+
     def __init__(
         self,
         *,
-        min_diameter_mm: float = 3.0,
-        min_minor_axis_mm: float = 0.0,
+        min_diameter_mm: float = DEFAULT_MIN_MAJOR_AXIS_MM,
+        min_minor_axis_mm: float = DEFAULT_MIN_MINOR_AXIS_MM,
+        minor_axis_volume_override_mm3: float = DEFAULT_MINOR_AXIS_VOLUME_OVERRIDE_MM3,
         dice_threshold: float = 0.5,
         metric_name: str = 'lesion_metric',
     ) -> None:
+        # Keep the historical constructor name for backward compatibility. It now
+        # controls the minimum major-axis length used by the shared lesion filter.
         self.min_diameter_mm = float(min_diameter_mm)
         self.min_minor_axis_mm = float(min_minor_axis_mm)
+        self.minor_axis_volume_override_mm3 = float(minor_axis_volume_override_mm3)
         self.dice_threshold = float(dice_threshold)
         self._metric_name = metric_name
 
@@ -81,41 +95,29 @@ class LesionDetectionMetric(Metric[LesionDetectionResult]):
             spacing = (1.0, 1.0, 1.0)
         spacing = tuple(float(s) for s in spacing[:3])
 
-        gt_labeled, gt_count = ndi_label(gt_bin)
-        pred_labeled, pred_count = ndi_label(pred_bin)
+        gt_labeled, gt_components = label_lesion_components(gt_bin, spacing=spacing)
+        pred_labeled, pred_components = label_lesion_components(pred_bin, spacing=spacing)
 
-        def extract_components(labeled: np.ndarray, count: int) -> Dict[int, Dict[str, np.ndarray]]:
-            comps: Dict[int, Dict[str, np.ndarray]] = {}
-            for i in range(1, count + 1):
-                mask = labeled == i
-                if not mask.any():
+        def filtered_components(labeled: np.ndarray, components) -> Dict[int, Dict[str, np.ndarray]]:
+            filtered: Dict[int, Dict[str, np.ndarray]] = {}
+            for component in components:
+                if not keep_lesion_component(
+                        component,
+                        min_major_axis_mm=self.min_diameter_mm,
+                        min_minor_axis_mm=self.min_minor_axis_mm,
+                        minor_axis_volume_override_mm3=self.minor_axis_volume_override_mm3):
                     continue
-                coords = np.array(np.where(mask))
-                mins = coords.min(axis=1)
-                maxs = coords.max(axis=1)
-                lengths_vox = (maxs - mins + 1).astype(float)
-                lengths_mm = lengths_vox * np.array(spacing)
-                diameter = float(lengths_mm.max())
-                minor_axis = float(lengths_mm.min())
-                comps[i] = {
-                    'mask': mask,
-                    'diameter_mm': diameter,
-                    'minor_axis_mm': minor_axis,
-                    'voxel_count': int(mask.sum()),
+                filtered[component.label_id] = {
+                    'mask': labeled == component.label_id,
+                    'major_axis_mm': component.major_axis_mm,
+                    'minor_axis_mm': component.minor_axis_mm,
+                    'volume_mm3': component.volume_mm3,
+                    'voxel_count': component.voxel_count,
                 }
-            return comps
+            return filtered
 
-        gt_comps = extract_components(gt_labeled, gt_count)
-        pred_comps = extract_components(pred_labeled, pred_count)
-
-        gt_filtered = {
-            i: v for i, v in gt_comps.items() 
-            if v['diameter_mm'] >= self.min_diameter_mm and v['minor_axis_mm'] >= self.min_minor_axis_mm
-        }
-        pred_filtered = {
-            i: v for i, v in pred_comps.items() 
-            if v['diameter_mm'] >= self.min_diameter_mm and v['minor_axis_mm'] >= self.min_minor_axis_mm
-        }
+        gt_filtered = filtered_components(gt_labeled, gt_components)
+        pred_filtered = filtered_components(pred_labeled, pred_components)
 
         candidates: List[Tuple[float, int, int]] = []
         for gi, g in gt_filtered.items():
@@ -151,9 +153,9 @@ class LesionDetectionMetric(Metric[LesionDetectionResult]):
 
         return LesionDetectionResult(
             metric_name=self.name,
-            gt_lesions_total=int(len(gt_comps)),
+            gt_lesions_total=int(len(gt_components)),
             gt_lesions_evaluated=int(len(gt_filtered)),
-            pred_lesions_total=int(len(pred_comps)),
+            pred_lesions_total=int(len(pred_components)),
             pred_lesions_evaluated=int(len(pred_filtered)),
             tp=int(tp),
             fn=int(fn),
@@ -163,6 +165,7 @@ class LesionDetectionMetric(Metric[LesionDetectionResult]):
             matches=matches,
             min_diameter_mm=self.min_diameter_mm,
             min_minor_axis_mm=self.min_minor_axis_mm,
+            minor_axis_volume_override_mm3=self.minor_axis_volume_override_mm3,
             dice_threshold=self.dice_threshold,
         )
 

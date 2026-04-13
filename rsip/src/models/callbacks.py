@@ -12,10 +12,13 @@ from lightning.pytorch.callbacks import Callback
 from rsip.src.config import Config
 from rsip.src.typings import TensorDict
 from rsip.src.utils.experiment_manager import Experiment
+from rsip.src.utils.label_utils import get_label_index_from_fnames
 from rsip.src.utils.volumes import draw_segmentation
 from rsip.src.utils.io import write_nifti, read_scans, read_nifti
 from rsip.src.utils.pytorch.metrics import compute_dice, compute_masked_dice, REDUCTION_MEAN, REDUCTION_NONE
+from rsip.src.utils.volumes.lesion_filtering import filter_lesion_mask
 from rsip.src.utils.volumes.label_filtering import filter_vessels_outside_pleura
+from rsip.src.utils.volumes.mask_ops import spacing_from_affine
 from rsip.src.data import IMG, TRUE_SEG_INDICES, PRED_SEG_INDICES, PRED_SEG_PROBS, LOSS, AFFINE, FINE_STRUCTURE_MASK, TRAIN_FULL_SCAN_FINE_MASK_PATTERN
 from rsip.src.data.prepare import create_sample_w_all_input_segs, seg_fnames_to_seg_tensor, compute_fine_structure_mask
 
@@ -226,6 +229,18 @@ class SegmentationCallback(Callback):
                         inp.pop(TRUE_SEG_INDICES),
                         self._segmentation_fnames,
                     )
+                    lesion_label = get_label_index_from_fnames(self._segmentation_fnames, 'lesion', background_offset=1)
+                    if lesion_label is not None:
+                        filtered_lesion_mask = filter_lesion_mask(
+                            (true_seg == lesion_label).detach().cpu().numpy(),
+                            spacing=spacing_from_affine(inp[AFFINE]),
+                        )
+                        filtered_lesion_tensor = torch.as_tensor(filtered_lesion_mask, device=true_seg.device)
+                        if true_seg.ndim == 4 and true_seg.shape[0] == 1:
+                            filtered_lesion_tensor = filtered_lesion_tensor.unsqueeze(0)
+                        true_seg = true_seg.clone()
+                        true_seg[true_seg == lesion_label] = 0
+                        true_seg[filtered_lesion_tensor] = lesion_label
 
                     self._full_scan_predictor(inp)
 

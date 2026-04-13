@@ -17,7 +17,10 @@ from rsip.src.typings import TensorDict
 from rsip.src.utils.io import read_scans, write_nifties, read_nifti, write_nifti
 from rsip.src.utils.nrrd_io import merge_segment_masks, nrrd_affine_to_ras, parse_segment_definitions, read_nrrd
 from rsip.src.utils.geometry import sample_points_on_segmentation, roi_centers
+from rsip.src.utils.label_utils import get_label_index_from_fnames
 from rsip.src.utils.volumes.label_filtering import filter_vessels_outside_pleura
+from rsip.src.utils.volumes.lesion_filtering import filter_lesion_mask
+from rsip.src.utils.volumes.mask_ops import spacing_from_affine
 from rsip.src.utils.config_base import DynamicFunction
 from rsip.src.config import FineStructureMasksConfig
 
@@ -247,6 +250,30 @@ def normalize_spacing(sample: TensorDict, spacing: Optional[Tuple[float, float, 
     return sample, inverter
 
 
+def _filter_lesion_labels(true_seg: torch.Tensor,
+                          segmentation_fnames: Sequence[str],
+                          affine: torch.Tensor) -> torch.Tensor:
+    """Apply the shared lesion eligibility rule before lesion-guided patch sampling."""
+    lesion_label = get_label_index_from_fnames(segmentation_fnames, 'lesion', background_offset=1)
+    if lesion_label is None:
+        return true_seg
+
+    lesion_mask = (true_seg == lesion_label)
+    filtered_lesion_mask = filter_lesion_mask(
+        lesion_mask.detach().cpu().numpy(),
+        spacing=spacing_from_affine(affine),
+    )
+
+    filtered_lesion_tensor = torch.as_tensor(filtered_lesion_mask, device=true_seg.device)
+    if lesion_mask.ndim == 4 and lesion_mask.shape[0] == 1:
+        filtered_lesion_tensor = filtered_lesion_tensor.unsqueeze(0)
+
+    filtered_seg = true_seg.clone()
+    filtered_seg[filtered_seg == lesion_label] = 0
+    filtered_seg[filtered_lesion_tensor] = lesion_label
+    return filtered_seg
+
+
 def prepare_case(sample: Mapping[str, StrPath],
                  dst_templates: Mapping[str, str],
                  orientation: str,
@@ -301,6 +328,7 @@ def prepare_case(sample: Mapping[str, StrPath],
     sample, _ = normalize_spacing(sample, spacing)
     sample, _ = normalize_orientation(sample, orientation)
     sample[TRUE_SEG_INDICES] = filter_vessels_outside_pleura(sample[TRUE_SEG_INDICES], segmentation_fnames)
+    sample[TRUE_SEG_INDICES] = _filter_lesion_labels(sample[TRUE_SEG_INDICES], segmentation_fnames, sample[AFFINE])
 
     # Compute fine structure masks if configured
     # Store as a single binary label map where value=1 indicates the combined fine mask

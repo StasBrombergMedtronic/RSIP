@@ -1,23 +1,31 @@
 {
     "data": {
         "segmentation_fnames": [
-            "AirwaysSegmentation.nii.gz"
+            "lung_tissue_seg.nii.gz",
+            "vessels_seg.nii.gz",
+            "AirwaysSegmentation.nii.gz",
+            "lesions_seg.nii.gz"
         ],
         "fine_structure_masks": [
             [
                 [
+                    "vessels_seg.nii.gz",
                     "AirwaysSegmentation.nii.gz"
                 ],
                 [
                     "rsip.src.data.mask_functions",
                     "keep_all_but_large_structures",
                     {
-                        "radius": 3
+                        "radius": 2
                     }
                 ]
             ]
         ],
-        "lesions_rule": null,
+        "lesions_rule": [
+            "rsip.src.data.prepare",
+            "write_overlap_nrrd",
+            {}
+        ],
         "orientation": "RAS",
         "patch_size": [
             160,
@@ -27,7 +35,10 @@
         "spacing": null,
         "patch_overlap": null,
         "num_patches_per_label": {
-            "AirwaysSegmentation.nii.gz": 8
+            "lung_tissue_seg.nii.gz": 0,
+            "vessels_seg.nii.gz": 0,
+            "AirwaysSegmentation.nii.gz": 1,
+            "lesions_seg.nii.gz": 7
         },
         "num_bg_patches": 1,
         "num_offline_augs": 0,
@@ -58,8 +69,8 @@
         "max_num_train_cases": null,
         "max_epochs": 150,
         "train_ratio": 0.9,
-        "lr": 0.001,
-        "weight_decay": 5e-5,
+        "lr": 0.0005,
+        "weight_decay": 5e-05,
         "batch_size": 16,
         "use_offline_augs": false,
         "ignore_empty_channels": false,
@@ -125,6 +136,9 @@
             [
                 [
                     1.0,
+                    1.0,
+                    1.0,
+                    1.0,
                     1.0
                 ],
                 [
@@ -140,6 +154,9 @@
             [
                 [
                     0.0,
+                    1.0,
+                    1.0,
+                    1.0,
                     1.0
                 ],
                 [
@@ -155,14 +172,18 @@
             [
                 [
                     0.0,
-                    0.8
+                    0.0,
+                    0.3,
+                    0.3,
+                    0.0
                 ],
                 [
                     "rsip.src.utils.pytorch.losses",
                     "MaskedDiceLoss",
                     {
                         "target_channels": [
-                            1
+                            2,
+                            3
                         ],
                         "softmax": true
                     }

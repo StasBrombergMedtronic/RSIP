@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
+import nibabel as nib
 import numpy as np
 
 import nrrd
@@ -117,6 +118,70 @@ def merge_segment_masks(
     for segment in segments:
         merged |= extract_segment_mask(segmentation, header, segment)
     return merged
+
+
+def load_segmentation_nrrd_mask(
+    path: Path,
+    *,
+    excluded_name_fragments: Sequence[str] = (),
+    target_axcodes: tuple[str, str, str] | None = ("I", "A", "L"),
+) -> tuple[np.ndarray, np.ndarray]:
+    """Load a segmentation NRRD as a 3D binary mask and affine."""
+    segmentation, header = read_nrrd(path)
+    segments = parse_segment_definitions(header)
+
+    if excluded_name_fragments:
+        normalized_fragments = tuple(fragment.lower() for fragment in excluded_name_fragments)
+        segments = [
+            segment for segment in segments
+            if not any(fragment in segment.name.lower() for fragment in normalized_fragments)
+        ]
+
+    if segments:
+        mask = merge_segment_masks(segmentation, header, segments)
+    else:
+        mask = collapse_segmentation_to_mask(segmentation, header)
+
+    affine = nrrd_affine_to_ras(header)
+    if affine is None:
+        raise ValueError(f"Could not infer affine for segmentation NRRD: {path}")
+
+    if target_axcodes is not None:
+        mask, affine = reorient_array(mask.astype(np.uint8), affine, target_axcodes)
+
+    return mask.astype(np.uint8), affine
+
+
+def collapse_segmentation_to_mask(segmentation: np.ndarray, header: dict[str, Any]) -> np.ndarray:
+    """Collapse a labeled 3D or layered 4D segmentation into one binary mask."""
+    segmentation = np.asarray(segmentation)
+    if segmentation.ndim == 3:
+        return segmentation > 0
+    if segmentation.ndim != 4:
+        raise ValueError(
+            f"Expected lesion segmentation to be 3D or 4D, got shape {segmentation.shape}"
+        )
+
+    kinds = [str(kind).lower() for kind in header.get("kinds", [])]
+    list_axis = 0 if kinds[:1] == ["list"] or segmentation.shape[0] <= segmentation.shape[-1] else segmentation.ndim - 1
+    if list_axis == 0:
+        return np.any(segmentation > 0, axis=0)
+    return np.any(segmentation > 0, axis=-1)
+
+
+def reorient_array(
+    array: np.ndarray,
+    affine: np.ndarray,
+    target_axcodes: tuple[str, str, str],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Reorient a 3D array and affine to the requested axis codes."""
+    array = np.asarray(array)
+    current_ornt = nib.orientations.io_orientation(affine)
+    target_ornt = nib.orientations.axcodes2ornt(target_axcodes)
+    transform = nib.orientations.ornt_transform(current_ornt, target_ornt)
+    reoriented_array = nib.orientations.apply_orientation(array, transform)
+    reoriented_affine = affine @ nib.orientations.inv_ornt_aff(transform, array.shape)
+    return reoriented_array, reoriented_affine
 
 
 def nrrd_affine_to_ras(header: dict[str, Any]) -> np.ndarray | None:
