@@ -1,0 +1,6 @@
+{
+    "gt_lesion_label_offset": 3,
+    "pred_lesion_label_offset": 3,
+    "pred_lesion_label_max": 127,
+    "dice_threshold": 0.5
+}
