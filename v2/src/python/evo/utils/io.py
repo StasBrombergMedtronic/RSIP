@@ -1,20 +1,15 @@
 import os
-import re
-import sys
-import git
-import gzip
 import json
-import nrrd
+import re
 import shutil
+import gzip
+from typing import Dict, Tuple, Type, List
 import inspect
 import numpy as np
-import pandas as pd
-import nibabel as nib
-from pathlib import Path
-from datetime import datetime, date
-from typing import Dict, Tuple, Type, List
+import git
+import re
+from datetime import datetime
 
-from evo.common.pose_3d import Pose3D
 
 # //////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 IMG_EXTS = ('.bmp', '.png', '.tif', '.tiff', '.gif', '.jpg', '.jpeg')
@@ -22,10 +17,9 @@ VID_EXTS = ('.avi', '.mp4', '.ts')
 
 
 # //////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-def case_names_from_dir(input_dir: str, case_list: List[str] = None) -> List[str]:
-    all_cases = [f.name for f in os.scandir(input_dir) if f.is_dir()] if case_list is None else case_list
-    assert all(case_id in os.listdir(input_dir) for case_id in all_cases), f"Not all cases exist in input dir!"
-    return all_cases
+def case_names_from_dir(input_dir: str, case_list: List[str] = None):
+    all_cases = [f.name for f in os.scandir(input_dir) if f.is_dir()]
+    return all_cases if case_list is None else [c for c in all_cases if c in case_list]
 
 def load_optional_np_file(filepath: str):
     if os.path.isfile(filepath):
@@ -50,13 +44,28 @@ def get_image_names(dir_path: str, exts=IMG_EXTS):
     fns = [fn for fn in fns if os.path.splitext(fn.lower())[1] in exts]
     return fns
 
-
 def get_video_names(dir_path: str, exts=VID_EXTS):
     return get_image_names(dir_path, exts)
 
 
-def sort_strings_with_numbers(strings_list: List[str]) -> List[str]:
-    return sorted(strings_list, key=lambda s: [int(x) if x.isdigit() else x for x in re.split(r'(\d+)', s)])
+def sort_strings_with_numbers(strings_list):
+    def atof(text):
+        try:
+            retval = float(text)
+        except ValueError:
+            retval = text
+        return retval
+
+    def natural_keys(text):
+        """
+        alist.sort(key=natural_keys) sorts in human order
+        http://nedbatchelder.com/blog/200712/human_sorting.html
+        (See Toothy's implementation in the comments)
+        float regex comes from https://stackoverflow.com/a/12643073/190597
+        """
+        return [atof(c) for c in re.split(r'[+-]?([0-9]+(?:[.][0-9]*)?|[.][0-9]+)', text)]
+
+    return sorted(strings_list, key=natural_keys)
 
 
 def extract_date_and_version(file_name: str) -> tuple:
@@ -122,153 +131,3 @@ def find_txt_files(files_dir: str) -> List[str]:
             if file.endswith('.txt'):
                 txt_files.append(os.path.join(dirpath, file))
     return txt_files
-
-
-def create_dir(dir_path: str, exist_ok: bool, assert_is_empty: bool):
-    if os.path.exists(dir_path) and assert_is_empty:
-        assert not any(os.scandir(dir_path)), "output directory is not empty!"
-    os.makedirs(dir_path, exist_ok=exist_ok)
-
-
-def copy_file(src_path: str, dest_dir: str) -> None:
-    """Copy a file to a destination directory if not already there."""
-    filename = os.path.basename(src_path)
-    dest_path = os.path.join(dest_dir, filename)
-    if os.path.abspath(src_path) != os.path.abspath(dest_path):
-        shutil.copy(src_path, dest_dir)
-
-
-def get_separator(file_path: str) -> str:
-    sep = None
-    if any(file_path.endswith(ext) for ext in {'.txt', '.tsv'}):
-        sep = '\t'
-    elif file_path.endswith('.csv'):
-        sep = ','
-    else:
-        raise ValueError("File must be .csv, .tsv, or .txt")
-    
-    return sep
-
-
-def nan_to_none(val):
-    if isinstance(val, dict):
-        return {k: nan_to_none(v) for k, v in val.items()}
-    return None if (val is not None and isinstance(val, float) and np.isnan(val)) else val
-
-
-def read_table_from_txt_tsv_csv(file_path: str, headers: List[str]) -> Dict:
-    df = pd.read_csv(file_path, sep=get_separator(file_path))
-    assert set(headers).issubset(df.columns), f"Input file must contain columns: {headers}"
-    table_dict = {row[headers[0]]: {h: row[h] for h in headers[1:]} for _, row in df.iterrows()}
-    for k, v in table_dict.items():
-        table_dict[k] = nan_to_none(v)
-    return table_dict
-
-
-def write_table_to_txt_tsv_csv(data: List[Dict], file_path: str, header_names: List[str] = None):
-    df = pd.DataFrame(data)
-    df = df[data[0].keys()]
-    df.columns = header_names if header_names is not None else df.columns
-    df.to_csv(file_path, sep=get_separator(file_path), index=False)
-
-
-def get_dirname(path: str) -> str:
-    return os.path.dirname(path)
-
-
-def convert_to_serializable(obj: object) -> object:
-    """Convert objects to JSON-serializable format."""
-    if isinstance(obj, Pose3D):
-        obj = obj.as_matrix().tolist()
-    elif isinstance(obj, np.ndarray):
-        obj = obj.tolist()
-    elif isinstance(obj, (list, tuple)):
-        obj = [convert_to_serializable(item) for item in obj]
-    elif isinstance(obj, (np.integer, np.int32, np.int64)):
-        obj = int(obj)
-    elif isinstance(obj, (np.floating, np.float32, np.float64)):
-        obj = float(obj)
-    elif isinstance(obj, Path):
-        obj = str(obj)
-    elif obj is None:
-        obj = None
-    return obj
-
-
-def load_nifti_data(nifti_file_path: str) -> np.ndarray:
-    regions_seg = nib.load(nifti_file_path).get_fdata().astype(np.uint8)
-    return regions_seg
-
-
-def load_nrrd_data(nrrd_file_path: str) -> tuple:
-    data, header = nrrd.read(nrrd_file_path)
-    return data, header
-
-
-def load_vtk_volume(vtk_file_path: str) -> np.ndarray:
-    with open(vtk_file_path, 'rb') as f:
-        dims = None
-        while True:
-            line = f.readline()
-            if line.startswith(b'DIMENSIONS'):
-                parts = line.split()
-                dims = (int(parts[3]), int(parts[2]), int(parts[1]))  # Z, Y, X
-            if b'LOOKUP_TABLE' in line:
-                break
-        data = np.frombuffer(f.read(), dtype=np.uint8).reshape(dims)
-    return data
-
-
-def save_run_cfg(args_dict: Dict, output_path: str):
-    date_str = date.today().strftime("%b-%d-%Y")
-    run_config_file_name = f'run_cfg_{date_str}.json'
-    write_json(args_dict, os.path.join(output_path, run_config_file_name))
-
-
-def save_cli_args(args_dict: Dict, output_path: str, include_git_info: bool = False):
-    script_path = os.path.abspath(sys.argv[0])
-    cli_args = []
-    for key, value in args_dict.items():
-        if isinstance(value, list):
-            cli_args.append(f"--{key} {' '.join(map(str, value))}")
-        else:
-            cli_args.append(f"--{key} {value}")
-
-    cli_text = f"# Script: {script_path}\n"
-    if include_git_info:
-        try:
-            repo = git.Repo(os.getcwd(), search_parent_directories=True)
-            git_hash = repo.head.commit.hexsha
-            is_dirty = repo.is_dirty(untracked_files=True)
-            cli_text += f"# Git hash: {git_hash}\n"
-            cli_text += f"# Uncommitted changes: {is_dirty}\n"
-        except git.InvalidGitRepositoryError:
-            cli_text += "# Git info: not a git repository\n"
-    cli_text += f"python {script_path} \\\n  " + " \\\n  ".join(cli_args)
-    cli_path = os.path.join(output_path, 'cli.txt')
-    with open(cli_path, 'w') as f:
-        f.write(cli_text)
-    print(f"Saved CLI arguments to {cli_path}")
-
-
-def save_cli_args_SYS(output_path: str, include_git_info: bool = False):
-    """Save the actual CLI command used to run the script."""
-    script_path = os.path.abspath(sys.argv[0])
-    
-    cli_text = f"# Script: {script_path}\n"
-    if include_git_info:
-        try:
-            repo = git.Repo(os.getcwd(), search_parent_directories=True)
-            git_hash = repo.head.commit.hexsha
-            is_dirty = repo.is_dirty(untracked_files=True)
-            cli_text += f"# Git hash: {git_hash}\n"
-            cli_text += f"# Uncommitted changes: {is_dirty}\n"
-        except git.InvalidGitRepositoryError:
-            cli_text += "# Git info: not a git repository\n"
-    
-    # Use actual sys.argv to capture exactly what user typed
-    cli_text += f"python {' '.join(sys.argv)}"
-    cli_path = os.path.join(output_path, 'cli.txt')
-    with open(cli_path, 'w') as f:
-        f.write(cli_text)
-    print(f"Saved CLI arguments to {cli_path}")
