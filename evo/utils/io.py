@@ -1,7 +1,6 @@
 import os
 import re
 import sys
-import git
 import gzip
 import json
 import nrrd
@@ -97,17 +96,6 @@ def init_obj_from_args(class_type: Type, args: Dict) -> Tuple[Type, Dict]: # TOD
     cfg = prepare_cfg(class_type, args)
     obj = class_type(**cfg)
     return obj, cfg
-
-
-def get_git_hash() -> str:
-    cur_dir = os.getcwd()
-    os.chdir(os.path.dirname(__file__))
-
-    repo = git.Repo(search_parent_directories=True)
-    sha = repo.head.object.hexsha
-
-    os.chdir(cur_dir)
-    return sha
 
 
 def get_date_time_str() -> str:
