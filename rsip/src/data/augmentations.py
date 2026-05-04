@@ -7,7 +7,7 @@ from monai.transforms import RandAffined, Rand3DElasticd, RandFlipd, RandGaussia
 from rsip.src.typings import TensorDict
 from rsip.src.utils.volumes import reduce_contrast_where_masked
 
-from .keys import IMG, TRUE_SEG_INDICES, INPUT_SEG_INDICES
+from .keys import IMG, TRUE_SEG_INDICES
 
 
 def reduce_vessel_contrast(inp: TensorDict, **kwargs) -> None:
@@ -16,7 +16,7 @@ def reduce_vessel_contrast(inp: TensorDict, **kwargs) -> None:
 
 
 def subvoxel_translation(inp: TensorDict) -> None:
-    transform = RandAffined([IMG, TRUE_SEG_INDICES, INPUT_SEG_INDICES], prob=1.0, allow_missing_keys=True, mode=['bilinear', 'nearest', 'nearest'], translate_range=[[-1.0, 1.0], [-1.0, 1.0], [-1.0, 1.0]])
+    transform = RandAffined([IMG, TRUE_SEG_INDICES], prob=1.0, allow_missing_keys=True, mode=['bilinear', 'nearest'], translate_range=[[-1.0, 1.0], [-1.0, 1.0], [-1.0, 1.0]])
     out = _apply_to_batch(transform, inp)
     inp.update(out)
 
@@ -30,10 +30,10 @@ def rand_3d_elastic(
     kwargs.setdefault("sigma_range", sigma_range)
     kwargs.setdefault("magnitude_range", magnitude_range)
     transform = Rand3DElasticd(
-        [IMG, TRUE_SEG_INDICES, INPUT_SEG_INDICES],
+        [IMG, TRUE_SEG_INDICES],
         prob=1.0,
         allow_missing_keys=True,
-        mode=['bilinear', 'nearest', 'nearest'],
+        mode=['bilinear', 'nearest'],
         **kwargs,
     )
     out = _apply_to_batch(transform, inp)
@@ -42,7 +42,7 @@ def rand_3d_elastic(
 
 def rand_flip(inp: TensorDict, **kwargs) -> None:
     transform = RandFlipd(
-        [IMG, TRUE_SEG_INDICES, INPUT_SEG_INDICES],
+        [IMG, TRUE_SEG_INDICES],
         prob=1.0,
         allow_missing_keys=True,
         **kwargs,

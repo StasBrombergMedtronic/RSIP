@@ -10,7 +10,7 @@ from monai.networks import one_hot
 from rsip.src.typings import TensorDict
 from rsip.src.utils.pytorch import WeightedLossWrapper, binarize
 from rsip.src.utils.volumes import normalize_ct_intensities
-from rsip.src.data import IMG, TRUE_SEG_INDICES, PRED_SEG_INDICES, PRED_SEG_PROBS, LOSS, INPUT_SEG_INDICES, SAMPLE_LABEL_WEIGHTS
+from rsip.src.data import IMG, TRUE_SEG_INDICES, PRED_SEG_INDICES, PRED_SEG_PROBS, LOSS, SAMPLE_LABEL_WEIGHTS
 from rsip.src.utils.io import write_nifties
 from rsip.src.models.backbones.unext_archs import UNext, UNext_S
 from rsip.src.constants import NetType
@@ -43,7 +43,8 @@ class SegmentationModule(LightningModule):
         self._lr = lr
         self._num_output_channels = num_output_channels
         self._binary_mode = binary_mode
-        self._using_input_seg = using_input_seg
+        if using_input_seg:
+            raise ValueError('Checkpoint requested deprecated input_seg support, which was removed with the ROI pipeline.')
         self._smooth_gt_masks = smooth_gt_masks
         additional_input_channels = tuple(additional_input_channels or ())
         self._additional_input_processors = nn.ModuleList(
@@ -76,14 +77,7 @@ class SegmentationModule(LightningModule):
 
 
     def forward(self, inp: TensorDict) -> torch.Tensor:
-        if self._using_input_seg:
-            # The patch splitters work on already concatenated image and input-seg tensors and are constant padded with one value (-1000) which
-            # works for the image but not for the input-seg, so we fix it here
-            input_seg = torch.clamp(inp[INPUT_SEG_INDICES], min=0)
-            input_seg = binarize(input_seg)
-            tensor = torch.cat([inp[IMG], input_seg], dim=1)
-        else:
-            tensor = inp[IMG].clone()  # We clone because otherwise we get a normalized image in the lightning callback
+        tensor = inp[IMG].clone()  # We clone because otherwise we get a normalized image in the lightning callback
 
         tensor = tensor.to(torch.float32)
 
@@ -212,7 +206,7 @@ class SegmentationModule(LightningModule):
     def _build_network(self, net_type: Union[NetType, str], net_kwargs: Optional[Dict[str, Any]]) -> torch.nn.Module:
         """Instantiate the requested network using a normalized NetType enum."""
         net_kwargs = dict(net_kwargs or {})  # copy to avoid mutating caller config
-        in_channels = 1 + int(self._using_input_seg) + self._count_additional_channels()
+        in_channels = 1 + self._count_additional_channels()
 
         if isinstance(net_type, NetType):
             net_type_enum = net_type

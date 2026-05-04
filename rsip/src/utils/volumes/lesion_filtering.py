@@ -67,8 +67,8 @@ def label_lesion_components(
             dtype=np.float64,
         )
         axis_lengths_mm = np.asarray(lengths_vox * np.asarray(spacing_xyz, dtype=np.float64), dtype=np.float64)
-        major_axis_mm = _coerce_length(axis_lengths_mm.max(initial=0.0))
-        minor_axis_mm = _coerce_length(axis_lengths_mm.min(initial=0.0))
+        major_axis_mm = _coerce_length(axis_lengths_mm.max())
+        minor_axis_mm = _coerce_length(axis_lengths_mm.min())
         if minor_axis_mm > major_axis_mm:
             major_axis_mm, minor_axis_mm = minor_axis_mm, major_axis_mm
 

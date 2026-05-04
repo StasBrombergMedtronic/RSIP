@@ -3,6 +3,7 @@ import pytest
 import torch
 
 from rsip.src.models.metrics import LesionDetectionMetric
+from rsip.src.models.metrics.lesion_detection_metric import LESION_CLASS_LABEL
 from rsip.src.utils.pytorch.metrics import (
     REDUCTION_NONE,
     compute_dice,
@@ -73,8 +74,8 @@ def test_lesion_detection_metric_uses_shared_eligibility_filter():
     gt[10:18, 10:11, 10:11] = 1
 
     pred = np.zeros_like(gt)
-    pred[2:6, 2:6, 2:6] = 4
-    pred[10:18, 10:11, 10:11] = 4
+    pred[2:6, 2:6, 2:6] = LESION_CLASS_LABEL
+    pred[10:18, 10:11, 10:11] = LESION_CLASS_LABEL
 
     result = LesionDetectionMetric().evaluate(pred, gt, spacing=(1.0, 1.0, 1.0))
 

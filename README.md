@@ -58,6 +58,8 @@ A utility script that downloads an experiment's model weights and configuration 
 
 This script is a preliminary step of the model training process. It takes all the raw data and transforms it to the form expected by the training script (e.g. normalizing orientation and splitting volumes into smaller patches).
 
+Held-out test cases are defined in `rsip/data/test_set_cases.csv` and are excluded during preparation even though they now reside alongside the rest of the raw cases.
+
 The particular transformations depend on the `data` section of the relevant configuration, and the transformed dataset would be stored seperately for each data configuration combination.
 
 #### `scripts/models/train.py`
@@ -65,7 +67,7 @@ The particular transformations depend on the `data` section of the relevant conf
 This script does the actual model training. Note that the dataset the training code will look for is again dependent on the `data` section of the relevant config, so make sure
 that you have recently ran `scripts/models/prepare.py` with the same data configuration as you are running the training with.
 
-The training process also reports results to the selected experiment manager (e.g. model weights, configuration, metrics, vessel segmentation predictions on the test set scans, visualizations of vessel segmentation predictions on training and validation patches).
+The training process also reports results to the selected experiment manager (e.g. model weights, configuration, metrics, vessel segmentation predictions on the full-scan ClearML set listed in `rsip/data/test_cases_for_clearml.txt`, visualizations of vessel segmentation predictions on training and validation patches).
 
 #### `scripts/models/predict.py`
 
@@ -96,6 +98,12 @@ The prediction pipeline performs a single preprocessing pass (including HU
 standardization), runs all models sequentially on the same preprocessed input,
 and performs a single postprocessing pass on the final merged segmentation.
 Per-model completion and total case prediction time are logged.
+
+Prediction logs also include a sampled peak-memory summary for the prediction
+process. GPU memory uses NVML per-process accounting when the NVIDIA driver
+exposes it. On platforms such as Windows WDDM where NVML reports `N/A` for
+per-process VRAM, the pipeline falls back to local allocator statistics,
+combining PyTorch CUDA memory with CuPy device-pool usage when relevant.
 
 ##### `scripts/evaluate.py`
 

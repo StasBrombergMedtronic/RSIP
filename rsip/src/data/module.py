@@ -14,9 +14,10 @@ from rsip.src.utils.probabilistic import group_random_partition
 from rsip.src.utils.pytorch import MapDataset
 from rsip.src.utils.data_manager import DataManager
 from rsip.src.utils.io import read_scans
+from rsip.src.utils.case_lists import normalize_case_id
 
-from .patterns import CASE_ID, AUG, SERIES, TRAIN_INPUT_SEG_PATTERN, TRAIN_FINE_MASK_PATTERN
-from .keys import IMG, TRUE_SEG_INDICES, AFFINE, INPUT_SEG_INDICES, SAMPLE_LABEL_WEIGHTS, FINE_STRUCTURE_MASK
+from .patterns import CASE_ID, AUG, SERIES, TRAIN_FINE_MASK_PATTERN
+from .keys import IMG, TRUE_SEG_INDICES, AFFINE, SAMPLE_LABEL_WEIGHTS, FINE_STRUCTURE_MASK
 
 
 class SegmentationDataModule(LightningDataModule):
@@ -37,7 +38,7 @@ class SegmentationDataModule(LightningDataModule):
         self._max_num_train_cases = max_num_train_cases if max_num_train_cases is not None else float('inf')
         self._training_cases = (set() if training_cases is None else training_cases)
         self._validation_cases = (set() if validation_cases is None else validation_cases)
-        self._forbidden_case_ids = set(forbidden_case_ids) if forbidden_case_ids else set()
+        self._forbidden_case_ids = {normalize_case_id(case_id) for case_id in forbidden_case_ids} if forbidden_case_ids else set()
         self._num_output_channels = len(src_parameters.get('segmentation_fnames', [])) + 1
         self._case_weight_mapping = self._load_case_weight_mapping(src_parameters)
 
@@ -47,10 +48,10 @@ class SegmentationDataModule(LightningDataModule):
         records = self._manager.discover_src_paths()
 
         if stage == 'fit' and self._forbidden_case_ids:
-            record_case_ids = {attributes[CASE_ID] for attributes, _ in records}
-            overlapping_cases = record_case_ids & self._forbidden_case_ids
+            record_case_ids = {normalize_case_id(attributes[CASE_ID]): attributes[CASE_ID] for attributes, _ in records}
+            overlapping_cases = set(record_case_ids) & self._forbidden_case_ids
             if overlapping_cases:
-                overlap_str = ', '.join(sorted(overlapping_cases))
+                overlap_str = ', '.join(sorted(record_case_ids[case_id] for case_id in overlapping_cases))
                 raise ValueError(
                     'Test cases found inside the prepared training patches: '
                     f'{overlap_str}. Remove these cases or regenerate the dataset '
@@ -67,22 +68,19 @@ class SegmentationDataModule(LightningDataModule):
             self._training_samples, self._validation_samples = [], []
 
             for (attributes, filenames), training in zip(records, training_list):
-                # Unpack filenames: img, true_seg, and optionally input_seg and/or fine_mask
+                # Unpack filenames: img, true_seg, and optionally fine_mask
                 img_filename = filenames[0]
                 true_seg_filename = filenames[1]
-                optional_files = filenames[2:]  # Could be input_seg, fine_mask, or both
+                optional_files = filenames[2:]
                 optional_patterns = self._src_patterns[2:]
                 
                 offline_aug = (attributes[AUG] != 'no-aug')
                 sample = {IMG: img_filename, TRUE_SEG_INDICES: true_seg_filename}
 
-                # Handle optional files based on their pattern templates
                 for opt_file, pattern in zip(optional_files, optional_patterns):
                     if opt_file is None:
                         continue
-                    if pattern == TRAIN_INPUT_SEG_PATTERN:
-                        sample[INPUT_SEG_INDICES] = opt_file
-                    elif pattern == TRAIN_FINE_MASK_PATTERN:
+                    if pattern == TRAIN_FINE_MASK_PATTERN:
                         sample[FINE_STRUCTURE_MASK] = opt_file
                         
                 sample[SAMPLE_LABEL_WEIGHTS] = attributes[CASE_ID]
@@ -167,7 +165,7 @@ class SegmentationDataModule(LightningDataModule):
             tensor = torch.as_tensor(weights, dtype=torch.float32)
             if tensor.ndim != 1 or tensor.numel() != self._num_output_channels:
                 raise ValueError(f'Sample weight entry for case {case_id} has invalid shape {tuple(tensor.shape)}')
-            mapping[self._normalize_case_id(case_id)] = tensor
+            mapping[normalize_case_id(case_id)] = tensor
 
         return mapping
 
@@ -176,9 +174,5 @@ class SegmentationDataModule(LightningDataModule):
         if not self._case_weight_mapping:
             return None
 
-        return self._case_weight_mapping.get(self._normalize_case_id(case_id))
-
-    @staticmethod
-    def _normalize_case_id(case_id: str) -> str:
-        return (case_id or '').strip().lower()
+        return self._case_weight_mapping.get(normalize_case_id(case_id))
 

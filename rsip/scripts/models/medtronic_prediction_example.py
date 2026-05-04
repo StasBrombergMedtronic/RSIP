@@ -92,7 +92,7 @@ def predict_from_ctvolume_and_model_path(
         )
 
     # Convert CTVolume into the sample format expected by the segmentation pipeline.
-    ctvolume_converter = ConvertCtVolumeToSample(save_input_as_nifti_path=None)
+    ctvolume_converter = ConvertCtVolumeToSample()
     sample = ctvolume_converter(ctvolume)
 
     # Run model inference and read the predicted segmentation tensor from the sample.
@@ -127,8 +127,8 @@ if __name__ == '__main__':
 
     # Define model checkpoints/configs used for the main and optional auxiliary models.
     model_root = Path('C:/Users/Arie/Desktop/mdt_lungs/mdt_lungs_src/rsip/models')
-    model_name = 'unet_sw0.0_clean_vessels_v3'
-    lesion_model_name = 'unet_luna_pt_dice_only'
+    model_name = 'unet_clean_vessels_augs_lesions_ftl'
+    lesion_model_name = 'unet_luna_pt_lesions_augs_ftl'
     additional_models: List[AdditionalModelSpec] = [
         (
             model_root / f'{lesion_model_name}.ckpt',
@@ -137,7 +137,7 @@ if __name__ == '__main__':
         )
     ]
     perform_postprocessing = True
-    background_down_weight_factor = 2.0
+    background_down_weight_factor = 5.0
     compute_centerlines = False
 
     # Run one prediction call and branch only when unpacking outputs.

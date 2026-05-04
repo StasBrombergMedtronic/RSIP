@@ -5,7 +5,6 @@ pytest.importorskip("cupy")
 
 from rsip.src.utils.geometry import (
     iter_patch_centers_covering_segmentation,
-    roi_centers,
     sample_points_on_segmentation,
     world_to_image_coordinates,
     world_to_image_size,
@@ -47,40 +46,6 @@ def test_world_to_image_size_ignores_translation_and_returns_absolute_size():
     assert torch.equal(result, torch.tensor([8, 18, 32], dtype=torch.int32))
 
 
-def test_roi_centers_returns_expected_grid():
-    result = roi_centers((4, 4, 4), (2, 2, 2), (8, 8, 8))
-
-    assert result == [
-        (6, 6, 6),
-        (6, 6, 4),
-        (6, 6, 2),
-        (6, 4, 6),
-        (6, 4, 4),
-        (6, 4, 2),
-        (6, 2, 6),
-        (6, 2, 4),
-        (6, 2, 2),
-        (4, 6, 6),
-        (4, 6, 4),
-        (4, 6, 2),
-        (4, 4, 6),
-        (4, 4, 4),
-        (4, 4, 2),
-        (4, 2, 6),
-        (4, 2, 4),
-        (4, 2, 2),
-        (2, 6, 6),
-        (2, 6, 4),
-        (2, 6, 2),
-        (2, 4, 6),
-        (2, 4, 4),
-        (2, 4, 2),
-        (2, 2, 6),
-        (2, 2, 4),
-        (2, 2, 2),
-    ]
-
-
 def test_sample_points_on_segmentation_returns_all_points_when_request_exceeds_count():
     seg = torch.zeros((1, 3, 3, 3), dtype=torch.int64)
     seg[0, 0, 0, 0] = 1
@@ -119,4 +84,4 @@ def test_iter_patch_centers_covering_segmentation_yields_sparse_covering_points(
 
 
 if __name__ == '__main__':
-    test_roi_centers_returns_expected_grid()
+    test_sample_points_on_segmentation_returns_all_points_when_request_exceeds_count()

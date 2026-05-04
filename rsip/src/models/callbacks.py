@@ -20,7 +20,7 @@ from rsip.src.utils.volumes.lesion_filtering import filter_lesion_mask
 from rsip.src.utils.volumes.label_filtering import filter_vessels_outside_pleura
 from rsip.src.utils.volumes.mask_ops import spacing_from_affine
 from rsip.src.data import IMG, TRUE_SEG_INDICES, PRED_SEG_INDICES, PRED_SEG_PROBS, LOSS, AFFINE, FINE_STRUCTURE_MASK, TRAIN_FULL_SCAN_FINE_MASK_PATTERN
-from rsip.src.data.prepare import create_sample_w_all_input_segs, seg_fnames_to_seg_tensor, compute_fine_structure_mask
+from rsip.src.data.prepare import create_sample_w_all_true_segs, seg_fnames_to_seg_tensor, compute_fine_structure_mask
 
 
 
@@ -217,7 +217,7 @@ class SegmentationCallback(Callback):
 
                 for case_id, filenames in self._full_scan_filenames.items():
                     true_seg_filenames = filenames[TRUE_SEG_INDICES]
-                    filenames = create_sample_w_all_input_segs(filenames, filenames[TRUE_SEG_INDICES])
+                    filenames = create_sample_w_all_true_segs(filenames, filenames[TRUE_SEG_INDICES])
                     inp = read_scans(filenames, affine_key=AFFINE)
                     inp[TRUE_SEG_INDICES] = seg_fnames_to_seg_tensor(true_seg_filenames, inp)
 

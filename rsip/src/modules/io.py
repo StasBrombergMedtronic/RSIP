@@ -41,21 +41,10 @@ class ReadVolumes:
 
 
 class ConvertCtVolumeToSample:
-    def __init__(self, save_input_as_nifti_path: Optional[StrPath] = None):
-        self.save_input_as_nifti_path = save_input_as_nifti_path
-
-    def __call__(self, ctvolume: CTVolumeDataLoader, save_debug=False) -> None:
+    def __call__(self, ctvolume: CTVolumeDataLoader) -> PipelineSample:
         volume, affine = convert_ctvolume_to_volume_and_affine(ctvolume)
         volumes = {IMG: volume}
-        sample = PipelineSample(volumes=volumes, affine=affine)
-
-        if self.save_input_as_nifti_path is not None:
-            debug_img_path = Path(
-                self.save_input_as_nifti_path)/'input_scan.nii.gz'
-            save_nifti_np(sample.volumes[IMG].cpu().numpy()[
-                          0], sample.affine, None, debug_img_path)
-            print(f'Debug: saved normalized input image to {debug_img_path}')
-        return sample
+        return PipelineSample(volumes=volumes, affine=affine)
 
 
 class WriteResults: #pragma: no cover

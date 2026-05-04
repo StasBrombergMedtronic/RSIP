@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from typing import Iterable, Tuple, Optional, Dict, Any, List
 
 import torch
@@ -151,6 +152,9 @@ class FocalTverskyLoss(torch.nn.Module):
                  tversky_beta: float = 0.7,
                  focal_gamma: float = 1.5,
                  epsilon: float = 0.0,
+                 sigmoid: bool = False,
+                 softmax: bool = False,
+                 other_act: Optional[Callable] = None,
                  tversky_kwargs: Optional[Dict[str, Any]] = None):
         super().__init__()
 
@@ -162,6 +166,9 @@ class FocalTverskyLoss(torch.nn.Module):
 
         tv_kwargs = dict(tversky_kwargs or {})
         self._tversky = MonaiTverskyLoss(include_background=include_background,
+                                         sigmoid=sigmoid,
+                                         softmax=softmax,
+                                         other_act=other_act,
                                          alpha=tversky_alpha,
                                          beta=tversky_beta,
                                          reduction='none',

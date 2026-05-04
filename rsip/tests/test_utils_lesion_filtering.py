@@ -7,7 +7,15 @@ from rsip.src.utils.volumes.lesion_filtering import (
     LesionComponentMeasurement,
     filter_lesion_mask,
     keep_lesion_component,
+    label_lesion_components,
 )
+
+
+def _make_sparse_component_in_3x2x2_box() -> np.ndarray:
+    mask = np.zeros((20, 20, 20), dtype=np.uint8)
+    for coord in ((2, 2, 2), (3, 2, 2), (4, 2, 2), (4, 3, 2), (4, 3, 3)):
+        mask[coord] = 1
+    return mask
 
 
 def test_keep_lesion_component_covers_shared_rule_branches():
@@ -52,9 +60,17 @@ def test_keep_lesion_component_covers_shared_rule_branches():
     )
 
 
-def test_filter_lesion_mask_keeps_component_with_sufficient_minor_axis():
-    mask = np.zeros((20, 20, 20), dtype=np.uint8)
-    mask[2:5, 2:4, 2:4] = 1
+def test_label_lesion_components_reports_bbox_axes_for_sparse_component():
+    _, components = label_lesion_components(_make_sparse_component_in_3x2x2_box(), spacing=(1.0, 1.0, 1.0))
+
+    assert len(components) == 1
+    assert components[0].major_axis_mm == 3.0
+    assert components[0].minor_axis_mm == 2.0
+    assert components[0].volume_mm3 == 5.0
+
+
+def test_filter_lesion_mask_keeps_component_when_minor_axis_rule_passes_without_override():
+    mask = _make_sparse_component_in_3x2x2_box()
 
     filtered = filter_lesion_mask(mask, spacing=(1.0, 1.0, 1.0))
 

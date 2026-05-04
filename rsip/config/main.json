@@ -33,7 +33,6 @@
             160
         ],
         "spacing": null,
-        "patch_overlap": null,
         "num_patches_per_label": {
             "lung_tissue_seg.nii.gz": 0,
             "vessels_seg.nii.gz": 0,
@@ -42,10 +41,7 @@
         },
         "num_bg_patches": 1,
         "num_offline_augs": 0,
-        "minimal_segmentation_percentage_in_patch": 0.005,
         "min_voxel_count": 10,
-        "input_seg": false,
-        "localization_experiment_name": "roi after annotations fixed norm spacing 70 train cases",
         "sample_weights_fname": "class-weights.json",
         "sample_weight_source": "https://docs.google.com/spreadsheets/d/1uMETQHz_OgwqW7COGJ6F9YTEtpojmAuXiYm4y99FMWk/export?format=csv&gid=0",
         "sample_min_weight": 0.0

@@ -7,54 +7,49 @@ from typer import Option
 from lightning import Trainer
 
 from rsip.src.typings import TensorDict
-from rsip.src.constants import MAIN, MAIN_CONFIG_FILENAME, ROI, ROI_CONFIG_FILENAME, TEST_CASES_FOR_CLEARML_FILENAME
+from rsip.src.constants import MAIN, MAIN_CONFIG_FILENAME, TEST_CASES_FOR_CLEARML_FILENAME, TEST_SET_CASES_FILENAME
 from rsip.src.utils.loggers import set_logger
 from rsip.src.utils.experiment_manager import ClearMLExperiment, LocalExperiment, Experiment, ExperimentManager
 from rsip.src.utils.data_manager import DataManager
-from rsip.src.utils.io import read_lines
+from rsip.src.utils.case_lists import normalize_case_id, read_case_ids_csv, read_case_ids_txt
 from rsip.src.utils.io import load_pretrained_model_weights
 from rsip.src.config import Config
-from rsip.src.data import SegmentationDataModule, RAW_IMG_PATTERN, RAW_SEG_PATTERN_BASE, TRAIN_IMG_PATTERN, TRAIN_TRUE_SEG_PATTERN, CASE_ID, TRAIN_INPUT_SEG_PATTERN, \
-    IMG, TRUE_SEG_INDICES, INPUT_SEG_INDICES, AFFINE, PRED_SEG_INDICES, PRED_SEG_PROBS, TRAIN_FINE_MASK_PATTERN, FINE_STRUCTURE_MASK
+from rsip.src.data import SegmentationDataModule, RAW_IMG_PATTERN, RAW_SEG_PATTERN_BASE, TRAIN_IMG_PATTERN, TRAIN_TRUE_SEG_PATTERN, CASE_ID, \
+    IMG, TRUE_SEG_INDICES, AFFINE, PRED_SEG_INDICES, PRED_SEG_PROBS, TRAIN_FINE_MASK_PATTERN
 from rsip.src.models import SegmentationModule, SegmentationCallback
 
 
 def main(gpu: Annotated[int, Option(prompt=True, min=0)],
-         main: Annotated[bool, Option(prompt=True)]=True,
          experiment_manager: Annotated[ExperimentManager, Option(prompt=True)] = ExperimentManager.CLEARML.value,
          experiment_name: Annotated[str, Option(prompt=True)] = '',
-         scan_directory: Annotated[str, Option(prompt=True)] = '/NAS/Medical/Lungs/Medtronic/lung_seg/test_data_nii/',
+         scan_directory: Annotated[str, Option(prompt=True)] = '/NAS/Medical/Lungs/Medtronic/lung_seg/data_nii/',
          patch_directory: Annotated[str, Option(prompt=True)] = '/projects/mdt_lungs_seg/ssd/data_prepared/') -> None:
     """Train a vessel segmentation model from scratch using previously prepared data.
 
             Besides the core PyTorch Lightning loop, the script now:
 
-            * Reads the allow-listed case identifiers from ``TEST_CASES_FOR_CLEARML_FILENAME`` and ensures we only
-                run expensive full-scan evaluation on those scans.
-            * Collects every case identifier found in ``scan_directory`` and passes them to the
-                ``SegmentationDataModule`` as ``forbidden_case_ids`` so prepared patches that secretly contain
-                leaderboard scans cause an immediate failure instead of silently poisoning the train split.
+            * Reads the held-out case identifiers from ``TEST_SET_CASES_FILENAME`` and passes them to the
+                ``SegmentationDataModule`` as ``forbidden_case_ids`` so prepared patches that contain test-set
+                cases fail fast instead of silently poisoning the train or validation split.
+            * Reads the allow-listed ClearML metrics identifiers from ``TEST_CASES_FOR_CLEARML_FILENAME`` and
+                ensures we only run expensive full-scan evaluation on that reviewed subset.
 
             Args:
                     gpu: Index of GPU to use for training.
-                    main: Whether we are training the main or ROI model. This decides which configuration to use.
                     experiment_manager: The type of experiment manager to use.
                     experiment_name: The name to be given to a new experiment created by the chosen experiment manager. You can leave this empty and training will produce no side-effects, this is useful for debugging.
-                    scan_directory: Directory inside which raw CT image files will be discovered. Used to run end-to-end vessel segmentation prediction at each epoch end to compute the `full scan dice` metric.
+                    scan_directory: Directory inside which raw CT image files will be discovered. Test cases may now live alongside all other cases here; only cases listed in ``TEST_CASES_FOR_CLEARML_FILENAME`` are used for full-scan metric computation.
                     patch_directory: Directory inside which CT image patch and vessel segmentation patch file pairs are discovered and used for the actual training and validation. This should be a directory that was used
                             as `dst_data_directory` of the `scripts/models/prepare.py` script, here too, the data configuration will be used to point to a subdirectory under `patch_directory`.
             """
-    cfg = Config.from_path(MAIN_CONFIG_FILENAME if main else ROI_CONFIG_FILENAME)
+    cfg = Config.from_path(MAIN_CONFIG_FILENAME)
     callbacks = []
     training_cases, validation_cases, test_cases = set(), set(), set()
-    need_full_input_seg = (cfg.data.input_seg or not cfg.infer.use_sliding_window)
-    need_input_seg_patches = cfg.data.input_seg
-    # ClearML leaderboard metrics should only be computed on an explicit allow-list of
-    # scans to avoid silently evaluating on training data. The file lives in git so CI can
-    # review any changes.
-    metrics_case_ids = {case_id for case_id in read_lines(TEST_CASES_FOR_CLEARML_FILENAME) if case_id}
+    held_out_case_ids = read_case_ids_csv(TEST_SET_CASES_FILENAME)
+    metrics_case_ids = read_case_ids_txt(TEST_CASES_FOR_CLEARML_FILENAME)
+    _validate_metrics_case_ids(metrics_case_ids, held_out_case_ids)
     has_fine_mask = cfg.data.fine_structure_masks is not None and cfg.data.fine_structure_masks.has_any_masks()
-    src_patterns = [TRAIN_IMG_PATTERN, TRAIN_TRUE_SEG_PATTERN] + need_input_seg_patches * [TRAIN_INPUT_SEG_PATTERN] + has_fine_mask * [TRAIN_FINE_MASK_PATTERN]
+    src_patterns = [TRAIN_IMG_PATTERN, TRAIN_TRUE_SEG_PATTERN] + has_fine_mask * [TRAIN_FINE_MASK_PATTERN]
     full_scan_filenames = {}
 
     raw_seg_patterns = []
@@ -64,7 +59,6 @@ def main(gpu: Annotated[int, Option(prompt=True, min=0)],
     manager = DataManager()
     manager.add_src(scan_directory, [RAW_IMG_PATTERN,] + raw_seg_patterns)
     scan_records = manager.discover_src_paths()
-    scan_case_ids = {attributes[CASE_ID] for attributes, _ in scan_records}
 
     # Create lightning module
     losses = [(weight, loss) for weight, (_, loss, _) in cfg.train.losses]
@@ -80,7 +74,6 @@ def main(gpu: Annotated[int, Option(prompt=True, min=0)],
                                 net_kwargs=dict(cfg.net.net_kwargs),
                                 augmentations=augmentations,
                                 losses=losses,
-                                using_input_seg=cfg.data.input_seg,
                                 additional_input_channels=cfg.net.additional_input_channels,
                                 smooth_gt_masks=cfg.train.smooth_gt_masks,
                                 binary_mode=cfg.train.binary_mode)
@@ -96,16 +89,16 @@ def main(gpu: Annotated[int, Option(prompt=True, min=0)],
         experiment_type: Experiment = {ExperimentManager.LOCAL: LocalExperiment, ExperimentManager.CLEARML: ClearMLExperiment}[experiment_manager]
         experiment = experiment_type.new(experiment_name)
         experiment.set_config(cfg.model_dump())
-        experiment.add_tag((MAIN if main else ROI).upper())
+        experiment.add_tag(MAIN.upper())
 
         # Prepare full scan filenames for predictions during training
-        keys = [IMG, TRUE_SEG_INDICES] + need_full_input_seg * [INPUT_SEG_INDICES]
+        keys = [IMG, TRUE_SEG_INDICES]
         records = list(scan_records)
 
         if metrics_case_ids:
             # Skip any scan that is not part of the ClearML metrics set to ensure the
             # expensive end-to-end inference only runs on the intended benchmarks.
-            records = [record for record in records if record[0][CASE_ID] in metrics_case_ids]
+            records = [record for record in records if normalize_case_id(record[0][CASE_ID]) in metrics_case_ids]
             if not records:
                 raise ValueError(f'No scan records found in {scan_directory} for cases listed in {TEST_CASES_FOR_CLEARML_FILENAME}.')
 
@@ -136,18 +129,15 @@ def main(gpu: Annotated[int, Option(prompt=True, min=0)],
                                               binary_mode=cfg.train.binary_mode))
 
     # The LightningDataModule refuses to load prepared patches if they contain any of the
-    # discovered test cases, making it impossible to leak held-out data back into training
-    # even when datasets are regenerated by hand.
-    if not scan_case_ids:
-        scan_case_ids = set(metrics_case_ids)
-
+    # held-out test cases from the tracked CSV, making it impossible to leak evaluation
+    # data back into training even when datasets are regenerated by hand.
     datamodule = SegmentationDataModule(patch_directory, cfg.data.model_dump(), src_patterns,
                                         train_ratio=cfg.train.train_ratio,
                                         use_offline_augs=cfg.train.use_offline_augs,
                                         max_num_train_cases=cfg.train.max_num_train_cases,
                                         training_cases=training_cases,
                                         validation_cases=validation_cases,
-                                        forbidden_case_ids=scan_case_ids)
+                                        forbidden_case_ids=held_out_case_ids)
 
     # Train
     trainer_kwargs = dict(devices=[gpu],
@@ -162,6 +152,16 @@ def main(gpu: Annotated[int, Option(prompt=True, min=0)],
 
     trainer = Trainer(**trainer_kwargs)
     trainer.fit(module, datamodule=datamodule)
+
+
+def _validate_metrics_case_ids(metrics_case_ids: Set[str], held_out_case_ids: Set[str]) -> None:
+    """Ensure the ClearML metrics allow-list is a subset of the tracked held-out set."""
+    missing_case_ids = metrics_case_ids - held_out_case_ids
+    if missing_case_ids:
+        raise ValueError(
+            f'Every case listed in {TEST_CASES_FOR_CLEARML_FILENAME} must also appear in {TEST_SET_CASES_FILENAME}. '
+            f'Missing case ids: {", ".join(sorted(missing_case_ids))}'
+        )
 
 
 if __name__ == '__main__':

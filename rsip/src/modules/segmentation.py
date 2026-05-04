@@ -12,8 +12,9 @@ from rsip.src.centerlines.enums_and_configs import EndpointMethod, TargetMethod
 from rsip.src.typings import FileCache, TensorDict
 from rsip.src.utils.label_utils import get_label_index_from_fnames
 from rsip.src.utils.loggers import log_duration
+from rsip.src.utils.memory_utils import PredictionMemoryTracker
 from rsip.src.config import Config
-from rsip.src.data import PRED_SEG_INDICES, AFFINE, IMG, PRED_SEG_PROBS, normalize_orientation, normalize_spacing, INPUT_SEG_INDICES
+from rsip.src.data import PRED_SEG_INDICES, AFFINE, IMG, PRED_SEG_PROBS, normalize_orientation, normalize_spacing
 from rsip.src.models import SegmentationModule
 from rsip.src.models.prediction import predict_on_preprocessed_sample
 from rsip.src.centerlines.centerlines import LungPathsFinder
@@ -44,8 +45,8 @@ class SegmentationPipeline:
         self._read_cache = (self._cache is not None) and (not purge_cache)
         self._write_cache = (self._cache is not None)
 
-        self._roi_config = self._roi_model = self._main_config = self._main_model = None
-        self._roi_config_kwargs, self._main_config_kwargs = {}, {}
+        self._main_config = self._main_model = None
+        self._main_config_kwargs = {}
         self._additional_model_specs: List[Tuple[Optional[Union[StrPath, Config]], Optional[Union[SegmentationModule, StrPath]], Optional[str], dict[str, Any]]] = []
         self._output_merger = ModelOutputMerger()
         self._lung_bbox_planner = LungBboxPlanner(self._device, enabled=perform_postprocessing)
@@ -79,12 +80,14 @@ class SegmentationPipeline:
 
     def __call__(self, sample: PipelineSample) -> None:
         total_start = time.perf_counter()
+        memory_tracker = PredictionMemoryTracker(self._device)
 
         # Load models on first cache miss
         self._ensure_models_loaded()
         self._ensure_models_on_device()
+        memory_tracker.start_case()
 
-        # Normalize inputs' orientation and segment head (this is done once for both ROI and main models)
+        # Normalize inputs once because all configured models share orientation and spacing.
         orientation = self._model_entries[0][1].data.orientation
         result, denormalize_orientation = normalize_orientation({**sample.volumes, AFFINE: sample.affine}, orientation)
         
@@ -94,13 +97,11 @@ class SegmentationPipeline:
                 result[IMG].squeeze(0),
                 device=self._device,
             ).unsqueeze(0)
-
-        preprocess_keys = [IMG, AFFINE]
-        if INPUT_SEG_INDICES in result:
-            preprocess_keys.append(INPUT_SEG_INDICES)
+        memory_tracker.note_gpu_process_memory()
 
         with log_duration('Preprocessing'):
-            preprocessed_sample, denormalize_spacing = normalize_spacing({key: result[key] for key in preprocess_keys}, self._model_entries[0][1].data.spacing)
+            preprocessed_sample, denormalize_spacing = normalize_spacing({IMG: result[IMG], AFFINE: result[AFFINE]}, self._model_entries[0][1].data.spacing)
+        memory_tracker.note_gpu_process_memory()
 
         full_infer_slices = tuple(slice(0, dim) for dim in preprocessed_sample[IMG].shape[1:])
 
@@ -150,6 +151,7 @@ class SegmentationPipeline:
                     logging.info('Using postprocessed lung bounding box to restrict additional model inference.')
 
             elapsed = time.perf_counter() - model_start
+            memory_tracker.note_gpu_process_memory()
             logging.info(
                 'Completed model %d/%d (%s) in %.2fs',
                 model_ind,
@@ -184,6 +186,8 @@ class SegmentationPipeline:
 
         # Proactively release GPU memory before CuPy postprocessing
         try:
+            memory_tracker.note_gpu_process_memory()
+
             # Delete all intermediate GPU tensors that are no longer needed
             del pred_sample
             del combined_indices
@@ -222,6 +226,7 @@ class SegmentationPipeline:
                                                    binary_mode,
                                                    precomputed_lung_mask=postprocessing_lung_mask,
                                                    device=self._device)
+            memory_tracker.note_gpu_process_memory()
 
         if self.compute_centerlines:
             with log_duration('computing centerlines'):
@@ -240,7 +245,10 @@ class SegmentationPipeline:
                                           lung_seg=lung_seg_np)
                 sample.vessel_volume_trees = results['volume_tree']
 
+            memory_tracker.note_gpu_process_memory()
         total_elapsed = time.perf_counter() - total_start
+
+        print(memory_tracker.format_summary())
         logging.info('Completed prediction pipeline in %.2fs', total_elapsed)
 
     def _predict_on_bbox(self,
@@ -253,16 +261,14 @@ class SegmentationPipeline:
                          min_blob_size_mmc: Optional[float],
                          background_down_weight_factor: float,
                          binary_mode: bool) -> Tuple[torch.Tensor, torch.Tensor]:
-        roi_sample = {
+        cropped_sample = {
             IMG: preprocessed_sample[IMG][(slice(None),) + bbox_slices],
             AFFINE: preprocessed_sample[AFFINE],
         }
-        if INPUT_SEG_INDICES in preprocessed_sample:
-            roi_sample[INPUT_SEG_INDICES] = preprocessed_sample[INPUT_SEG_INDICES][(slice(None),) + bbox_slices]
 
-        roi_indices, roi_probs = predict_on_preprocessed_sample(
+        cropped_indices, cropped_probs = predict_on_preprocessed_sample(
             model,
-            roi_sample,
+            cropped_sample,
             device=self._device,
             patch_size=patch_size,
             use_sliding_window=use_sliding_window,
@@ -271,11 +277,11 @@ class SegmentationPipeline:
             binary_mode=binary_mode,
         )
 
-        pred_indices = torch.zeros_like(preprocessed_sample[IMG], dtype=roi_indices.dtype)
-        pred_probs = torch.zeros((roi_probs.size(0),) + tuple(preprocessed_sample[IMG].shape[1:]), dtype=roi_probs.dtype)
+        pred_indices = torch.zeros_like(preprocessed_sample[IMG], dtype=cropped_indices.dtype)
+        pred_probs = torch.zeros((cropped_probs.size(0),) + tuple(preprocessed_sample[IMG].shape[1:]), dtype=cropped_probs.dtype)
 
-        pred_indices[(slice(None),) + bbox_slices] = roi_indices
-        pred_probs[(slice(None),) + bbox_slices] = roi_probs
+        pred_indices[(slice(None),) + bbox_slices] = cropped_indices
+        pred_probs[(slice(None),) + bbox_slices] = cropped_probs
 
         return pred_indices, pred_probs
 
@@ -286,10 +292,6 @@ class SegmentationPipeline:
             return
 
         with log_duration('Loading models and config'):
-            if roi_model_cfg := self._possibly_load_model_and_config(self._roi_config, self._roi_model, **self._roi_config_kwargs):
-                model, cfg = roi_model_cfg
-                self._model_entries.insert(0, (model, cfg, 'roi'))
-
             if main_model_cfg := self._possibly_load_model_and_config(self._main_config, self._main_model, **self._main_config_kwargs):
                 model, cfg = main_model_cfg
                 self._model_entries.append((model, cfg, 'main'))
@@ -301,13 +303,13 @@ class SegmentationPipeline:
                     self._model_entries.append((loaded_model, loaded_cfg, display_name))
 
         if not self._model_entries:
-            raise TypeError('VesselSegmentation initialized with neither main nor ROI model+config paths.')
+            raise TypeError('SegmentationPipeline was initialized without any model+config paths.')
 
-        # Because orientation is applied once for all segmentation algorithms we make sure they all expect the same orientation
+        # Because preprocessing is shared across all segmentation models, they must agree on orientation.
         orientations = {cfg.data.orientation for _, cfg, _ in self._model_entries}
 
         if len(orientations) > 1:
-            raise ValueError(f'Using HeadAndVesselSegmentation with ROI and main models that use different orientations: {orientations}.')
+            raise ValueError(f'Using multiple models with different orientations is unsupported when using shared preprocessing: {orientations}.')
 
         spacings = {cfg.data.spacing for _, cfg, _ in self._model_entries}
         if len(spacings) > 1:

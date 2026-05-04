@@ -134,14 +134,10 @@ class DataConfig(ConfigBase):
     orientation: str
     patch_size: Tuple[int, int, int]
     spacing: Optional[Tuple[float, float, float]]
-    patch_overlap: Optional[int]
     num_patches_per_label: Optional[Dict[str, int]]
     num_bg_patches: Optional[int]
     num_offline_augs: int
-    minimal_segmentation_percentage_in_patch: float
     min_voxel_count: int = 10
-    input_seg: bool
-    localization_experiment_name: Optional[str]
     sample_weights_fname: str = 'class-weights.json'
     sample_weight_source: Optional[str] = None
     sample_min_weight: float = 0.1
@@ -260,6 +256,8 @@ class Config(ConfigBase):
     def _validate_binary_mode(self):
         if self.train.binary_mode and len(self.data.segmentation_fnames) != 1:
             raise ValueError('train.binary_mode=True requires exactly one entry in data.segmentation_fnames.')
+        if not self.infer.use_sliding_window:
+            raise ValueError('infer.use_sliding_window=False is no longer supported after ROI/input-seg removal.')
         return self
 
 

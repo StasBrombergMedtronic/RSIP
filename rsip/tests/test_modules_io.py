@@ -16,7 +16,7 @@ def _import_io_components():
     try:
         module = importlib.import_module("rsip.src.modules.io")
         typings = importlib.import_module("rsip.src.modules.typings")
-        return module.ReadVolumes, module.WriteResults, typings.PipelineSample
+        return module.ReadVolumes, module.WriteResults, module.ConvertCtVolumeToSample, typings.PipelineSample, module
     except ModuleNotFoundError as exc:
         missing = exc.name or ""
         if not (
@@ -82,10 +82,10 @@ def _import_io_components():
 
     module = importlib.import_module("rsip.src.modules.io")
     typings = importlib.import_module("rsip.src.modules.typings")
-    return module.ReadVolumes, module.WriteResults, typings.PipelineSample
+    return module.ReadVolumes, module.WriteResults, module.ConvertCtVolumeToSample, typings.PipelineSample, module
 
 
-ReadVolumes, WriteResults, PipelineSample = _import_io_components()
+ReadVolumes, WriteResults, ConvertCtVolumeToSample, PipelineSample, io_module = _import_io_components()
 
 
 def test_read_volumes_and_write_results_roundtrip_nifti():
@@ -146,6 +146,23 @@ def test_read_volumes_and_write_results_roundtrip_nifti():
         assert AFFINE not in sample.volumes
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def test_convert_ct_volume_to_sample_uses_volume_converter(monkeypatch):
+    volume = torch.arange(8, dtype=torch.float32).reshape(1, 2, 2, 2)
+    affine = torch.eye(4)
+
+    monkeypatch.setattr(
+        io_module,
+        "convert_ctvolume_to_volume_and_affine",
+        lambda ctvolume: (volume, affine),
+    )
+
+    sample = ConvertCtVolumeToSample()(object())
+
+    assert isinstance(sample, PipelineSample)
+    assert torch.equal(sample.volumes[IMG], volume)
+    assert torch.equal(sample.affine, affine)
 
 
 if __name__ == "__main__":

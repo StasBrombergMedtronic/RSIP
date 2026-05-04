@@ -117,17 +117,6 @@
           ],
           "title": "Spacing"
         },
-        "patch_overlap": {
-          "anyOf": [
-            {
-              "type": "integer"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "title": "Patch Overlap"
-        },
         "num_patches_per_label": {
           "anyOf": [
             {
@@ -157,29 +146,10 @@
           "title": "Num Offline Augs",
           "type": "integer"
         },
-        "minimal_segmentation_percentage_in_patch": {
-          "title": "Minimal Segmentation Percentage In Patch",
-          "type": "number"
-        },
         "min_voxel_count": {
           "default": 10,
           "title": "Min Voxel Count",
           "type": "integer"
-        },
-        "input_seg": {
-          "title": "Input Seg",
-          "type": "boolean"
-        },
-        "localization_experiment_name": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "title": "Localization Experiment Name"
         },
         "sample_weights_fname": {
           "default": "class-weights.json",
@@ -209,13 +179,9 @@
         "orientation",
         "patch_size",
         "spacing",
-        "patch_overlap",
         "num_patches_per_label",
         "num_bg_patches",
-        "num_offline_augs",
-        "minimal_segmentation_percentage_in_patch",
-        "input_seg",
-        "localization_experiment_name"
+        "num_offline_augs"
       ],
       "title": "DataConfig",
       "type": "object"

@@ -98,27 +98,30 @@ class PleuraErrorMetric(Metric[PleuraErrorResult]):
                               for s in spacing[:3]) if spacing is not None else None
         sampling = spacing_tuple
 
-        if gt_distances is None:
-            gt_distances = distance_transform_edt(
-                1 - gt_bin, sampling=sampling)
-        if pred_distances is None:
-            pred_distances = distance_transform_edt(
-                1 - pred_bin, sampling=sampling)
+        false_negatives = gt_bin & ~pred_bin
+        false_positives = ~gt_bin & pred_bin
 
-        false_negatives = (gt_bin == 1) & (pred_bin == 0)
-        false_positives = (gt_bin == 0) & (pred_bin == 1)
+        fn_distances = np.empty(0, dtype=np.float64)
+        if np.any(false_negatives):
+            if pred_distances is None:
+                pred_distances = distance_transform_edt(
+                    ~pred_bin, sampling=sampling)
+            fn_distances = pred_distances[false_negatives]
 
-        fn_distances = pred_distances[false_negatives]
-        fp_distances = gt_distances[false_positives]
+        fp_distances = np.empty(0, dtype=np.float64)
+        if np.any(false_positives):
+            if gt_distances is None:
+                gt_distances = distance_transform_edt(
+                    ~gt_bin, sampling=sampling)
+            fp_distances = gt_distances[false_positives]
 
-        gt_positive = gt_bin == 1
-        tp = (pred_bin >= 1) & gt_positive
-        recall = float(tp.sum() / gt_positive.sum()
-                       ) if gt_positive.sum() > 0 else 1.0
+        tp_count = int(np.count_nonzero(pred_bin & gt_bin))
+        gt_positive_count = int(np.count_nonzero(gt_bin))
+        pred_positive_count = int(np.count_nonzero(pred_bin))
+        recall = float(tp_count / gt_positive_count) if gt_positive_count > 0 else 1.0
 
-        pred_positive = pred_bin == 1
-        precision = float(tp.sum() / pred_positive.sum()) if pred_positive.sum(
-        ) > 0 else (1.0 if gt_positive.sum() == 0 else 0.0)
+        precision = float(tp_count / pred_positive_count) if pred_positive_count > 0 else (
+            1.0 if gt_positive_count == 0 else 0.0)
 
         fn_median, fn_max = _distance_summary(fn_distances)
         fp_median, fp_max = _distance_summary(fp_distances)

@@ -12,7 +12,7 @@ import torch
 
 from rsip.src.data import PRED_SEG_INDICES, PRED_SEG_PROBS, FILENAME
 from rsip.src.utils.label_utils import get_label_index_from_fnames
-from rsip.src.utils.volumes.lesion_filtering import filter_lesion_mask
+from rsip.src.utils.volumes.lesion_filtering import LesionComponentMeasurement, keep_lesion_component
 from rsip.src.utils.volumes.mask_ops import spacing_from_affine, to_one_hot
 
 from .typings import PipelineSample
@@ -220,10 +220,7 @@ class SegmentationPostProcessor:
             Lesion connected components if split_lesions_to_ccs is True, else None.
         """
         filtered_lesions = _filter_ccs_by_overlap(self.one_hot[self.lesions_label], dilated_lung_mask)
-        filtered_lesions = cp.asarray(
-            filter_lesion_mask(cp.asnumpy(filtered_lesions), spacing=self.spacing),
-            dtype=cp.uint8,
-        )
+        filtered_lesions = _filter_lesion_components(filtered_lesions, spacing=self.spacing)
         self.processed_one_hot[self.lesions_label] = filtered_lesions
 
         if self.split_lesions_to_ccs:
@@ -511,6 +508,51 @@ def _filter_ccs_by_overlap(
     # Build mask of overlapping components using GPU isin.
     result = cp.isin(labeled, overlapping_labels)
     return result
+
+
+def _filter_lesion_components(
+        mask: cp.ndarray,
+        spacing: tuple[float, float, float] = (1.0, 1.0, 1.0),
+        connectivity: int = 1) -> cp.ndarray:
+    """Apply the shared lesion size rule without copying the full mask to NumPy.
+
+    CuPy does not expose ``find_objects``, so this helper keeps labeling on the
+    device and only materializes per-component bounding-box statistics on the
+    host. That avoids the full-volume CPU round-trip in the inference hot path.
+    """
+    structure = cndi.generate_binary_structure(3, connectivity)
+    labeled, num_features = cndi.label(mask.astype(bool), structure=structure)
+
+    if num_features == 0:
+        return cp.zeros_like(mask, dtype=bool)
+
+    spacing_np = np.asarray(spacing, dtype=np.float64)
+    voxel_volume_mm3 = float(np.prod(spacing_np))
+    keep_labels: list[int] = []
+
+    for label_id in range(1, int(num_features) + 1):
+        coords = cp.argwhere(labeled == label_id)
+        if coords.size == 0:
+            continue
+
+        mins = cp.min(coords, axis=0)
+        maxs = cp.max(coords, axis=0)
+        axis_lengths_mm = cp.asnumpy(maxs - mins + 1).astype(np.float64, copy=False) * spacing_np
+        component = LesionComponentMeasurement(
+            label_id=label_id,
+            voxel_count=int(coords.shape[0]),
+            major_axis_mm=float(axis_lengths_mm.max()),
+            minor_axis_mm=float(axis_lengths_mm.min()),
+            volume_mm3=float(coords.shape[0]) * voxel_volume_mm3,
+        )
+        if keep_lesion_component(component):
+            keep_labels.append(label_id)
+
+    if not keep_labels:
+        return cp.zeros_like(mask, dtype=bool)
+
+    keep_labels_cp = cp.asarray(keep_labels, dtype=labeled.dtype)
+    return cp.isin(labeled, keep_labels_cp)
 
 
 def _dilate_lung_mask(

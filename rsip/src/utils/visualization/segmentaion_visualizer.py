@@ -28,6 +28,9 @@ def _safe_marching_cubes(volume: np.ndarray, level: float = 0.5, step_size: int 
     if not isinstance(volume, np.ndarray):
         volume = np.asarray(volume)
 
+    if volume.dtype == np.bool_:
+        volume = volume.astype(np.uint8, copy=False)
+
     # marching_cubes requires a volume with some variation
     if volume.size == 0 or np.all(volume <= level - 1e-12):
         return None
@@ -132,8 +135,8 @@ def make_segmentation_comparison_figure(gt: np.ndarray,
     # Ground truth and prediction meshes (skip when only errors are requested)
     if not include_only_errors:
         if representation == 'mesh':
-            gt_mc = _safe_marching_cubes(gt_mask.astype(
-                float), level=0.5, step_size=step_size)
+            gt_mc = _safe_marching_cubes(
+                gt_mask, level=0.5, step_size=step_size)
             if gt_mc is not None:
                 verts, faces = gt_mc
                 if spacing:
@@ -141,8 +144,8 @@ def make_segmentation_comparison_figure(gt: np.ndarray,
                 traces.append(create_mesh(
                     verts, faces, color='blue', name='Ground Truth', opacity=0.4))
 
-            pred_mc = _safe_marching_cubes(pred_mask.astype(
-                float), level=0.5, step_size=step_size)
+            pred_mc = _safe_marching_cubes(
+                pred_mask, level=0.5, step_size=step_size)
             if pred_mc is not None:
                 verts, faces = pred_mc
                 if spacing:
@@ -160,8 +163,8 @@ def make_segmentation_comparison_figure(gt: np.ndarray,
     # False positives (predicted but not in GT)
     fp_mask = np.logical_and(pred_mask, np.logical_not(gt_mask))
     if representation == 'mesh':
-        fp_mc = _safe_marching_cubes(fp_mask.astype(
-            float), level=0.5, step_size=max(1, step_size))
+        fp_mc = _safe_marching_cubes(
+            fp_mask, level=0.5, step_size=max(1, step_size))
         if fp_mc is not None:
             verts, faces = fp_mc
             if spacing:
@@ -176,8 +179,8 @@ def make_segmentation_comparison_figure(gt: np.ndarray,
     # False negatives (GT but not predicted)
     fn_mask = np.logical_and(gt_mask, np.logical_not(pred_mask))
     if representation == 'mesh':
-        fn_mc = _safe_marching_cubes(fn_mask.astype(
-            float), level=0.5, step_size=max(1, step_size))
+        fn_mc = _safe_marching_cubes(
+            fn_mask, level=0.5, step_size=max(1, step_size))
         if fn_mc is not None:
             verts, faces = fn_mc
             if spacing:
@@ -268,7 +271,7 @@ def make_vessel_segmentation_figure(gt_mask: np.ndarray,
         if mask.size == 0 or not mask.any():
             continue
         marching = _safe_marching_cubes(
-            mask.astype(float), level=level, step_size=step_size)
+            mask, level=level, step_size=step_size)
         if marching is None:
             continue
         verts, faces = marching

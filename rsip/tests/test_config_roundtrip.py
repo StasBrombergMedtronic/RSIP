@@ -85,13 +85,14 @@ def test_config_base_from_path_replace_and_nested_updates():
     assert list(config.data.segmentation_fnames) == ["vessels_seg.nii.gz"]
 
     replaced = config.replace(
-        infer={"use_sliding_window": False, "min_blob_size_mmc": 7.5, "background_down_weight_factor": 0.25, "perform_postprocessing_clearml_metrics": True},
+        infer={"use_sliding_window": True, "min_blob_size_mmc": 7.5, "background_down_weight_factor": 0.25, "perform_postprocessing_clearml_metrics": True},
         **{"net.net_kwargs.dropout": 0.3},
     )
 
     assert replaced is not config
     assert replaced.net.net_kwargs["dropout"] == 0.3
-    assert replaced.infer.use_sliding_window is False
+    assert replaced.infer.use_sliding_window is True
+    assert replaced.infer.min_blob_size_mmc == 7.5
     assert config.net.net_kwargs["dropout"] == 0.1
     assert config.infer.use_sliding_window is True
 

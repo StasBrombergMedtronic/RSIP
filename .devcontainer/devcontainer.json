@@ -8,6 +8,7 @@
                 "--user", "${localEnv:UID}:11028",
                 "--ipc", "host",  // This is needed for multi-worker dataloaders to not crash due to shared memory errors
                 "--network", "host",  // This is needed for DNS to work (in some docker versions)
+                "--pid", "host", // This is needed for the memory tracker to work correctly (otherwise, it only sees the memory of the subprocess it spawns, and not the whole container)
                 "--name", "${localWorkspaceFolderBasename}-devcontainer-${localEnv:USER}",
                 "--rm"],  // Remove container's filesystem after exit
     "containerEnv": {

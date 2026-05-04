@@ -10,6 +10,7 @@ from rsip.src.utils.volumes.lesion_filtering import (
     DEFAULT_MIN_MAJOR_AXIS_MM,
     DEFAULT_MIN_MINOR_AXIS_MM,
     DEFAULT_MINOR_AXIS_VOLUME_OVERRIDE_MM3,
+    LesionComponentMeasurement,
     keep_lesion_component,
     label_lesion_components,
 )
@@ -98,8 +99,8 @@ class LesionDetectionMetric(Metric[LesionDetectionResult]):
         gt_labeled, gt_components = label_lesion_components(gt_bin, spacing=spacing)
         pred_labeled, pred_components = label_lesion_components(pred_bin, spacing=spacing)
 
-        def filtered_components(labeled: np.ndarray, components) -> Dict[int, Dict[str, np.ndarray]]:
-            filtered: Dict[int, Dict[str, np.ndarray]] = {}
+        def filtered_components(components) -> Dict[int, LesionComponentMeasurement]:
+            filtered: Dict[int, LesionComponentMeasurement] = {}
             for component in components:
                 if not keep_lesion_component(
                         component,
@@ -107,30 +108,41 @@ class LesionDetectionMetric(Metric[LesionDetectionResult]):
                         min_minor_axis_mm=self.min_minor_axis_mm,
                         minor_axis_volume_override_mm3=self.minor_axis_volume_override_mm3):
                     continue
-                filtered[component.label_id] = {
-                    'mask': labeled == component.label_id,
-                    'major_axis_mm': component.major_axis_mm,
-                    'minor_axis_mm': component.minor_axis_mm,
-                    'volume_mm3': component.volume_mm3,
-                    'voxel_count': component.voxel_count,
-                }
+                filtered[component.label_id] = component
             return filtered
 
-        gt_filtered = filtered_components(gt_labeled, gt_components)
-        pred_filtered = filtered_components(pred_labeled, pred_components)
+        gt_filtered = filtered_components(gt_components)
+        pred_filtered = filtered_components(pred_components)
 
         candidates: List[Tuple[float, int, int]] = []
-        for gi, g in gt_filtered.items():
-            gmask = g['mask']
-            for pi, p in pred_filtered.items():
-                pmask = p['mask']
-                inter = np.logical_and(gmask, pmask).sum()
-                gsum = gmask.sum()
-                psum = pmask.sum()
-                dice = 0.0 if (gsum + psum) == 0 else 2.0 * \
-                    inter / float(gsum + psum)
-                if dice >= self.dice_threshold:
-                    candidates.append((float(dice), gi, pi))
+        if gt_filtered and pred_filtered:
+            overlap_mask = np.logical_and(gt_labeled > 0, pred_labeled > 0)
+            if np.any(overlap_mask):
+                overlap_gt = gt_labeled[overlap_mask]
+                overlap_pred = pred_labeled[overlap_mask]
+
+                keep_gt_labels = np.fromiter(
+                    gt_filtered.keys(), dtype=overlap_gt.dtype, count=len(gt_filtered))
+                keep_pred_labels = np.fromiter(
+                    pred_filtered.keys(), dtype=overlap_pred.dtype, count=len(pred_filtered))
+                keep_mask = np.isin(overlap_gt, keep_gt_labels) & np.isin(overlap_pred, keep_pred_labels)
+
+                if np.any(keep_mask):
+                    overlap_gt = overlap_gt[keep_mask].astype(np.int64, copy=False)
+                    overlap_pred = overlap_pred[keep_mask].astype(np.int64, copy=False)
+                    pred_stride = int(pred_labeled.max()) + 1
+                    pair_codes = overlap_gt * pred_stride + overlap_pred
+                    unique_codes, intersections = np.unique(pair_codes, return_counts=True)
+
+                    for pair_code, intersection in zip(unique_codes.tolist(), intersections.tolist()):
+                        gi = int(pair_code // pred_stride)
+                        pi = int(pair_code % pred_stride)
+                        gsum = gt_filtered[gi].voxel_count
+                        psum = pred_filtered[pi].voxel_count
+                        denominator = gsum + psum
+                        dice = 0.0 if denominator == 0 else 2.0 * float(intersection) / float(denominator)
+                        if dice >= self.dice_threshold:
+                            candidates.append((float(dice), gi, pi))
 
         candidates.sort(key=lambda x: x[0], reverse=True)
         matched_gt = set()

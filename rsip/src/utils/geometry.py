@@ -35,24 +35,6 @@ def world_to_image_size(size: Annotated[torch.Tensor, (..., 'd')], inv_affine: A
     return torch.abs(world_to_image_coordinates(size, inv_affine))
 
 
-def roi_centers(patch_size: tuple[int, int, int], overlap: tuple[int, int, int], img_shape: tuple[int, int, int], offset: tuple[int,int,int]=[0,0,0]) -> list[tuple[int, int, int]]:
-    if offset[0]>0:
-        print('adding offset')
-    img_shape = np.asarray(img_shape)
-    roi_size = np.asarray(patch_size) - overlap
-    #x_centers = np.arange(roi_size[0] // 2, img_shape[0] - patch_size[0] // 2 + 1, roi_size[0]) + offset[0]
-    #y_centers = np.arange(roi_size[1] // 2, img_shape[1] - patch_size[1] // 2 + 1, roi_size[1]) + offset[1]
-    #z_centers = np.arange(roi_size[2] // 2, img_shape[2] - patch_size[2] // 2 + 1, roi_size[2]) + offset[2]
-
-    x_centers = np.arange(img_shape[0] - patch_size[0] // 2, roi_size[0] // 2, -roi_size[0]) + offset[0]
-    y_centers = np.arange(img_shape[1] - patch_size[1] // 2, roi_size[1] // 2, -roi_size[1]) + offset[1]
-    z_centers = np.arange(img_shape[2] - patch_size[2] // 2, roi_size[2] // 2, -roi_size[2]) + offset[2]
-
-    grid_x, grid_y, grid_z = np.meshgrid(x_centers, y_centers, z_centers, indexing='ij')
-    roi_centers = np.vstack([grid_x.ravel(), grid_y.ravel(), grid_z.ravel()]).T
-    return [tuple(center) for center in roi_centers]
-
-
 def sample_points_on_segmentation(seg: torch.Tensor,
                                   num_points: Mapping[int, int],
                                   random_displacement:int|tuple=0,

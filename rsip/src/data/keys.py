@@ -1,6 +1,5 @@
 IMG = 'image'
 FILENAME = 'filename'
-INPUT_SEG_INDICES = 'input-seg-indices'
 TRUE_SEG_INDICES = 'true-seg-indices'
 FINE_STRUCTURE_MASK = 'fine-structure-mask'
 

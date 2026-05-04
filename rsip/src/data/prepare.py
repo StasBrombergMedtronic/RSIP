@@ -16,7 +16,7 @@ from monai.transforms import Compose, Orientationd, Spacingd, SpatialCropd, Inve
 from rsip.src.typings import TensorDict
 from rsip.src.utils.io import read_scans, write_nifties, read_nifti, write_nifti
 from rsip.src.utils.nrrd_io import merge_segment_masks, nrrd_affine_to_ras, parse_segment_definitions, read_nrrd
-from rsip.src.utils.geometry import sample_points_on_segmentation, roi_centers
+from rsip.src.utils.geometry import sample_points_on_segmentation
 from rsip.src.utils.label_utils import get_label_index_from_fnames
 from rsip.src.utils.volumes.label_filtering import filter_vessels_outside_pleura
 from rsip.src.utils.volumes.lesion_filtering import filter_lesion_mask
@@ -24,7 +24,7 @@ from rsip.src.utils.volumes.mask_ops import spacing_from_affine
 from rsip.src.utils.config_base import DynamicFunction
 from rsip.src.config import FineStructureMasksConfig
 
-from .keys import IMG, TRUE_SEG_INDICES, AFFINE, INPUT_SEG_INDICES, FINE_STRUCTURE_MASK
+from .keys import IMG, TRUE_SEG_INDICES, AFFINE, FINE_STRUCTURE_MASK
 from .patterns import AUG, CENTER
 
 
@@ -34,30 +34,30 @@ class Identityd(Identityd, InvertibleTransform):
         return dict(data)
 
 
-SEGS = [TRUE_SEG_INDICES, INPUT_SEG_INDICES, FINE_STRUCTURE_MASK]
+SEGS = [TRUE_SEG_INDICES, FINE_STRUCTURE_MASK]
 IMG_AND_SEGS = [IMG, *SEGS]
 _OVERLAP_SEG_NRRD_NAME = 'lesions_overlap.seg.nrrd'
 _OVERLAP_EXCLUDED_NAME_FRAGMENTS = ('maybe', 'not a nodule')
 
 
-def create_sample_w_all_input_segs(sample: Mapping[str, StrPath], true_seg_filenames: List[StrPath]) -> Mapping[str, StrPath]:
+def create_sample_w_all_true_segs(sample: Mapping[str, StrPath], true_seg_filenames: List[StrPath]) -> Mapping[str, StrPath]:
     """Return a copy of ``sample`` that includes each ground-truth segmentation keyed by filename.
 
     MONAI's transforms expect every tensor that should undergo the same spatial operations to reside in the
     same dictionary. During preparation we therefore duplicate every segmentation path so it can be read
     alongside the CT volume and later remapped to a single label volume.
     """
-    sample_w_all_input_segs = deepcopy(sample)
+    sample_w_all_true_segs = deepcopy(sample)
     for true_seg_fname in true_seg_filenames:
-        sample_w_all_input_segs[Path(true_seg_fname).name] = true_seg_fname
-    del sample_w_all_input_segs[TRUE_SEG_INDICES]
-    return sample_w_all_input_segs
+        sample_w_all_true_segs[Path(true_seg_fname).name] = true_seg_fname
+    del sample_w_all_true_segs[TRUE_SEG_INDICES]
+    return sample_w_all_true_segs
 
-def seg_fnames_to_seg_tensor(true_seg_filenames: List[StrPath], sample_w_all_input_segs: Mapping[str,Any]) -> torch.Tensor:
+def seg_fnames_to_seg_tensor(true_seg_filenames: List[StrPath], sample_w_all_true_segs: Mapping[str,Any]) -> torch.Tensor:
     """Convert the per-structure segmentation volumes into a single multi-class tensor."""
-    seg_tensor = torch.zeros_like(sample_w_all_input_segs[IMG], dtype=torch.int16)
+    seg_tensor = torch.zeros_like(sample_w_all_true_segs[IMG], dtype=torch.int16)
     for i,true_seg_fname in enumerate(true_seg_filenames):
-        seg_vol = sample_w_all_input_segs[Path(true_seg_fname).name]
+        seg_vol = sample_w_all_true_segs[Path(true_seg_fname).name]
         # Convert to int16 if uint16 to support comparison operations
         if seg_vol.dtype == torch.uint16:
             seg_vol = seg_vol.to(torch.int16)
@@ -202,6 +202,18 @@ def write_overlap_nrrd(target_path: Path, lesion_sources: List[Path]) -> None:
     ]
     mask = merge_segment_masks(segmentation, header, included_segments)
 
+    if _is_empty_overlap_placeholder(mask, header, included_segments):
+        logging.warning(
+            f'Overlap lesion NRRD {nrrd_path} contains only an empty placeholder segment. '
+            'Writing a reference-sized empty lesion mask instead.'
+        )
+        if _write_reference_sized_empty_mask(target_path, lesion_sources):
+            return
+        raise ValueError(
+            f'Overlap lesion mask in {nrrd_path} has no voxels and no reference NIfTI was found '
+            'to recover the case geometry.'
+        )
+
     affine = nrrd_affine_to_ras(header)
     if affine is None:
         raise ValueError(
@@ -220,6 +232,62 @@ def write_overlap_nrrd(target_path: Path, lesion_sources: List[Path]) -> None:
 def _segment_name_contains_any(name: str, fragments: Sequence[str]) -> bool:
     lower_name = name.lower()
     return any(fragment in lower_name for fragment in fragments)
+
+
+def _is_empty_overlap_placeholder(mask: Any, header: Mapping[str, Any], segments: Sequence[Any]) -> bool:
+    if tuple(getattr(mask, 'shape', ())) != (1, 1, 1) or bool(mask.any()):
+        return False
+
+    if not segments:
+        return True
+
+    return all(
+        str(getattr(segment, 'name', '')).strip().lower() == 'empty'
+        or _segment_extent_is_empty(header, str(getattr(segment, 'segment_key', '')))
+        for segment in segments
+    )
+
+
+def _segment_extent_is_empty(header: Mapping[str, Any], segment_key: str) -> bool:
+    raw_extent = header.get(f'{segment_key}_Extent')
+    if raw_extent is None:
+        return False
+
+    try:
+        extent_values = [int(value) for value in str(raw_extent).split()]
+    except ValueError:
+        return False
+
+    if len(extent_values) != 6:
+        return False
+
+    return any(end < start for start, end in zip(extent_values[::2], extent_values[1::2]))
+
+
+def _write_reference_sized_empty_mask(target_path: Path, lesion_sources: Sequence[Path]) -> bool:
+    seen_paths: set[Path] = set()
+    candidate_paths = [Path(path) for path in lesion_sources]
+    candidate_paths.extend(
+        path for path in sorted(target_path.parent.iterdir())
+        if path != target_path and path.is_file() and _is_nifti_file(path)
+    )
+    candidate_paths.append(target_path)
+
+    for candidate_path in candidate_paths:
+        if candidate_path in seen_paths or not candidate_path.exists() or not candidate_path.is_file() or not _is_nifti_file(candidate_path):
+            continue
+        seen_paths.add(candidate_path)
+
+        try:
+            reference_volume, reference_affine = read_nifti(candidate_path)
+        except Exception:
+            continue
+
+        empty_mask = torch.zeros_like(reference_volume, dtype=torch.int16)
+        write_nifti(target_path, empty_mask, reference_affine, dtype=torch.int16)
+        return True
+
+    return False
 
 
 def normalize_orientation(sample: TensorDict, orientation: str) -> Tuple[TensorDict, Callable[[torch.Tensor], torch.Tensor]]:
@@ -284,16 +352,13 @@ def prepare_case(sample: Mapping[str, StrPath],
                  min_voxel_count: int,
                  num_patches_per_label: Optional[Mapping[int, int]],
                  num_bg_patches: Optional[int],
-                 patch_overlap: Optional[int],
                  num_offline_augs: int,
-                 minimal_segmentation_percentage_in_patch: float,
                  fine_structure_masks: Optional[FineStructureMasksConfig] = None) -> None:
     """Prepare a single CT + segmentation sample into normalized, patchable tensors.
 
     The function reads every raw volume, applies spacing/orientation normalization, samples patch centers,
     and writes the resulting patches to disk.
     """
-    SLIDING_WINDOW = 'sliding-window'
     ON_SEGMENTATION = 'on-segmentation'
     ON_BG = 'on-bg'
 
@@ -304,26 +369,22 @@ def prepare_case(sample: Mapping[str, StrPath],
     ct_filename = sample[IMG]
     true_seg_filenames = sample[TRUE_SEG_INDICES]
     apply_lesions_rule(true_seg_filenames, segmentation_fnames, lesions_rule)
-    # sample_w_all_input_segs = deepcopy(sample)
-    # for true_seg_fname in true_seg_filenames:
-    #     sample_w_all_input_segs[Path(true_seg_fname).name] = true_seg_fname
-    # del sample_w_all_input_segs[TRUE_SEG_INDICES]
-    sample_w_all_input_segs = create_sample_w_all_input_segs(sample, true_seg_filenames)
+    sample_w_all_true_segs = create_sample_w_all_true_segs(sample, true_seg_filenames)
 
     try:
-        sample_w_all_input_segs: TensorDict = read_scans(sample_w_all_input_segs, affine_key=AFFINE)
+        sample_w_all_true_segs: TensorDict = read_scans(sample_w_all_true_segs, affine_key=AFFINE)
     except RuntimeError as e:
         logging.warning(f'Failed loading case due to: {e}')
         return
 
     #build TRUE_SEG_INDICES
-    #sample[TRUE_SEG_INDICES] = torch.zeros_like(sample_w_all_input_segs[IMG], dtype=torch.int16)
+    #sample[TRUE_SEG_INDICES] = torch.zeros_like(sample_w_all_true_segs[IMG], dtype=torch.int16)
     #for i,true_seg_fname in enumerate(true_seg_filenames):
-    #    sample[TRUE_SEG_INDICES][sample_w_all_input_segs[Path(true_seg_fname).name]>0] = (i+1)
-    sample[TRUE_SEG_INDICES] = seg_fnames_to_seg_tensor(true_seg_filenames, sample_w_all_input_segs)
+    #    sample[TRUE_SEG_INDICES][sample_w_all_true_segs[Path(true_seg_fname).name]>0] = (i+1)
+    sample[TRUE_SEG_INDICES] = seg_fnames_to_seg_tensor(true_seg_filenames, sample_w_all_true_segs)
     
-    sample[IMG] = sample_w_all_input_segs[IMG]
-    sample[AFFINE] = sample_w_all_input_segs[AFFINE]
+    sample[IMG] = sample_w_all_true_segs[IMG]
+    sample[AFFINE] = sample_w_all_true_segs[AFFINE]
 
     sample, _ = normalize_spacing(sample, spacing)
     sample, _ = normalize_orientation(sample, orientation)
@@ -353,13 +414,6 @@ def prepare_case(sample: Mapping[str, StrPath],
     # Create patch centers
     centers = []
 
-    if patch_overlap is not None:
-        shape = tuple(sample[IMG].shape[1:])
-        all_centers = roi_centers(patch_size, patch_overlap, shape)
-        centers.extend(zip(repeat(SLIDING_WINDOW), all_centers))
-        no_aaorta_centers = roi_centers(patch_size, patch_overlap*4, (torch.tensor(shape)*torch.tensor([1, 1, 0.9])).int(), offset=(0, 0, int(shape[2]*0.1)))
-        centers.extend(zip(repeat(SLIDING_WINDOW), no_aaorta_centers))
-
     if num_patches_per_label is not None:
         lbl_to_num_patches_mapping = {lbl_ind: num_patches_per_label[lbl_name] for lbl_ind, lbl_name in enumerate(segmentation_fnames)}
         random_displacement = tuple(  int(sz*0.5*0.9) for sz in patch_size  )
@@ -381,9 +435,6 @@ def prepare_case(sample: Mapping[str, StrPath],
 
         for kind, center in centers:
             patch_sample = _crop_full_scan(augmented_sample, center, patch_size)
-
-            if (kind == SLIDING_WINDOW) and (patch_sample[TRUE_SEG_INDICES].to(torch.float32).gt(0).to(torch.float32).mean() <= minimal_segmentation_percentage_in_patch):
-                continue
 
             # Form destination filenames and save patches as NIFTI
             attributes = {AUG: f'aug_{i}' if augment else 'no-aug', CENTER: '_'.join(map(str, center))}

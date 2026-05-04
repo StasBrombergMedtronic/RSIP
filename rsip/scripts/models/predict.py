@@ -35,9 +35,6 @@ def predict_many_by_experiment_name(gpu: int,
                                     background_down_weight_factor: Optional[float] = None) -> None:
     """"This function performs vessel segmentation on all CT image files matching the given image file pattern using the given experiment name(s).
 
-    Either one of or both `roi_experiment_name` and `main_experiment_name` may be provided
-    if the provided `main_experiment_name` has `data.localization_experiment_name` set in its configuration, it will be used as `roi_experiment_name`, unless `roi_experiment_name` was explicitly provided.
-
     Args:
         gpu: Index of GPU to be used for vessel segmentation.
         main_experiment_name: Optional name of the experiment in the ClearML experiment tracking system from which main model and configuration will be downloaded.
@@ -87,8 +84,6 @@ def predict_many_by_model_path(gpu: int,
                                save_probs: bool = False,
                                background_down_weight_factor: Optional[float] = None) -> None:
     """This function performs vessel segmentation on all CT image files matching the given image file pattern using the given model path(s).
-
-    Either one of or both ROI/main models may be provided. If using only one model, it can be provided as either ROI or main.
 
     Args:
         gpu: Index of GPU to be used for vessel segmentation.

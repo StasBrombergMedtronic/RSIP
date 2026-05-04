@@ -6,6 +6,7 @@ import csv
 import io
 import logging
 from rsip.src.utils.io import write_json
+from rsip.src.utils.case_lists import normalize_case_id as _normalize_case_id
 
 __all__ = [
     'parse_case_weight_csv',
@@ -70,7 +71,7 @@ def status_column_for_label(label_name: str) -> str:
     if 'airway' in name:
         return 'nas - aw'
     if 'lesion' in name:
-        return 'nas - nodules 1'
+        return 'nas - nodules 3'
     return 'nas - pleura'
 
 
@@ -88,8 +89,8 @@ def normalize_header(header: str) -> str:
 
 
 def normalize_case_id(case_id: str) -> str:
-    """Trim/normalize case IDs so they can be compared across folders and sheets."""
-    return (case_id or '').strip().lower()
+    """Backward-compatible re-export of the shared case-id normalizer."""
+    return _normalize_case_id(case_id)
 
 
 def default_case_weights(segmentation_fnames: List[str], fill_value: float) -> List[float]:

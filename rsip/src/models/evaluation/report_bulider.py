@@ -116,10 +116,10 @@ def _write_segmentation_figure(record: EvaluationRecord,
     pred_img = None
     if gt is None and gt_path is not None:
         gt_img = nib.load(str(gt_path))
-        gt = gt_img.get_fdata()
+        gt = np.asanyarray(gt_img.dataobj)
     if pred is None and pred_path is not None:
         pred_img = nib.load(str(pred_path))
-        pred = pred_img.get_fdata()
+        pred = np.asanyarray(pred_img.dataobj)
 
     if spacing is not None:
         spacing_tuple = tuple(float(s) for s in spacing[:3])
