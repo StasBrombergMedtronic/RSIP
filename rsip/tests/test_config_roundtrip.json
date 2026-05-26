@@ -32,6 +32,7 @@
                 ]
             ]
         ],
+        "pleura_edge_distance_map": false,
         "lesions_rule": [
             "rsip.src.data.prepare",
             "write_majority_consensus",

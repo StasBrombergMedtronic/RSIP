@@ -5,7 +5,8 @@ import pytest
 from rsip.scripts.models import prepare
 from rsip.scripts.models.prepare import _split_trainable_records
 from rsip.scripts.models.train import _validate_metrics_case_ids
-from rsip.src.data import AUG, CASE_ID, CENTER
+from rsip.src.data import AUG, CASE_ID, CENTER, FINE_STRUCTURE_MASK, IMG, PLEURA_EDGE_DISTANCE_MAP, SAMPLE_LABEL_WEIGHTS, SERIES, TRUE_SEG_INDICES
+from rsip.src.data.patterns import TRAIN_FINE_MASK_PATTERN, TRAIN_IMG_PATTERN, TRAIN_PLEURA_EDGE_DISTANCE_MAP_PATTERN, TRAIN_TRUE_SEG_PATTERN
 from rsip.src.data.module import SegmentationDataModule
 
 
@@ -38,3 +39,35 @@ def test_segmentation_datamodule_rejects_forbidden_cases_after_normalization(mon
 
     with pytest.raises(ValueError, match='CASE_001'):
         datamodule.setup('fit')
+
+
+def test_segmentation_datamodule_maps_optional_patch_artifacts(monkeypatch, tmp_path: Path):
+    src_patterns = (
+        TRAIN_IMG_PATTERN,
+        TRAIN_TRUE_SEG_PATTERN,
+        TRAIN_FINE_MASK_PATTERN,
+        TRAIN_PLEURA_EDGE_DISTANCE_MAP_PATTERN,
+    )
+    datamodule = SegmentationDataModule(tmp_path, {}, src_patterns, train_ratio=1.0)
+    monkeypatch.setattr(
+        datamodule._manager,
+        'discover_src_paths',
+        lambda: [
+            (
+                {SERIES: 'train', CASE_ID: 'case_001', AUG: 'no-aug', CENTER: '0_0_0'},
+                ['img.nii.gz', 'true.nii.gz', 'fine.nii.gz', 'edge.nii.gz'],
+            )
+        ],
+    )
+
+    datamodule.setup('fit')
+
+    assert datamodule._training_samples == [
+        {
+            IMG: 'img.nii.gz',
+            TRUE_SEG_INDICES: 'true.nii.gz',
+            FINE_STRUCTURE_MASK: 'fine.nii.gz',
+            PLEURA_EDGE_DISTANCE_MAP: 'edge.nii.gz',
+            SAMPLE_LABEL_WEIGHTS: 'case_001',
+        }
+    ]

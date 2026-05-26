@@ -126,9 +126,9 @@ if __name__ == '__main__':
     gpu_id = 0
 
     # Define model checkpoints/configs used for the main and optional auxiliary models.
-    model_root = Path('C:/Users/Arie/Desktop/mdt_lungs/mdt_lungs_src/rsip/models')
-    model_name = 'unet_clean_vessels_augs_lesions_ftl'
-    lesion_model_name = 'unet_luna_pt_lesions_augs_ftl'
+    model_root = Path('C:/Users/Arie/Desktop/mdt_lungs/t/models')
+    model_name = 'unet_augs_pleura_edge_loss0.3'
+    lesion_model_name = 'unet_lesions_augs_dice+focal'
     additional_models: List[AdditionalModelSpec] = [
         (
             model_root / f'{lesion_model_name}.ckpt',

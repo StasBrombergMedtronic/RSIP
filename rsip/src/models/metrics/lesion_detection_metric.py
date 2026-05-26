@@ -17,7 +17,7 @@ from rsip.src.utils.volumes.lesion_filtering import (
 
 from .metric_base import Metric, MetricResult
 
-LESION_CLASS_LABEL = 4
+LESION_CLASS_LABEL = 1
 
 TensorOrArray = Union[torch.Tensor, np.ndarray]
 
@@ -28,6 +28,13 @@ def _to_numpy(tensor: TensorOrArray) -> np.ndarray:
     if isinstance(tensor, np.ndarray):
         return tensor
     raise TypeError(f'Unsupported tensor type: {type(tensor)}')
+
+
+def _labels_overlapping_mask(labels: np.ndarray, mask: np.ndarray) -> set[int]:
+    overlapping = labels[np.logical_and(labels > 0, mask)]
+    if overlapping.size == 0:
+        return set()
+    return {int(label) for label in np.unique(overlapping).tolist()}
 
 
 @dataclass(frozen=True)
@@ -85,12 +92,22 @@ class LesionDetectionMetric(Metric[LesionDetectionResult]):
         gt: TensorOrArray,
         *,
         spacing: Optional[Sequence[float]] = None,
+        ignore_pred_mask: Optional[TensorOrArray] = None,
     ) -> LesionDetectionResult:
         gt_np = _to_numpy(gt)
         pred_np = _to_numpy(pred)
 
         gt_bin = gt_np.astype(np.uint8)
         pred_bin = (pred_np == LESION_CLASS_LABEL).astype(np.uint8)
+
+        ignore_mask_np: Optional[np.ndarray] = None
+        if ignore_pred_mask is not None:
+            ignore_mask_np = _to_numpy(ignore_pred_mask).astype(bool, copy=False)
+            if ignore_mask_np.shape != pred_bin.shape:
+                raise ValueError(
+                    'ignore_pred_mask must have the same shape as the predicted lesion mask. '
+                    f'Got {ignore_mask_np.shape} and {pred_bin.shape}.'
+                )
 
         if spacing is None:
             spacing = (1.0, 1.0, 1.0)
@@ -113,6 +130,21 @@ class LesionDetectionMetric(Metric[LesionDetectionResult]):
 
         gt_filtered = filtered_components(gt_components)
         pred_filtered = filtered_components(pred_components)
+
+        ignored_pred_labels = (
+            _labels_overlapping_mask(pred_labeled, ignore_mask_np)
+            if ignore_mask_np is not None else set()
+        )
+        if ignored_pred_labels:
+            pred_filtered = {
+                label_id: component for label_id, component in pred_filtered.items()
+                if label_id not in ignored_pred_labels
+            }
+
+        pred_total = sum(
+            1 for component in pred_components
+            if component.label_id not in ignored_pred_labels
+        )
 
         candidates: List[Tuple[float, int, int]] = []
         if gt_filtered and pred_filtered:
@@ -167,7 +199,7 @@ class LesionDetectionMetric(Metric[LesionDetectionResult]):
             metric_name=self.name,
             gt_lesions_total=int(len(gt_components)),
             gt_lesions_evaluated=int(len(gt_filtered)),
-            pred_lesions_total=int(len(pred_components)),
+            pred_lesions_total=int(pred_total),
             pred_lesions_evaluated=int(len(pred_filtered)),
             tp=int(tp),
             fn=int(fn),

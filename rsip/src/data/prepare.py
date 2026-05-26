@@ -24,7 +24,7 @@ from rsip.src.utils.volumes.mask_ops import spacing_from_affine
 from rsip.src.utils.config_base import DynamicFunction
 from rsip.src.config import FineStructureMasksConfig
 
-from .keys import IMG, TRUE_SEG_INDICES, AFFINE, FINE_STRUCTURE_MASK
+from .keys import IMG, TRUE_SEG_INDICES, AFFINE, FINE_STRUCTURE_MASK, PLEURA_EDGE_DISTANCE_MAP
 from .patterns import AUG, CENTER
 
 
@@ -34,8 +34,11 @@ class Identityd(Identityd, InvertibleTransform):
         return dict(data)
 
 
-SEGS = [TRUE_SEG_INDICES, FINE_STRUCTURE_MASK]
+DISCRETE_SEGS = [TRUE_SEG_INDICES, FINE_STRUCTURE_MASK]
+CONTINUOUS_SEGS = [PLEURA_EDGE_DISTANCE_MAP]
+SEGS = [*DISCRETE_SEGS, *CONTINUOUS_SEGS]
 IMG_AND_SEGS = [IMG, *SEGS]
+IMG_AND_SEGS_SPACING_MODES = ['bilinear', 'nearest', 'nearest', 'bilinear']
 _OVERLAP_SEG_NRRD_NAME = 'lesions_overlap.seg.nrrd'
 _OVERLAP_EXCLUDED_NAME_FRAGMENTS = ('maybe', 'not a nodule')
 
@@ -307,7 +310,7 @@ def normalize_spacing(sample: TensorDict, spacing: Optional[Tuple[float, float, 
     sample = _volumes_and_affine_to_metatensors(sample, affine_key=AFFINE)
 
     if spacing:
-        transform = Spacingd(IMG_AND_SEGS, spacing, mode=['bilinear', 'nearest', 'nearest'], allow_missing_keys=True)
+        transform = Spacingd(IMG_AND_SEGS, spacing, mode=IMG_AND_SEGS_SPACING_MODES, allow_missing_keys=True)
     else:
         transform = Identityd(IMG_AND_SEGS, allow_missing_keys=True)
 
@@ -353,7 +356,8 @@ def prepare_case(sample: Mapping[str, StrPath],
                  num_patches_per_label: Optional[Mapping[int, int]],
                  num_bg_patches: Optional[int],
                  num_offline_augs: int,
-                 fine_structure_masks: Optional[FineStructureMasksConfig] = None) -> None:
+                 fine_structure_masks: Optional[FineStructureMasksConfig] = None,
+                 pleura_edge_distance_map: bool = False) -> None:
     """Prepare a single CT + segmentation sample into normalized, patchable tensors.
 
     The function reads every raw volume, applies spacing/orientation normalization, samples patch centers,
@@ -402,6 +406,9 @@ def prepare_case(sample: Mapping[str, StrPath],
 
         # Always save the mask file (even if empty) so DataManager can discover the sample
         sample[FINE_STRUCTURE_MASK] = fine_mask_labels
+
+    if pleura_edge_distance_map:
+        sample[PLEURA_EDGE_DISTANCE_MAP] = compute_pleura_edge_distance_map(sample[TRUE_SEG_INDICES])
 
     # TODO remove this after label mapper has been created
     if sample[TRUE_SEG_INDICES].float().max().item() > 10.0:
@@ -452,6 +459,30 @@ def _crop_full_scan(sample: TensorDict, center: Tuple[int, int, int], patch_size
     sample = _metatensors_to_volumes_and_affine(sample, affine_key=AFFINE)
 
     return sample
+
+
+def compute_pleura_edge_distance_map(true_seg: torch.Tensor, pleura_label: int = 1) -> torch.Tensor:
+    """Compute full-scan pleura interior distance from the curved GT edge.
+
+    The map stores zero outside the pleura and on pleura boundary voxels. Interior
+    pleura voxels increase by voxel distance from the nearest non-pleura voxel.
+    """
+    from scipy.ndimage import distance_transform_edt
+    import numpy as np
+
+    squeeze_channel = true_seg.dim() == 4 and true_seg.shape[0] == 1
+    seg = true_seg.squeeze(0) if squeeze_channel else true_seg
+    pleura_mask = (seg == pleura_label).detach().cpu().numpy().astype(np.bool_)
+
+    if pleura_mask.any():
+        dist_inside = distance_transform_edt(pleura_mask).astype(np.float32)
+        edge_dist = np.clip(dist_inside - 1.0, a_min=0.0, a_max=None)
+        edge_dist[~pleura_mask] = 0.0
+    else:
+        edge_dist = np.zeros_like(pleura_mask, dtype=np.float32)
+
+    result = torch.from_numpy(edge_dist).to(device=true_seg.device, dtype=torch.float32)
+    return result.unsqueeze(0) if squeeze_channel else result
 
 
 def compute_fine_structure_mask(true_seg: torch.Tensor,
@@ -556,5 +587,3 @@ def _volumes_and_affine_to_metatensors(sample: TensorDict, affine_key: str) -> D
         result[key] = metatensor
 
     return result
-
-

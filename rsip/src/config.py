@@ -130,6 +130,7 @@ class FineStructureMasksConfig(ConfigBase):
 class DataConfig(ConfigBase):
     segmentation_fnames: Tuple[str,...]
     fine_structure_masks: Optional[FineStructureMasksConfig] = None
+    pleura_edge_distance_map: bool = False
     lesions_rule: Optional[DynamicFunction[[Path, List[Path]], None]] = None
     orientation: str
     patch_size: Tuple[int, int, int]
@@ -258,6 +259,12 @@ class Config(ConfigBase):
             raise ValueError('train.binary_mode=True requires exactly one entry in data.segmentation_fnames.')
         if not self.infer.use_sliding_window:
             raise ValueError('infer.use_sliding_window=False is no longer supported after ROI/input-seg removal.')
+        uses_edge_loss = any(
+            loss.__class__.__name__ == 'EdgeWeightedFNLoss'
+            for _, (_, loss, _) in self.train.losses
+        )
+        if uses_edge_loss and not self.data.pleura_edge_distance_map:
+            raise ValueError('EdgeWeightedFNLoss requires data.pleura_edge_distance_map=True. Regenerate prepared data after enabling it.')
         return self
 
 

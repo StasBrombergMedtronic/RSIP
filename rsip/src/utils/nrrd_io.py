@@ -58,6 +58,32 @@ def parse_segment_definitions(header: dict[str, Any]) -> list[NrrdSegment]:
     return segments
 
 
+def filter_segments_by_name(
+    segments: Sequence[NrrdSegment],
+    *,
+    included_name_fragments: Sequence[str] = (),
+    excluded_name_fragments: Sequence[str] = (),
+) -> list[NrrdSegment]:
+    """Filter segments by case-insensitive name fragments."""
+    filtered = list(segments)
+
+    if included_name_fragments:
+        normalized_included = tuple(fragment.lower() for fragment in included_name_fragments)
+        filtered = [
+            segment for segment in filtered
+            if any(fragment in segment.name.lower() for fragment in normalized_included)
+        ]
+
+    if excluded_name_fragments:
+        normalized_excluded = tuple(fragment.lower() for fragment in excluded_name_fragments)
+        filtered = [
+            segment for segment in filtered
+            if not any(fragment in segment.name.lower() for fragment in normalized_excluded)
+        ]
+
+    return filtered
+
+
 def extract_segment_mask(
     segmentation: np.ndarray,
     header: dict[str, Any],
@@ -123,6 +149,7 @@ def merge_segment_masks(
 def load_segmentation_nrrd_mask(
     path: Path,
     *,
+    included_name_fragments: Sequence[str] = (),
     excluded_name_fragments: Sequence[str] = (),
     target_axcodes: tuple[str, str, str] | None = ("I", "A", "L"),
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -130,15 +157,16 @@ def load_segmentation_nrrd_mask(
     segmentation, header = read_nrrd(path)
     segments = parse_segment_definitions(header)
 
-    if excluded_name_fragments:
-        normalized_fragments = tuple(fragment.lower() for fragment in excluded_name_fragments)
-        segments = [
-            segment for segment in segments
-            if not any(fragment in segment.name.lower() for fragment in normalized_fragments)
-        ]
+    filtered_segments = filter_segments_by_name(
+        segments,
+        included_name_fragments=included_name_fragments,
+        excluded_name_fragments=excluded_name_fragments,
+    )
 
-    if segments:
-        mask = merge_segment_masks(segmentation, header, segments)
+    if included_name_fragments and not filtered_segments:
+        mask = merge_segment_masks(segmentation, header, ())
+    elif segments:
+        mask = merge_segment_masks(segmentation, header, filtered_segments)
     else:
         mask = collapse_segmentation_to_mask(segmentation, header)
 

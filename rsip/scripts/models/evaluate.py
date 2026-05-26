@@ -11,6 +11,7 @@ import numpy as np
 
 from useful_types import StrPath
 from rsip.src.utils.io import load_nifti_np
+from rsip.src.utils.nrrd_io import load_segmentation_nrrd_mask
 
 from clearml import Task
 
@@ -28,6 +29,8 @@ from rsip.src.utils.loggers import set_logger
 
 app = typer.Typer(no_args_is_help=True)
 VESSEL_CLASS_LABEL = 2  # background=0, lung=1, vessels=2 for default configs
+OVERLAP_SEG_NRRD_NAME = 'lesions_overlap.seg.nrrd'
+MAYBE_SEGMENT_NAME_FRAGMENTS = ('maybe',)
 
 
 def _pathify_many(paths: Sequence[StrPath]) -> List[Path]:
@@ -42,6 +45,44 @@ def _pathify_nested(paths_by_case: Sequence[Sequence[StrPath]], index: int) -> L
 
 def _paths_by_case(paths: Sequence[Path]) -> Dict[str, Path]:
     return {path.parent.name: path for path in paths}
+
+
+def _load_maybe_lesion_ignore_mask(
+    lesion_gt_path: Optional[StrPath],
+    *,
+    expected_shape: Optional[Tuple[int, ...]] = None,
+) -> Optional[np.ndarray]:
+    if lesion_gt_path is None:
+        return None
+
+    overlap_nrrd_path = Path(lesion_gt_path).parent / OVERLAP_SEG_NRRD_NAME
+    if not overlap_nrrd_path.exists():
+        return None
+
+    try:
+        maybe_mask, _ = load_segmentation_nrrd_mask(
+            overlap_nrrd_path,
+            included_name_fragments=MAYBE_SEGMENT_NAME_FRAGMENTS,
+        )
+    except Exception as exc:
+        warn(
+            f'Skipping maybe-lesion exclusion for {lesion_gt_path}: '
+            f'failed to load {overlap_nrrd_path}: {exc}'
+        )
+        return None
+
+    maybe_mask = maybe_mask.astype(bool, copy=False)
+    if not np.any(maybe_mask):
+        return None
+
+    if expected_shape is not None and maybe_mask.shape != expected_shape:
+        warn(
+            f'Skipping maybe-lesion exclusion for {lesion_gt_path}: '
+            f'overlap mask shape {maybe_mask.shape} does not match lesion GT shape {expected_shape}.'
+        )
+        return None
+
+    return maybe_mask
 
 
 def evaluate_using_data_and_predict_paths(pleura_paths: List[StrPath],
@@ -211,10 +252,15 @@ def evaluate_single_gt_pred_pair(pleura_gt_path: Optional[StrPath],
 
     lesion_metric = None
     if process_lesions and lesion_gt_path is not None:
+        maybe_lesion_ignore_mask = _load_maybe_lesion_ignore_mask(
+            lesion_gt_path,
+            expected_shape=lesion_gt_data.shape if lesion_gt_data is not None else None,
+        )
         lesion_metric = LesionDetectionMetric().evaluate(
             pred=pred_data,
             gt=lesion_gt_data,
             spacing=spacing,
+            ignore_pred_mask=maybe_lesion_ignore_mask,
         )
 
     vessel_metric = None

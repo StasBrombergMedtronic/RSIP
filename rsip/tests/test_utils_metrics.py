@@ -1,9 +1,13 @@
+from pathlib import Path
+
 import numpy as np
 import pytest
 import torch
 
+from rsip.scripts.models import evaluate as evaluate_script
 from rsip.src.models.metrics import LesionDetectionMetric
 from rsip.src.models.metrics.lesion_detection_metric import LESION_CLASS_LABEL
+from rsip.src.utils import nrrd_io
 from rsip.src.utils.pytorch.metrics import (
     REDUCTION_NONE,
     compute_dice,
@@ -86,3 +90,101 @@ def test_lesion_detection_metric_uses_shared_eligibility_filter():
     assert result.tp == 1
     assert result.fn == 0
     assert result.fp == 0
+
+
+def test_lesion_detection_metric_excludes_predicted_components_overlapping_ignore_mask():
+    gt = np.zeros((24, 24, 24), dtype=np.uint8)
+    pred = np.zeros_like(gt)
+    pred[4:10, 4:10, 4:10] = LESION_CLASS_LABEL
+
+    ignore_mask = np.zeros_like(gt, dtype=bool)
+    ignore_mask[6:8, 6:8, 6:8] = True
+
+    result = LesionDetectionMetric().evaluate(
+        pred,
+        gt,
+        spacing=(1.0, 1.0, 1.0),
+        ignore_pred_mask=ignore_mask,
+    )
+
+    assert result.pred_lesions_total == 0
+    assert result.pred_lesions_evaluated == 0
+    assert result.tp == 0
+    assert result.fn == 0
+    assert result.fp == 0
+    assert result.false_detections == 0
+
+
+def test_evaluate_single_gt_pred_pair_forwards_maybe_overlap_mask(monkeypatch, tmp_path):
+    case_dir = tmp_path / 'case_001'
+    case_dir.mkdir()
+    lesion_gt_path = case_dir / 'lesions_seg.nii.gz'
+    pred_path = case_dir / 'pred.nii.gz'
+    overlap_path = case_dir / evaluate_script.OVERLAP_SEG_NRRD_NAME
+    lesion_gt_path.touch()
+    pred_path.touch()
+    overlap_path.touch()
+
+    lesion_gt = np.zeros((12, 12, 12), dtype=np.uint8)
+    pred = np.zeros_like(lesion_gt)
+    maybe_mask = np.zeros_like(lesion_gt, dtype=np.uint8)
+    maybe_mask[4:8, 4:8, 4:8] = 1
+
+    def fake_load_nifti_np(path, IAL_orientation=True):
+        if Path(path) == lesion_gt_path:
+            return lesion_gt, None, None
+        if Path(path) == pred_path:
+            return pred, None, None
+        raise AssertionError(f'unexpected NIfTI load: {path}')
+
+    captured: dict[str, np.ndarray | tuple[float, float, float] | None] = {}
+
+    class DummyMetric:
+        def evaluate(self, pred, gt, *, spacing=None, ignore_pred_mask=None):
+            captured['spacing'] = spacing
+            captured['ignore_pred_mask'] = ignore_pred_mask
+            return 'metric-result'
+
+    monkeypatch.setattr(evaluate_script, 'load_nifti_np', fake_load_nifti_np)
+    monkeypatch.setattr(
+        evaluate_script,
+        'load_segmentation_nrrd_mask',
+        lambda path, **kwargs: (maybe_mask, np.eye(4, dtype=np.float64)),
+    )
+    monkeypatch.setattr(evaluate_script, 'LesionDetectionMetric', DummyMetric)
+
+    result = evaluate_script.evaluate_single_gt_pred_pair(
+        pleura_gt_path=None,
+        lesion_gt_path=lesion_gt_path,
+        vessels_graph_gt_paths=[],
+        vessels_graph_pred_paths=[],
+        vessel_seg_gt_path=None,
+        airway_gt_path=None,
+        pred_path=pred_path,
+        process_pleura=False,
+        process_lesions=True,
+        process_vessels=False,
+    )
+
+    assert result.lesion_metric == 'metric-result'
+    assert captured['spacing'] is None
+    assert isinstance(captured['ignore_pred_mask'], np.ndarray)
+    assert np.array_equal(captured['ignore_pred_mask'], maybe_mask.astype(bool))
+
+
+def test_load_segmentation_nrrd_mask_returns_empty_mask_when_included_segments_missing(monkeypatch, tmp_path):
+    nrrd_path = tmp_path / 'lesions_overlap.seg.nrrd'
+    nrrd_path.touch()
+    segmentation = np.ones((5, 6, 7), dtype=np.uint8)
+
+    monkeypatch.setattr(nrrd_io, 'read_nrrd', lambda path: (segmentation, {}))
+    monkeypatch.setattr(nrrd_io, 'nrrd_affine_to_ras', lambda header: np.eye(4, dtype=np.float64))
+
+    mask, _ = nrrd_io.load_segmentation_nrrd_mask(
+        nrrd_path,
+        included_name_fragments=('maybe',),
+        target_axcodes=None,
+    )
+
+    assert mask.shape == segmentation.shape
+    assert not np.any(mask)

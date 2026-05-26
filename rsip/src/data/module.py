@@ -16,8 +16,8 @@ from rsip.src.utils.data_manager import DataManager
 from rsip.src.utils.io import read_scans
 from rsip.src.utils.case_lists import normalize_case_id
 
-from .patterns import CASE_ID, AUG, SERIES, TRAIN_FINE_MASK_PATTERN
-from .keys import IMG, TRUE_SEG_INDICES, AFFINE, SAMPLE_LABEL_WEIGHTS, FINE_STRUCTURE_MASK
+from .patterns import CASE_ID, AUG, SERIES, TRAIN_FINE_MASK_PATTERN, TRAIN_PLEURA_EDGE_DISTANCE_MAP_PATTERN
+from .keys import IMG, TRUE_SEG_INDICES, AFFINE, SAMPLE_LABEL_WEIGHTS, FINE_STRUCTURE_MASK, PLEURA_EDGE_DISTANCE_MAP
 
 
 class SegmentationDataModule(LightningDataModule):
@@ -82,6 +82,8 @@ class SegmentationDataModule(LightningDataModule):
                         continue
                     if pattern == TRAIN_FINE_MASK_PATTERN:
                         sample[FINE_STRUCTURE_MASK] = opt_file
+                    elif pattern == TRAIN_PLEURA_EDGE_DISTANCE_MAP_PATTERN:
+                        sample[PLEURA_EDGE_DISTANCE_MAP] = opt_file
                         
                 sample[SAMPLE_LABEL_WEIGHTS] = attributes[CASE_ID]
 
@@ -175,4 +177,3 @@ class SegmentationDataModule(LightningDataModule):
             return None
 
         return self._case_weight_mapping.get(normalize_case_id(case_id))
-

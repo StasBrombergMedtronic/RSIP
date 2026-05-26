@@ -1,6 +1,7 @@
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from typing import Iterable, Tuple, Optional, Dict, Any, List
+import warnings
 
 import torch
 from monai.losses import TverskyLoss as MonaiTverskyLoss
@@ -268,6 +269,118 @@ class MaskedDiceLoss(BatchAwareLoss):
                 dice = (2.0 * intersection + self._smooth) / (pred_sum + target_sum + self._smooth)
                 loss_output[b, channel, 0, 0, 0] = 1.0 - dice
         
+        return loss_output
+
+
+class EdgeWeightedFNLoss(BatchAwareLoss):
+    """False-negative loss weighted by a prepared pleura edge distance map."""
+
+    def __init__(self,
+                 target_channels: Optional[List[int]] = None,
+                 sigma: float = 3.0,
+                 edge_weight: float = 3.0,
+                 focal_gamma: float = 0.0,
+                 softmax: bool = False,
+                 epsilon: float = 1e-6):
+        """
+        Args:
+            target_channels: Channel indices to supervise. Defaults to pleura/lung channel 1.
+                Channels outside the prediction range are warned and ignored.
+            sigma: Exponential falloff, in voxels, from the prepared ground-truth edge distance.
+            edge_weight: Extra multiplicative weight at the ground-truth edge.
+            focal_gamma: Optional focal exponent on false negatives. Set 0 to disable.
+            softmax: If True, apply softmax to predictions before the loss.
+            epsilon: Clamp value for numerical stability in log.
+        """
+        super().__init__()
+
+        if sigma <= 0:
+            raise ValueError(f'sigma must be positive, got {sigma}')
+        if edge_weight < 0:
+            raise ValueError(f'edge_weight must be non-negative, got {edge_weight}')
+        if focal_gamma < 0:
+            raise ValueError(f'focal_gamma must be non-negative, got {focal_gamma}')
+        if epsilon <= 0:
+            raise ValueError(f'epsilon must be positive, got {epsilon}')
+
+        self._target_channels = target_channels if target_channels is not None else [1]
+        self._sigma = float(sigma)
+        self._edge_weight = float(edge_weight)
+        self._focal_gamma = float(focal_gamma)
+        self._softmax = softmax
+        self._epsilon = float(epsilon)
+
+    def _edge_weights(self, target: torch.Tensor, distance_map: torch.Tensor) -> torch.Tensor:
+        """Return positive-only weights that decay with prepared distance from the GT edge."""
+        distance_map = distance_map.to(device=target.device, dtype=target.dtype)
+        distance_map = distance_map.clamp_min(0.0)
+        return target * (1.0 + self._edge_weight * torch.exp(-distance_map / self._sigma))
+
+    def forward(self,
+                y_pred: torch.Tensor,
+                y_true: torch.Tensor,
+                batch: Optional[Dict[str, Any]] = None) -> torch.Tensor:
+        """
+        Args:
+            y_pred: Predictions or logits [B, C, H, W, D].
+            y_true: One-hot ground truth [B, C, H, W, D].
+            batch: Batch dict containing PLEURA_EDGE_DISTANCE_MAP, shaped [B, 1, H, W, D].
+
+        Returns:
+            Per-channel loss [B, C, 1, 1, 1] for WeightedLossWrapper compatibility.
+        """
+        from rsip.src.data import PLEURA_EDGE_DISTANCE_MAP
+
+        if y_pred.shape != y_true.shape:
+            raise ValueError(f'y_pred and y_true must have the same shape, got {tuple(y_pred.shape)} and {tuple(y_true.shape)}')
+        if batch is None or PLEURA_EDGE_DISTANCE_MAP not in batch:
+            raise ValueError(f'EdgeWeightedFNLoss requires {PLEURA_EDGE_DISTANCE_MAP} in the batch.')
+
+        if self._softmax:
+            y_pred = torch.nn.functional.softmax(y_pred, dim=1)
+
+        batch_size = y_pred.shape[0]
+        num_channels = y_pred.shape[1]
+        loss_output = torch.zeros(batch_size, num_channels, 1, 1, 1, device=y_pred.device, dtype=y_pred.dtype)
+        distance_map = batch[PLEURA_EDGE_DISTANCE_MAP]
+        if distance_map.dim() == 4:
+            distance_map = distance_map.unsqueeze(1)
+        if distance_map.shape[0] != batch_size or distance_map.shape[1] != 1 or distance_map.shape[-3:] != y_pred.shape[-3:]:
+            raise ValueError(
+                'PLEURA_EDGE_DISTANCE_MAP must be shaped [B, 1, H, W, D] and match predictions, '
+                f'got {tuple(distance_map.shape)} for prediction shape {tuple(y_pred.shape)}'
+            )
+
+        for channel in self._target_channels:
+            if channel < 0 or channel >= num_channels:
+                warnings.warn(
+                    'EdgeWeightedFNLoss target channel '
+                    f'{channel} is outside prediction channels [0, {num_channels - 1}] and will be ignored.',
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                continue
+
+            pred = y_pred[:, channel:channel + 1].clamp(min=self._epsilon, max=1.0)
+            target = y_true[:, channel:channel + 1]
+            weights = self._edge_weights(target, distance_map)
+            denom = weights.sum(dim=(2, 3, 4))
+            valid = denom > 0
+
+            if not valid.any():
+                continue
+
+            voxel_loss = -torch.log(pred)
+            if self._focal_gamma > 0:
+                voxel_loss = voxel_loss * torch.pow((1.0 - pred).clamp(min=0.0), self._focal_gamma)
+
+            per_sample_loss = (weights * voxel_loss).sum(dim=(2, 3, 4)) / denom.clamp_min(1.0)
+            loss_output[:, channel, 0, 0, 0] = torch.where(
+                valid,
+                per_sample_loss,
+                torch.zeros_like(per_sample_loss),
+            ).squeeze(1)
+
         return loss_output
     
     

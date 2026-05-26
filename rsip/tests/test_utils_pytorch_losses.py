@@ -1,7 +1,9 @@
+import pytest
 import torch
 from monai.losses import TverskyLoss
 
-from rsip.src.utils.pytorch.losses import FocalTverskyLoss
+from rsip.src.data.keys import PLEURA_EDGE_DISTANCE_MAP
+from rsip.src.utils.pytorch.losses import EdgeWeightedFNLoss, FocalTverskyLoss, WeightedLossWrapper
 
 
 def test_focal_tversky_loss_uses_monai_softmax_activation():
@@ -28,3 +30,98 @@ def test_focal_tversky_loss_uses_monai_sigmoid_activation():
     result = loss(logits, y_true)
 
     assert torch.allclose(result, expected, atol=1e-6)
+
+
+def _make_pleura_cube_target() -> torch.Tensor:
+    y_true = torch.zeros(1, 2, 7, 7, 7)
+    y_true[:, 0] = 1.0
+    y_true[:, 1, 1:6, 1:6, 1:6] = 1.0
+    y_true[:, 0, 1:6, 1:6, 1:6] = 0.0
+    return y_true
+
+
+def _make_pleura_edge_distance_batch() -> dict[str, torch.Tensor]:
+    edge_dist = torch.zeros(1, 1, 7, 7, 7)
+    edge_dist[:, :, 2:5, 2:5, 2:5] = 1.0
+    edge_dist[:, :, 3, 3, 3] = 2.0
+    return {PLEURA_EDGE_DISTANCE_MAP: edge_dist}
+
+
+def test_edge_weighted_fn_loss_empty_target_returns_finite_zero():
+    y_pred = torch.full((1, 2, 4, 4, 4), 0.5)
+    y_true = torch.zeros_like(y_pred)
+    batch = {PLEURA_EDGE_DISTANCE_MAP: torch.zeros(1, 1, 4, 4, 4)}
+
+    loss = EdgeWeightedFNLoss(target_channels=[1])
+    result = loss(y_pred, y_true, batch=batch)
+
+    assert result.shape == (1, 2, 1, 1, 1)
+    assert torch.isfinite(result).all()
+    assert torch.count_nonzero(result) == 0
+
+
+def test_edge_weighted_fn_loss_warns_when_target_channel_is_not_predicted():
+    y_pred = torch.full((1, 1, 4, 4, 4), 0.5)
+    y_true = torch.zeros_like(y_pred)
+    batch = {PLEURA_EDGE_DISTANCE_MAP: torch.zeros(1, 1, 4, 4, 4)}
+
+    loss = EdgeWeightedFNLoss(target_channels=[1])
+    with pytest.warns(RuntimeWarning, match='outside prediction channels'):
+        result = loss(y_pred, y_true, batch=batch)
+
+    assert result.shape == (1, 1, 1, 1, 1)
+    assert torch.count_nonzero(result) == 0
+
+
+def test_edge_weighted_fn_loss_penalizes_boundary_fn_more_than_interior_fn():
+    y_true = _make_pleura_cube_target()
+    boundary_pred = torch.full_like(y_true, 0.99)
+    interior_pred = boundary_pred.clone()
+
+    boundary_pred[:, 1, 1, 3, 3] = 0.1
+    interior_pred[:, 1, 3, 3, 3] = 0.1
+
+    loss = EdgeWeightedFNLoss(target_channels=[1], sigma=1.0, edge_weight=5.0)
+    batch = _make_pleura_edge_distance_batch()
+    boundary_loss = loss(boundary_pred, y_true, batch=batch)[0, 1, 0, 0, 0]
+    interior_loss = loss(interior_pred, y_true, batch=batch)[0, 1, 0, 0, 0]
+
+    assert boundary_loss > interior_loss
+
+
+def test_edge_weighted_fn_loss_is_compatible_with_weighted_loss_wrapper():
+    y_true = _make_pleura_cube_target()
+    y_pred = torch.full_like(y_true, 0.9)
+    loss = EdgeWeightedFNLoss(target_channels=[1])
+    wrapper = WeightedLossWrapper([([0.0, 0.1], loss)])
+    wrapper.set_batch(_make_pleura_edge_distance_batch())
+
+    result = wrapper(y_pred, y_true)
+
+    assert result.dim() == 0
+    assert torch.isfinite(result)
+
+
+def test_edge_weighted_fn_loss_softmax_accepts_logits():
+    y_true = _make_pleura_cube_target()
+    logits = torch.zeros_like(y_true)
+
+    loss = EdgeWeightedFNLoss(target_channels=[1], softmax=True)
+    result = loss(logits, y_true, batch=_make_pleura_edge_distance_batch())
+
+    assert result.shape == (1, 2, 1, 1, 1)
+    assert torch.isfinite(result).all()
+    assert result[0, 1, 0, 0, 0] > 0
+
+
+def test_edge_weighted_fn_loss_requires_precomputed_distance_map():
+    y_true = _make_pleura_cube_target()
+    y_pred = torch.full_like(y_true, 0.9)
+    loss = EdgeWeightedFNLoss(target_channels=[1])
+
+    try:
+        loss(y_pred, y_true)
+    except ValueError as exc:
+        assert PLEURA_EDGE_DISTANCE_MAP in str(exc)
+    else:
+        raise AssertionError('Expected missing distance map to raise ValueError.')

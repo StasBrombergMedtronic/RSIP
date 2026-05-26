@@ -15,7 +15,7 @@ from rsip.src.utils.case_lists import normalize_case_id, read_case_ids_csv, read
 from rsip.src.utils.io import load_pretrained_model_weights
 from rsip.src.config import Config
 from rsip.src.data import SegmentationDataModule, RAW_IMG_PATTERN, RAW_SEG_PATTERN_BASE, TRAIN_IMG_PATTERN, TRAIN_TRUE_SEG_PATTERN, CASE_ID, \
-    IMG, TRUE_SEG_INDICES, AFFINE, PRED_SEG_INDICES, PRED_SEG_PROBS, TRAIN_FINE_MASK_PATTERN
+    IMG, TRUE_SEG_INDICES, AFFINE, PRED_SEG_INDICES, PRED_SEG_PROBS, TRAIN_FINE_MASK_PATTERN, TRAIN_PLEURA_EDGE_DISTANCE_MAP_PATTERN
 from rsip.src.models import SegmentationModule, SegmentationCallback
 
 
@@ -49,7 +49,11 @@ def main(gpu: Annotated[int, Option(prompt=True, min=0)],
     metrics_case_ids = read_case_ids_txt(TEST_CASES_FOR_CLEARML_FILENAME)
     _validate_metrics_case_ids(metrics_case_ids, held_out_case_ids)
     has_fine_mask = cfg.data.fine_structure_masks is not None and cfg.data.fine_structure_masks.has_any_masks()
-    src_patterns = [TRAIN_IMG_PATTERN, TRAIN_TRUE_SEG_PATTERN] + has_fine_mask * [TRAIN_FINE_MASK_PATTERN]
+    src_patterns = [TRAIN_IMG_PATTERN, TRAIN_TRUE_SEG_PATTERN]
+    if has_fine_mask:
+        src_patterns.append(TRAIN_FINE_MASK_PATTERN)
+    if cfg.data.pleura_edge_distance_map:
+        src_patterns.append(TRAIN_PLEURA_EDGE_DISTANCE_MAP_PATTERN)
     full_scan_filenames = {}
 
     raw_seg_patterns = []

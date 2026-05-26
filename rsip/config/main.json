@@ -21,6 +21,7 @@
                 ]
             ]
         ],
+        "pleura_edge_distance_map": true,
         "lesions_rule": [
             "rsip.src.data.prepare",
             "write_overlap_nrrd",
@@ -34,10 +35,10 @@
         ],
         "spacing": null,
         "num_patches_per_label": {
-            "lung_tissue_seg.nii.gz": 0,
-            "vessels_seg.nii.gz": 0,
+            "lung_tissue_seg.nii.gz": 1,
+            "vessels_seg.nii.gz": 1,
             "AirwaysSegmentation.nii.gz": 1,
-            "lesions_seg.nii.gz": 7
+            "lesions_seg.nii.gz": 5
         },
         "num_bg_patches": 1,
         "num_offline_augs": 0,
@@ -58,8 +59,7 @@
                 512
             ],
             "res_block": true
-        },
-        "additional_input_channels": []
+        }
     },
     "train": {
         "max_num_train_cases": null,
@@ -182,6 +182,28 @@
                             3
                         ],
                         "softmax": true
+                    }
+                ]
+            ],
+            [
+                [
+                    0.0,
+                    0.3,
+                    0.0,
+                    0.0,
+                    0.0
+                ],
+                [
+                    "rsip.src.utils.pytorch.losses",
+                    "EdgeWeightedFNLoss",
+                    {
+                        "target_channels": [
+                            1
+                        ],
+                        "softmax": true,
+                        "sigma": 3.0,
+                        "edge_weight": 3.0,
+                        "focal_gamma": 0.0
                     }
                 ]
             ]

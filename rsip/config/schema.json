@@ -11,6 +11,7 @@
           "type": "string"
         },
         "builder_kwargs": {
+          "additionalProperties": true,
           "title": "Builder Kwargs",
           "type": "object"
         },
@@ -46,6 +47,11 @@
             }
           ],
           "default": null
+        },
+        "pleura_edge_distance_map": {
+          "default": false,
+          "title": "Pleura Edge Distance Map",
+          "type": "boolean"
         },
         "lesions_rule": {
           "anyOf": [
@@ -205,6 +211,7 @@
           "type": "string"
         },
         "mask_kwargs": {
+          "additionalProperties": true,
           "title": "Mask Kwargs",
           "type": "object"
         }
@@ -279,6 +286,7 @@
           "type": "string"
         },
         "net_kwargs": {
+          "additionalProperties": true,
           "title": "Net Kwargs",
           "type": "object"
         },

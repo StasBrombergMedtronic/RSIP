@@ -36,6 +36,36 @@ def _get_output_annotation_path(output_annotation_folder: Path, annotation_key: 
     return output_annotation_folder / ANNOTATION_FILENAMES[annotation_key]
 
 
+def _get_reference_annotation(loaded: dict[str, tuple[np.ndarray, np.ndarray]]) -> tuple[np.ndarray, np.ndarray]:
+    reference_key = next((key for key in ANNOTATION_FILENAMES if key != "lesions" and key in loaded), None)
+    if reference_key is None:
+        reference_key = next(iter(loaded))
+    return loaded[reference_key]
+
+
+def _normalize_empty_lesion_annotation(
+    loaded: dict[str, tuple[np.ndarray, np.ndarray]],
+    reference_shape: tuple[int, ...],
+    reference_affine: np.ndarray,
+) -> None:
+    lesions = loaded.get("lesions")
+    if lesions is None:
+        return
+
+    lesion_volume, lesion_affine = lesions
+    if lesion_volume.shape == reference_shape and np.allclose(lesion_affine, reference_affine):
+        return
+    if np.any(lesion_volume):
+        return
+
+    warnings.warn(
+        'Annotation "lesions" is empty but does not match the reference annotation grid. '
+        f'Treating it as an empty lesion mask with shape {reference_shape}.',
+        stacklevel=2,
+    )
+    loaded["lesions"] = (np.zeros(reference_shape, dtype=lesion_volume.dtype), reference_affine)
+
+
 def _load_medtronic_ctvolume(path: Path) -> tuple[np.ndarray, np.ndarray]:
     ctvolume = CTVolumeDataLoader().load(path, override_type=np.uint8)
     volume, affine_tensor = convert_ctvolume_to_volume_and_affine(ctvolume)
@@ -92,8 +122,9 @@ def annotation_folder_to_medtronic_outputs(
     if not loaded:
         raise FileNotFoundError(f"No supported annotation files found in {annotation_folder}.")
 
-    reference_shape = next(volume.shape for volume, _ in loaded.values())
-    reference_affine = next(affine for _, affine in loaded.values())
+    reference_volume, reference_affine = _get_reference_annotation(loaded)
+    reference_shape = reference_volume.shape
+    _normalize_empty_lesion_annotation(loaded, reference_shape, reference_affine)
 
     for name, (volume, affine) in loaded.items():
         if volume.shape != reference_shape:

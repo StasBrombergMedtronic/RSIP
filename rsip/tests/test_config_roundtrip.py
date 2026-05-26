@@ -325,6 +325,24 @@ def test_config_binary_mode_validation_error():
         Config(**payload)
 
 
+def test_edge_weighted_fn_loss_requires_prepared_distance_map():
+    payload = _load_payload()
+    payload["data"]["pleura_edge_distance_map"] = False
+    payload["train"]["losses"].append(
+        [
+            [0.0, 0.1, 0.0, 0.0],
+            [
+                "rsip.src.utils.pytorch.losses",
+                "EdgeWeightedFNLoss",
+                {"target_channels": [1], "softmax": True},
+            ],
+        ]
+    )
+
+    with pytest.raises(ValidationError, match="pleura_edge_distance_map=True"):
+        Config(**payload)
+
+
 if __name__ == "__main__":
     test_config_json_roundtrip()
     test_config_base_from_path_replace_and_nested_updates()

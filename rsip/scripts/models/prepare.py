@@ -17,7 +17,7 @@ from rsip.src.utils.sample_weights_utils import (default_case_weights,
                                            is_zero_weight_vector,
                                            parse_case_weight_csv,
                                            write_case_weight_mapping)
-from rsip.src.data import prepare_case, RAW_IMG_PATTERN, RAW_SEG_PATTERN_BASE, TRAIN_IMG_PATTERN, TRAIN_TRUE_SEG_PATTERN, AUG, CENTER, IMG, TRUE_SEG_INDICES, CASE_ID, TRAIN_FINE_MASK_PATTERN, FINE_STRUCTURE_MASK
+from rsip.src.data import prepare_case, RAW_IMG_PATTERN, RAW_SEG_PATTERN_BASE, TRAIN_IMG_PATTERN, TRAIN_TRUE_SEG_PATTERN, AUG, CENTER, IMG, TRUE_SEG_INDICES, CASE_ID, TRAIN_FINE_MASK_PATTERN, FINE_STRUCTURE_MASK, TRAIN_PLEURA_EDGE_DISTANCE_MAP_PATTERN, PLEURA_EDGE_DISTANCE_MAP
 
 
 def main(src_data_directory: Annotated[str, Option(prompt=True)] = '/NAS/Medical/Lungs/Medtronic/lung_seg/data_nii',
@@ -34,9 +34,14 @@ def main(src_data_directory: Annotated[str, Option(prompt=True)] = '/NAS/Medical
         raw_seg_patterns.append(RAW_SEG_PATTERN_BASE + seg_filename)
 
     manager.add_src(src_data_directory, [RAW_IMG_PATTERN,] + raw_seg_patterns)
-    manager.set_dst(dst_data_directory,
-                    [TRAIN_IMG_PATTERN, TRAIN_TRUE_SEG_PATTERN, TRAIN_FINE_MASK_PATTERN],
-                    cfg.data.model_dump())
+    has_fine_mask = cfg.data.fine_structure_masks is not None and cfg.data.fine_structure_masks.has_any_masks()
+    has_pleura_edge_map = cfg.data.pleura_edge_distance_map
+    dst_patterns = [TRAIN_IMG_PATTERN, TRAIN_TRUE_SEG_PATTERN]
+    if has_fine_mask:
+        dst_patterns.append(TRAIN_FINE_MASK_PATTERN)
+    if has_pleura_edge_map:
+        dst_patterns.append(TRAIN_PLEURA_EDGE_DISTANCE_MAP_PATTERN)
+    manager.set_dst(dst_data_directory, dst_patterns, cfg.data.model_dump())
     [actual_dst_directory, *_] = manager.dst_directories
     actual_dst_directory = Path(actual_dst_directory)
 
@@ -84,7 +89,7 @@ def main(src_data_directory: Annotated[str, Option(prompt=True)] = '/NAS/Medical
         src_img_filename =src_filenames[0]
         #(src_img_filename, src_lung_tissue_seg_filename, src_vessels_seg_filename, src_lesions_seg_filename)
         src_seg_filenames = src_filenames[1:]
-        dst_img_patch_template, dst_true_seg_patch_template, dst_fine_mask_patch_template = manager.form_dst_paths(attrs, skip=[AUG, CENTER])
+        dst_paths = manager.form_dst_paths(attrs, skip=[AUG, CENTER])
 
 
         case_id = attrs[CASE_ID]
@@ -100,10 +105,15 @@ def main(src_data_directory: Annotated[str, Option(prompt=True)] = '/NAS/Medical
             continue
         sample = {IMG: src_img_filename, TRUE_SEG_INDICES: src_seg_filenames}
 
-        dst_template = {IMG: dst_img_patch_template, TRUE_SEG_INDICES: dst_true_seg_patch_template}
+        dst_template = {IMG: dst_paths[0], TRUE_SEG_INDICES: dst_paths[1]}
+        next_dst_index = 2
 
-        if cfg.data.fine_structure_masks is not None and cfg.data.fine_structure_masks.has_any_masks():
-            dst_template[FINE_STRUCTURE_MASK] = dst_fine_mask_patch_template
+        if has_fine_mask:
+            dst_template[FINE_STRUCTURE_MASK] = dst_paths[next_dst_index]
+            next_dst_index += 1
+
+        if has_pleura_edge_map:
+            dst_template[PLEURA_EDGE_DISTANCE_MAP] = dst_paths[next_dst_index]
 
         samples.append(sample)
         dst_templates.append(dst_template)
