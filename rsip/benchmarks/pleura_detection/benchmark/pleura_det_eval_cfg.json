@@ -1,0 +1,7 @@
+{
+    "max_gap_vox": 300.0,
+    "horizontal_buffer_vox": 8.0,
+    "mediastinum_zone_clean": true,
+    "adaptive_mad_multiplier": 3.0,
+    "enable_mediastinum_filtering": true
+}

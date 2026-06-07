@@ -1,0 +1,5 @@
+{
+    "gt_vessel_label_offset": 1, 
+    "pred_vessel_label_offset": 1,
+    "filter_by_gt_pleura": false
+}

@@ -1,0 +1,9 @@
+{
+    "gt_lesion_label_offset": 3,
+    "pred_lesion_label_offset": 3,
+    "pred_lesion_label_max": 127,
+    "dice_threshold": 0.5,
+    "filter_by_nrrd_masks": true,
+    "nrrd_root": "\\\\10.246.45.42\\RnD_Data\\RnD_Confirmed_to_use_sources\\RSIP\\Development\\Tunning_Ready",
+    "nrrd_relative": "Lesions/lesions_overlap.seg.nrrd"
+}
