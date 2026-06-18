@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 
 from rsip.scripts.models import prepare
-from rsip.scripts.models.prepare import _split_trainable_records
+from rsip.scripts.models.prepare import _filter_records_by_included_datasets, _split_trainable_records
 from rsip.scripts.models.train import _validate_metrics_case_ids
 from rsip.src.data import AUG, CASE_ID, CENTER, FINE_STRUCTURE_MASK, IMG, PLEURA_EDGE_DISTANCE_MAP, SAMPLE_LABEL_WEIGHTS, SERIES, TRUE_SEG_INDICES
 from rsip.src.data.patterns import TRAIN_FINE_MASK_PATTERN, TRAIN_IMG_PATTERN, TRAIN_PLEURA_EDGE_DISTANCE_MAP_PATTERN, TRAIN_TRUE_SEG_PATTERN
@@ -20,6 +20,22 @@ def test_split_trainable_records_excludes_held_out_cases_by_normalized_case_id()
 
     assert filtered_records == [({CASE_ID: 'case_002'}, ['case_002/CT.nii.gz'])]
     assert excluded_case_ids == {'CASE_001'}
+
+
+def test_filter_records_by_included_datasets_keeps_configured_root_folders():
+    records = [
+        ({SERIES: 'Medtronic4-21AUG2025', CASE_ID: 'case_001'}, ['case_001/CT.nii.gz']),
+        ({SERIES: 'Medtronic5-02SEP2025', CASE_ID: 'case_002'}, ['case_002/CT.nii.gz']),
+        ({SERIES: 'Medtronic6-12SEP2025/nested', CASE_ID: 'case_003'}, ['case_003/CT.nii.gz']),
+    ]
+
+    filtered_records, excluded_dataset_names = _filter_records_by_included_datasets(
+        records,
+        ('Medtronic4-21AUG2025', 'Medtronic6-12SEP2025'),
+    )
+
+    assert filtered_records == [records[0], records[2]]
+    assert excluded_dataset_names == {'Medtronic5-02SEP2025'}
 
 
 def test_validate_metrics_case_ids_requires_clearml_cases_to_be_held_out():

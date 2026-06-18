@@ -1,52 +1,33 @@
 {
     "data": {
-        "segmentation_fnames": [
-            "lung_tissue_seg.nii.gz",
-            "vessels_seg.nii.gz",
-            "AirwaysSegmentation.nii.gz",
-            "lesions_seg.nii.gz"
-        ],
-        "fine_structure_masks": [
-            [
-                [
-                    "vessels_seg.nii.gz",
-                    "AirwaysSegmentation.nii.gz"
-                ],
-                [
-                    "rsip.src.data.mask_functions",
-                    "keep_all_but_large_structures",
-                    {
-                        "radius": 2
-                    }
-                ]
-            ]
-        ],
-        "pleura_edge_distance_map": true,
-        "lesions_rule": [
-            "rsip.src.data.prepare",
-            "write_overlap_nrrd",
-            {}
-        ],
-        "orientation": "RAS",
-        "patch_size": [
-            160,
-            160,
-            160
-        ],
-        "spacing": null,
-        "num_patches_per_label": {
-            "lung_tissue_seg.nii.gz": 1,
-            "vessels_seg.nii.gz": 1,
-            "AirwaysSegmentation.nii.gz": 1,
-            "lesions_seg.nii.gz": 5
-        },
-        "num_bg_patches": 1,
-        "num_offline_augs": 0,
-        "min_voxel_count": 10,
-        "sample_weights_fname": "class-weights.json",
-        "sample_weight_source": "https://docs.google.com/spreadsheets/d/1uMETQHz_OgwqW7COGJ6F9YTEtpojmAuXiYm4y99FMWk/export?format=csv&gid=0",
-        "sample_min_weight": 0.0
+    "segmentation_fnames": [
+        "lesions_seg.nii.gz"
+    ],
+    "include_datasets_for_training": [],
+    "fine_structure_masks": null,
+    "pleura_edge_distance_map": false,
+    "lesions_rule": [
+        "rsip.src.data.prepare",
+        "write_overlap_nrrd",
+        {}
+    ],
+    "orientation": "RAS",
+    "patch_size": [
+        160,
+        160,
+        160
+    ],
+    "spacing": null,
+    "num_patches_per_label": {
+        "lesions_seg.nii.gz": 8
     },
+    "num_bg_patches": 1,
+    "num_offline_augs": 0,
+    "min_voxel_count": 10,
+    "sample_weights_fname": "class-weights.json",
+    "sample_weight_source": "https://docs.google.com/spreadsheets/d/1uMETQHz_OgwqW7COGJ6F9YTEtpojmAuXiYm4y99FMWk/export?format=csv&gid=0",
+    "sample_min_weight": 0.0
+},
     "net": {
         "net_type": "DynUNet",
         "net_kwargs": {
@@ -59,7 +40,8 @@
                 512
             ],
             "res_block": true
-        }
+        },
+        "additional_input_channels": []
     },
     "train": {
         "max_num_train_cases": null,
@@ -96,7 +78,7 @@
                 [
                     "rsip.src.data.augmentations",
                     "rand_gaussian_noise",
-                    {}
+                    {"std": 0.01}
                 ]
             ],
             [
@@ -132,9 +114,6 @@
             [
                 [
                     1.0,
-                    1.0,
-                    1.0,
-                    1.0,
                     1.0
                 ],
                 [
@@ -150,9 +129,6 @@
             [
                 [
                     0.0,
-                    1.0,
-                    1.0,
-                    1.0,
                     1.0
                 ],
                 [
@@ -164,56 +140,14 @@
                         "reduction": "none"
                     }
                 ]
-            ],
-            [
-                [
-                    0.0,
-                    0.0,
-                    0.3,
-                    0.3,
-                    0.0
-                ],
-                [
-                    "rsip.src.utils.pytorch.losses",
-                    "MaskedDiceLoss",
-                    {
-                        "target_channels": [
-                            2,
-                            3
-                        ],
-                        "softmax": true
-                    }
-                ]
-            ],
-            [
-                [
-                    0.0,
-                    0.3,
-                    0.0,
-                    0.0,
-                    0.0
-                ],
-                [
-                    "rsip.src.utils.pytorch.losses",
-                    "EdgeWeightedFNLoss",
-                    {
-                        "target_channels": [
-                            1
-                        ],
-                        "softmax": true,
-                        "sigma": 3.0,
-                        "edge_weight": 3.0,
-                        "focal_gamma": 0.0
-                    }
-                ]
             ]
         ],
-        "smooth_gt_masks": false
+        "smooth_gt_masks": false,
+        "binary_mode": false
     },
     "infer": {
-        "use_sliding_window": true,
         "min_blob_size_mmc": null,
-        "background_down_weight_factor": 2.0,
+        "background_down_weight_factor": 5.0,
         "perform_postprocessing_clearml_metrics": true
     }
 }

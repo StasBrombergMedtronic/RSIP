@@ -384,9 +384,6 @@ class VolumeTreeCreator:
                 if min_val == center_val:
                     stuck = True
                     break
-                if min_offset == (0, 0, 0):
-                    stuck = True
-                    break
                 prev = current.copy()
                 current[0] += min_offset[0]
                 current[1] += min_offset[1]
@@ -506,8 +503,12 @@ class VolumeTreeCreator:
             resliced_scan_mm = cv2.resize(resliced_scan_np, None, fx=ortho1_len, fy=ortho2_len,
                                           interpolation=cv2.INTER_NEAREST)
 
-            (new_y_slice, new_x_slice), new_r_slice, thr_img = circle_fit_on_slice(
+            circle_fit = circle_fit_on_slice(
                 resliced_scan_mm, reslices_seg_mm, dark_circles=self.slice_centering_intensity == SliceCenteringIntensity.DARK)
+            if circle_fit[0] is None or circle_fit[1] is None:
+                return coord, r
+
+            (new_y_slice, new_x_slice), new_r_slice, thr_img = circle_fit
             thr_img = (thr_img > 0.5).astype('uint8')
             dice = 2*np.sum(reslices_seg_mm*thr_img) / \
                 (np.sum(thr_img)+np.sum(reslices_seg_mm))
@@ -545,11 +546,6 @@ class VolumeTreeCreator:
             circularity_score_value = 1.0
 
             # print(circularity_score_value)
-
-            if circularity_score_value < 0.8:
-                new_y = reslices_seg.shape[1] // 2
-                new_x = reslices_seg.shape[0] // 2
-                new_r = r
 
         # fix coord and radius due to sampling of resliced image
         if new_x is not None and new_r is not None:

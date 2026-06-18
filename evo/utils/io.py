@@ -1,9 +1,9 @@
 import os
 import re
 import sys
+import git
 import gzip
 import json
-import nrrd
 import shutil
 import inspect
 import numpy as np
@@ -98,6 +98,17 @@ def init_obj_from_args(class_type: Type, args: Dict) -> Tuple[Type, Dict]: # TOD
     return obj, cfg
 
 
+def get_git_hash() -> str:
+    cur_dir = os.getcwd()
+    os.chdir(os.path.dirname(__file__))
+
+    repo = git.Repo(search_parent_directories=True)
+    sha = repo.head.object.hexsha
+
+    os.chdir(cur_dir)
+    return sha
+
+
 def get_date_time_str() -> str:
     dt_now = datetime.now()
     return dt_now.strftime("%Y_%m_%d_%H_%M_%S")
@@ -186,25 +197,6 @@ def convert_to_serializable(obj: object) -> object:
 def load_nifti_data(nifti_file_path: str) -> np.ndarray:
     regions_seg = nib.load(nifti_file_path).get_fdata().astype(np.uint8)
     return regions_seg
-
-
-def load_nrrd_data(nrrd_file_path: str) -> tuple:
-    data, header = nrrd.read(nrrd_file_path)
-    return data, header
-
-
-def load_vtk_volume(vtk_file_path: str) -> np.ndarray:
-    with open(vtk_file_path, 'rb') as f:
-        dims = None
-        while True:
-            line = f.readline()
-            if line.startswith(b'DIMENSIONS'):
-                parts = line.split()
-                dims = (int(parts[3]), int(parts[2]), int(parts[1]))  # Z, Y, X
-            if b'LOOKUP_TABLE' in line:
-                break
-        data = np.frombuffer(f.read(), dtype=np.uint8).reshape(dims)
-    return data
 
 
 def save_run_cfg(args_dict: Dict, output_path: str):

@@ -4,6 +4,7 @@ from tqdm import tqdm
 from typing import Dict, List
 
 from evo.common.voxel_set import VoxelSet
+from evo.constants import GT_SEG_FILENAME, PRED_SEG_FILENAME
 from evo.lesion_detection.benchmark.lesion_det_eval import LesionDetEval
 from evo.utils.io import write_table_to_txt_tsv_csv, create_dir, copy_file
 from evo.lesion_detection.benchmark.lesion_det_eval import LesionPairMetrics
@@ -62,5 +63,5 @@ if __name__ == '__main__':
     args = get_benchmark_args(CFG_ARG_NAME)
     setup_benchmark(args, CFG_ARG_NAME,
                     benchmark_name='Lesion Detection Benchmark Evaluation',
-                    gt_seg_filename='ctvol_new', pred_seg_filename='seg',
+                    gt_seg_filename=GT_SEG_FILENAME, pred_seg_filename=PRED_SEG_FILENAME,
                     params_cls=LesionDetEvalParams, run_evaluation_fn=run_evaluation)

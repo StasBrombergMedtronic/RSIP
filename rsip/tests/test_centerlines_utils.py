@@ -91,6 +91,28 @@ def test_circularity_score_area_raises_due_to_missing_cv2_maxen():
         circularity_score_area(mask)
 
 
+def test_circularity_score_area_empty_and_monkeypatched_circle_fit(monkeypatch):
+    mask = np.zeros((9, 9), dtype=np.uint8)
+    mask[3:6, 3:6] = 1
+    monkeypatch.setattr(
+        "rsip.src.centerlines.utils.cv2.maxen",
+        lambda points: ((2.0, 2.0), 2.0),
+        raising=False,
+    )
+
+    assert circularity_score_area(mask) >= 0.0
+
+    monkeypatch.setattr("rsip.src.centerlines.utils.measure.find_contours", lambda *args, **kwargs: [])
+    assert circularity_score_area(mask) == 0.0
+
+
+def test_circularity_score_area_returns_zero_when_center_component_is_missing():
+    mask = np.zeros((9, 9), dtype=np.uint8)
+    mask[1:3, 1:3] = 1
+
+    assert circularity_score_area(mask) == 0.0
+
+
 def test_circularity_score_returns_high_value_for_central_disk():
     import cv2
 
@@ -180,6 +202,24 @@ def test_reslice_plane_returns_expected_cpu_slice():
     assert np.allclose(result, expected)
 
 
+def test_reslice_plane_handles_gpu_detection_failure(monkeypatch):
+    monkeypatch.setattr(
+        "rsip.src.centerlines.utils.cp.cuda.runtime.getDeviceCount",
+        lambda: (_ for _ in ()).throw(RuntimeError("no runtime")),
+    )
+    volume = np.arange(27, dtype=np.float32).reshape(3, 3, 3)
+
+    result = reslice_plane(
+        volume=volume,
+        center=np.array([1.0, 1.0, 1.0]),
+        x_vec=np.array([0.0, 0.0, 1.0]),
+        y_vec=np.array([0.0, 1.0, 0.0]),
+        slice_size=(1, 1),
+    )
+
+    assert result.shape == (1, 1)
+
+
 def test_reslice_plane_returns_cupy_output_for_cupy_input_and_tuple_spacing():
     volume = cp.asarray(np.arange(27, dtype=np.float32).reshape(3, 3, 3))
 
@@ -221,6 +261,20 @@ def test_find_circle_in_image_detects_simple_circle():
     assert int(x) == pytest.approx(32, abs=2)
     assert int(y) == pytest.approx(32, abs=2)
     assert int(r) == pytest.approx(10, abs=2)
+
+
+def test_find_circle_in_image_returns_none_for_nonblank_without_circle():
+    image = np.zeros((32, 32), dtype=np.uint8)
+    image[5:10, 5:20] = 255
+
+    assert find_circle_in_image(
+        image,
+        min_dist=5,
+        param1=100,
+        param2=80,
+        min_radius=8,
+        max_radius=10,
+    ) == (None, None, None)
 
 
 def test_fill_small_holes_multilabel_fills_binary_hole_with_neighboring_label():

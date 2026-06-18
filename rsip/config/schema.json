@@ -11,7 +11,6 @@
           "type": "string"
         },
         "builder_kwargs": {
-          "additionalProperties": true,
           "title": "Builder Kwargs",
           "type": "object"
         },
@@ -35,6 +34,14 @@
             "type": "string"
           },
           "title": "Segmentation Fnames",
+          "type": "array"
+        },
+        "include_datasets_for_training": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Include Datasets For Training",
           "type": "array"
         },
         "fine_structure_masks": {
@@ -211,7 +218,6 @@
           "type": "string"
         },
         "mask_kwargs": {
-          "additionalProperties": true,
           "title": "Mask Kwargs",
           "type": "object"
         }
@@ -239,11 +245,8 @@
       "type": "object"
     },
     "InferenceConfig": {
+      "description": "Inference options for the always-on sliding-window prediction path.",
       "properties": {
-        "use_sliding_window": {
-          "title": "Use Sliding Window",
-          "type": "boolean"
-        },
         "min_blob_size_mmc": {
           "anyOf": [
             {
@@ -267,9 +270,6 @@
           "type": "boolean"
         }
       },
-      "required": [
-        "use_sliding_window"
-      ],
       "title": "InferenceConfig",
       "type": "object"
     },
@@ -286,7 +286,6 @@
           "type": "string"
         },
         "net_kwargs": {
-          "additionalProperties": true,
           "title": "Net Kwargs",
           "type": "object"
         },

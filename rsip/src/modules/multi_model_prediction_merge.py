@@ -4,7 +4,7 @@ from typing import List, Optional, Tuple
 
 import torch
 
-from rsip.src.data import AFFINE, IMG, PRED_SEG_INDICES, PRED_SEG_PROBS
+from rsip.src.data import AFFINE, IMG, PRED_SEG_INDICES
 from rsip.src.typings import TensorDict
 
 from .postprocessing import extract_processed_lung_mask
@@ -64,7 +64,6 @@ class LungBboxPlanner:
     def derive_from_main(
         self,
         main_indices: torch.Tensor,
-        main_probs: torch.Tensor,
         main_segmentation_fnames: List[str],
         preprocessed_sample: TensorDict,
         *,
@@ -76,8 +75,7 @@ class LungBboxPlanner:
         main_sample = PipelineSample(
             volumes={
                 IMG: preprocessed_sample[IMG],
-                PRED_SEG_INDICES: main_indices.clone(),
-                PRED_SEG_PROBS: main_probs.clone(),
+                PRED_SEG_INDICES: main_indices,
             },
             affine=preprocessed_sample[AFFINE],
         )

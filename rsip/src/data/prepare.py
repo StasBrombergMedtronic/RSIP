@@ -40,7 +40,7 @@ SEGS = [*DISCRETE_SEGS, *CONTINUOUS_SEGS]
 IMG_AND_SEGS = [IMG, *SEGS]
 IMG_AND_SEGS_SPACING_MODES = ['bilinear', 'nearest', 'nearest', 'bilinear']
 _OVERLAP_SEG_NRRD_NAME = 'lesions_overlap.seg.nrrd'
-_OVERLAP_EXCLUDED_NAME_FRAGMENTS = ('maybe', 'not a nodule')
+_OVERLAP_EXCLUDED_NAME_FRAGMENTS = ('maybe', "not a nodule", "not nodule","nor a nodule","not  a nodule")
 
 
 def create_sample_w_all_true_segs(sample: Mapping[str, StrPath], true_seg_filenames: List[StrPath]) -> Mapping[str, StrPath]:
@@ -233,7 +233,7 @@ def write_overlap_nrrd(target_path: Path, lesion_sources: List[Path]) -> None:
 
 
 def _segment_name_contains_any(name: str, fragments: Sequence[str]) -> bool:
-    lower_name = name.lower()
+    lower_name =  " ".join(name.lower().split())
     return any(fragment in lower_name for fragment in fragments)
 
 

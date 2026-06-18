@@ -18,19 +18,16 @@ def predict_on_preprocessed_sample(module: torch.nn.Module,
                                    *,
                                    device: str,
                                    patch_size: Tuple[int, int, int],
-                                   use_sliding_window: bool,
                                    min_blob_size_mmc: Optional[float],
                                    background_down_weight_factor: float,
                                    binary_mode: bool = False) -> Tuple[torch.Tensor, torch.Tensor]:
-    if not use_sliding_window:
-        raise ValueError('use_sliding_window=False is no longer supported after ROI/input-seg removal.')
-
     infer_keys = [IMG]
 
     with log_duration('Predicting'), evaluating(module):
         sample_for_infer = {key: sample_for_preprocess[key].unsqueeze(0).to(device) for key in infer_keys}
         module = partial(forward_and_discard_deep_supervision_heads, module)
-        pred_logits = infer_patchwise(infer_keys, module, sample_for_infer, patch_size, use_sliding_window, mask_key=IMG)
+        pred_logits = infer_patchwise(infer_keys, module, sample_for_infer, patch_size)
+        del sample_for_infer
         pred_logits = pred_logits.squeeze(0)
 
         if binary_mode:
@@ -39,6 +36,7 @@ def predict_on_preprocessed_sample(module: torch.nn.Module,
             pred_probs = torch.nn.functional.softmax(pred_logits, dim=0)
             empty = pred_probs.eq(0.0).all(dim=0)
             pred_probs[0, empty] = 1.0
+        del pred_logits
 
     with log_duration('Calculating prediction indices'):
         if binary_mode:
@@ -48,7 +46,8 @@ def predict_on_preprocessed_sample(module: torch.nn.Module,
             weights = torch.ones(pred_probs.size(0), 1, 1, 1).to(pred_probs)
             weights[0, ...] = 1.0 / background_down_weight_factor
             down_weighted_pred_probs = pred_probs * weights
-            pred_indices = torch.argmax(down_weighted_pred_probs.to(device), dim=0, keepdim=True).to(torch.uint8)
+            pred_indices = torch.argmax(down_weighted_pred_probs, dim=0, keepdim=True).to(torch.uint8)
+            del down_weighted_pred_probs
 
         if min_blob_size_mmc is not None:
             spacing = affine_to_spacing(sample_for_preprocess[AFFINE])

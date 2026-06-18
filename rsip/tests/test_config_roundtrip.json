@@ -1,9 +1,12 @@
 {
     "data": {
-        "segmentation_fnames": [
+    "segmentation_fnames": [
             "vessels_seg.nii.gz",
             "airways_seg.nii.gz",
             "lesions_seg.nii.gz"
+        ],
+        "include_datasets_for_training": [
+            "Medtronic4-21AUG2025"
         ],
         "fine_structure_masks": [
             [
@@ -179,7 +182,6 @@
         "binary_mode": false
     },
     "infer": {
-        "use_sliding_window": true,
         "min_blob_size_mmc": 12.5,
         "background_down_weight_factor": 0.75,
         "perform_postprocessing_clearml_metrics": false

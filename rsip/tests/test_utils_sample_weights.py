@@ -27,7 +27,7 @@ def test_normalize_case_id_strips_and_lowercases():
 def test_status_column_for_label_routes_by_label_type():
     assert status_column_for_label("vessel_seg.nii.gz") == "nas - vessels"
     assert status_column_for_label("airway_tree.nii.gz") == "nas - aw"
-    assert status_column_for_label("lesion_mask.nii.gz") == "nas - nodules 1"
+    assert status_column_for_label("lesion_mask.nii.gz") == "nas - nodules 3"
     assert status_column_for_label("pleura_mask.nii.gz") == "nas - pleura"
 
 
@@ -41,7 +41,7 @@ def test_build_weight_vector_uses_status_columns_and_background_average():
     row = {
         "nas - vessels": "TRUE",
         "nas - aw": "FALSE",
-        "nas - nodules 1": "TRUE",
+        "nas - nodules 3": "TRUE",
     }
     segmentation_fnames = ["vessel_seg.nii.gz", "airway_seg.nii.gz", "lesion_seg.nii.gz"]
 
@@ -69,7 +69,7 @@ def test_parse_case_weight_csv_skips_first_row_and_normalizes_case_ids():
     csv_text = "\n".join(
         [
             "merged header row to skip",
-            "Case:,NAS - Vessels,NAS - AW,NAS - Nodules 1",
+            "Case:,NAS - Vessels,NAS - AW,NAS - Nodules 3",
             " CASE_001 ,TRUE,FALSE,TRUE",
             "case_002,FALSE,TRUE,FALSE",
             ",TRUE,TRUE,TRUE",

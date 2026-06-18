@@ -151,6 +151,44 @@ def test_target_map_factory_lung_segmentation_grows_large_connected_component(mo
     assert recorded["volume"].dtype == bool
 
 
+def test_target_map_factory_lung_segmentation_skips_components_with_empty_distance_samples(monkeypatch):
+    factory = TargetMapFactory(method=TargetMethod.LUNG_SEG)
+    tube_seg = np.ones((4, 4, 4), dtype=np.uint8)
+    lung_lung = np.ones_like(tube_seg)
+
+    monkeypatch.setattr(
+        "rsip.src.centerlines.factories.fast_binary_closing_gpu",
+        lambda volume, size: volume.astype(np.uint8),
+    )
+    monkeypatch.setattr(
+        "rsip.src.centerlines.factories.binary_erosion",
+        lambda volume, iterations: np.zeros_like(volume, dtype=bool),
+    )
+    monkeypatch.setattr("rsip.src.centerlines.factories.remove_small_cc", lambda seg, min_size: seg)
+    monkeypatch.setattr(
+        "rsip.src.centerlines.factories.label",
+        lambda seg, structure: (np.ones_like(seg, dtype=np.int32), 1),
+    )
+
+    class EmptyDistanceMap:
+        def __getitem__(self, _key):
+            return np.array([], dtype=np.float32)
+
+    monkeypatch.setattr(
+        "rsip.src.centerlines.factories.fast_distance_transform_edt",
+        lambda seg: EmptyDistanceMap(),
+    )
+    monkeypatch.setattr(
+        "rsip.src.centerlines.factories.binary_dilation",
+        lambda volume, iterations, mask: volume,
+    )
+
+    result = factory._make_target_map_from_lung_segmentation(tube_seg, lung_lung)
+
+    assert result.dtype == bool
+    assert result.all()
+
+
 def test_target_map_factory_lung_and_dist_returns_empty_map_when_lung_target_is_empty(monkeypatch):
     factory = TargetMapFactory(method=TargetMethod.LUNG_AND_DIST)
     tube_seg = np.ones((3, 3, 3), dtype=np.uint8)

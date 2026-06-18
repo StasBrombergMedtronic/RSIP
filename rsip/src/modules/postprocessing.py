@@ -10,11 +10,12 @@ import nibabel as nib
 import numpy as np
 import torch
 
-from rsip.src.data import PRED_SEG_INDICES, PRED_SEG_PROBS, FILENAME
+from rsip.src.data import IMG, PRED_SEG_INDICES, PRED_SEG_PROBS, FILENAME
 from rsip.src.utils.label_utils import get_label_index_from_fnames
 from rsip.src.utils.volumes.lesion_filtering import LesionComponentMeasurement, keep_lesion_component
-from rsip.src.utils.volumes.mask_ops import spacing_from_affine, to_one_hot
+from rsip.src.utils.volumes.mask_ops import spacing_from_affine
 
+from .postprocessing_vessels import VesselCCReconnectConfig, reduce_and_reconnect_vessel_mask
 from .typings import PipelineSample
 
 
@@ -29,14 +30,14 @@ class SegmentationPostProcessor:
     2. Refines and dilates the lung mask as an anatomical boundary
     3. Filters vessels, airways, and lesions using lung-mask overlap
     4. Applies tubularity/branching filters to tubular structures
-    5. Reassembles mutually exclusive label map with corrected probabilities
+    5. Applies final vessel CC reduction and CT-gated gap reconnection
+    6. Reassembles mutually exclusive label map with corrected probabilities
 
     Attributes:
         sample: Pipeline container with predicted logits/labels and metadata.
         segmentation_fnames: Human-readable class names aligned with logits.
         split_lesions_to_ccs: Whether to relabel lesion voxels by component.
         pred: CuPy array of predicted class indices.
-        one_hot: One-hot encoded predictions (num_classes, z, y, x).
         processed_one_hot: Post-processed one-hot predictions.
         spacing: Physical voxel spacing (z, y, x) in mm.
         lungs_label: Index of lung class in predictions.
@@ -51,7 +52,8 @@ class SegmentationPostProcessor:
             segmentation_fnames: Sequence[str],
             split_lesions_to_ccs: bool,
             binary_mode: bool = False,
-            precomputed_lung_mask: Optional[torch.Tensor] = None):
+            precomputed_lung_mask: Optional[torch.Tensor] = None,
+            vessel_cc_reconnect_config: Optional[VesselCCReconnectConfig] = None):
         """Initialize post-processor with sample data and configuration.
 
         Args:
@@ -59,33 +61,42 @@ class SegmentationPostProcessor:
             segmentation_fnames: Human readable class names aligned with logits.
             split_lesions_to_ccs: Whether to relabel lesion voxels by component.
             binary_mode: Whether model uses sigmoid activation (True) or softmax (False).
+            vessel_cc_reconnect_config: Final vessel CC reduction/reconnection settings.
         """
         self.sample = sample
         self.segmentation_fnames = segmentation_fnames
         self.split_lesions_to_ccs = split_lesions_to_ccs
         self.binary_mode = binary_mode
         self.precomputed_lung_mask = precomputed_lung_mask
+        self.vessel_cc_reconnect_config = vessel_cc_reconnect_config or VesselCCReconnectConfig()
+        self.vessel_reconnect_lung_mask: cp.ndarray | None = None
+        self.vessel_reconnect_added_mask: cp.ndarray | None = None
+        self.vessel_reconnect_stats: dict | None = None
 
         # Move predicted labels to CuPy for GPU morphological operations.
         self.pred = _torch_to_cupy(sample.volumes[PRED_SEG_INDICES])[0]
         if self.binary_mode:
             # Binary mode provides foreground only; treat background as implicit.
             self.has_background = False
-            self.one_hot = (self.pred > 0).astype(cp.uint8)[None, ...]
+            self.num_labels = 1
         else:
             self.has_background = True
-            num_labels = int(cp.max(self.pred).get()) + 1
-            self.one_hot = to_one_hot(self.pred, num_labels)
-        self.processed_one_hot = cp.zeros_like(self.one_hot)
+            self.num_labels = int(cp.max(self.pred).get()) + 1
+        self.processed_one_hot = cp.zeros(
+            (self.num_labels, *self.pred.shape), dtype=cp.uint8)
 
         self.spacing = spacing_from_affine(sample.affine)
 
         # Extract label indices for each anatomical structure.
         label_offset = 1 if self.has_background else 0
-        self.lungs_label = get_label_index_from_fnames(segmentation_fnames, 'lung', background_offset=label_offset)
-        self.vessels_label = get_label_index_from_fnames(segmentation_fnames, 'vessel', background_offset=label_offset)
-        self.airways_label = get_label_index_from_fnames(segmentation_fnames, 'airway', background_offset=label_offset)
-        self.lesions_label = get_label_index_from_fnames(segmentation_fnames, 'lesion', background_offset=label_offset)
+        self.lungs_label = get_label_index_from_fnames(
+            segmentation_fnames, 'lung', background_offset=label_offset)
+        self.vessels_label = get_label_index_from_fnames(
+            segmentation_fnames, 'vessel', background_offset=label_offset)
+        self.airways_label = get_label_index_from_fnames(
+            segmentation_fnames, 'airway', background_offset=label_offset)
+        self.lesions_label = get_label_index_from_fnames(
+            segmentation_fnames, 'lesion', background_offset=label_offset)
 
     def process(self) -> PipelineSample:
         """Execute full post-processing pipeline.
@@ -99,7 +110,10 @@ class SegmentationPostProcessor:
         # Step 2: Process each anatomical structure using the dilated lung mask as reference.
         lesion_ccs = self._process_anatomical_structures(dilated_lung_mask)
 
-        # Step 3: Finalize segmentation and update sample.
+        # Step 6: Final vessel CC reduction/reconnection.
+        self._apply_final_vessel_cc_reconnection()
+
+        # Finalize segmentation and update sample.
         self._finalize_segmentation(lesion_ccs)
 
         return self.sample
@@ -112,11 +126,14 @@ class SegmentationPostProcessor:
         """
         if self.lungs_label is not None:
             if self.precomputed_lung_mask is not None:
-                refined_lung_mask = cp.asarray(self.precomputed_lung_mask.detach().cpu().numpy()).astype(bool).squeeze(0)
+                refined_lung_mask = cp.asarray(
+                    self.precomputed_lung_mask.detach().cpu().numpy()).astype(bool).squeeze(0)
             else:
                 refined_lung_mask = self._compute_refined_lung_mask()
 
-            self.processed_one_hot[self.lungs_label] = refined_lung_mask.astype(cp.uint8)
+            self.processed_one_hot[self.lungs_label] = refined_lung_mask.astype(
+                cp.uint8)
+            self.vessel_reconnect_lung_mask = refined_lung_mask.astype(bool)
 
             # Dilate the lung mask for filtering other structures.
             return _dilate_lung_mask(refined_lung_mask)
@@ -125,7 +142,7 @@ class SegmentationPostProcessor:
             return self._load_fallback_lung_mask()
 
     def _compute_refined_lung_mask(self) -> cp.ndarray:
-        lung_mask = self.one_hot[self.lungs_label].astype(bool)
+        lung_mask = self._get_label_mask(self.lungs_label)
         return self._get_largest_central_lung_ccs(lung_mask, max_components=2)
 
     def _load_fallback_lung_mask(self) -> cp.ndarray:
@@ -134,20 +151,25 @@ class SegmentationPostProcessor:
         Returns:
             Binary CuPy mask of dilated lung, or full volume if unavailable.
         """
-        ct_path = self.sample.volumes.get(FILENAME) or self.sample.volumes.get('filename')
+        ct_path = self.sample.volumes.get(
+            FILENAME) or self.sample.volumes.get('filename')
         if ct_path is not None:
             lung_seg_path = Path(ct_path).parent / 'lung_tissue_seg.nii.gz'
             if lung_seg_path.exists():
                 try:
                     lung_seg_nib = nib.load(lung_seg_path)
-                    lung_seg_np = np.asanyarray(lung_seg_nib.dataobj, dtype=bool)
+                    lung_seg_np = np.asanyarray(
+                        lung_seg_nib.dataobj, dtype=bool)
                     lung_seg_cp = cp.asarray(lung_seg_np)
+                    self.vessel_reconnect_lung_mask = lung_seg_cp.astype(bool)
                     return _dilate_lung_mask(lung_seg_cp)
                 except Exception:
                     pass
 
         # Final fallback: use full volume.
-        return cp.ones(self.pred.shape, dtype=bool)
+        full_mask = cp.ones(self.pred.shape, dtype=bool)
+        self.vessel_reconnect_lung_mask = full_mask
+        return full_mask
 
     def _process_anatomical_structures(self, dilated_lung_mask: cp.ndarray) -> cp.ndarray | None:
         """Process all anatomical structures (vessels, airways, lesions).
@@ -159,20 +181,23 @@ class SegmentationPostProcessor:
             Lesion connected components if split_lesions_to_ccs is True, else None.
         """
         lesion_ccs = None
-        num_labels = self.one_hot.shape[0]
+        num_labels = self.num_labels
 
         for label_idx in range(num_labels):
             if self.lungs_label is not None and label_idx == self.lungs_label:
                 # Already processed in _extract_lung_mask.
                 continue
             elif self.vessels_label is not None and label_idx == self.vessels_label:
-                self.processed_one_hot[label_idx] = self._process_vessels(dilated_lung_mask)
+                self.processed_one_hot[label_idx] = self._process_vessels(
+                    dilated_lung_mask)
             elif self.airways_label is not None and label_idx == self.airways_label:
-                self.processed_one_hot[label_idx] = self._process_airways(dilated_lung_mask)
+                self.processed_one_hot[label_idx] = self._process_airways(
+                    dilated_lung_mask)
             elif self.lesions_label is not None and label_idx == self.lesions_label:
                 lesion_ccs = self._process_lesions(dilated_lung_mask)
             else:
-                self.processed_one_hot[label_idx] = self.one_hot[label_idx]
+                self.processed_one_hot[label_idx] = self._get_label_mask(
+                    label_idx).astype(cp.uint8)
 
         return lesion_ccs
 
@@ -185,7 +210,8 @@ class SegmentationPostProcessor:
         Returns:
             Refined vessel mask.
         """
-        filtered_vessels = _filter_ccs_by_overlap(self.one_hot[self.vessels_label], dilated_lung_mask)
+        filtered_vessels = _filter_ccs_by_overlap(
+            self._get_label_mask(self.vessels_label), dilated_lung_mask)
         return _filter_tubular_branchy_ccs(
             filtered_vessels,
             spacing=self.spacing,
@@ -202,7 +228,8 @@ class SegmentationPostProcessor:
         Returns:
             Refined airway mask.
         """
-        filtered_airways = _filter_ccs_by_overlap(self.one_hot[self.airways_label], dilated_lung_mask)
+        filtered_airways = _filter_ccs_by_overlap(
+            self._get_label_mask(self.airways_label), dilated_lung_mask)
         return _filter_tubular_branchy_ccs(
             filtered_airways,
             spacing=self.spacing,
@@ -219,15 +246,88 @@ class SegmentationPostProcessor:
         Returns:
             Lesion connected components if split_lesions_to_ccs is True, else None.
         """
-        filtered_lesions = _filter_ccs_by_overlap(self.one_hot[self.lesions_label], dilated_lung_mask)
-        filtered_lesions = _filter_lesion_components(filtered_lesions, spacing=self.spacing)
+        filtered_lesions = _filter_ccs_by_overlap(
+            self._get_label_mask(self.lesions_label), dilated_lung_mask)
+        filtered_lesions = _filter_lesion_components(
+            filtered_lesions, spacing=self.spacing)
         self.processed_one_hot[self.lesions_label] = filtered_lesions
 
         if self.split_lesions_to_ccs:
             structure = cndi.generate_binary_structure(3, 1)
-            lesion_ccs, _ = cndi.label(self.processed_one_hot[self.lesions_label] > 0, structure=structure)
+            lesion_ccs, _ = cndi.label(
+                self.processed_one_hot[self.lesions_label] > 0, structure=structure)
             return lesion_ccs
         return None
+
+    def _apply_final_vessel_cc_reconnection(self) -> None:
+        """Apply final vessel CC reduction/reconnection before labelmap assembly."""
+        if self.vessels_label is None:
+            return
+        if self.vessel_cc_reconnect_config is None or not self.vessel_cc_reconnect_config.enabled:
+            return
+
+        vessel_mask = self.processed_one_hot[self.vessels_label] > 0
+        if not bool(cp.any(vessel_mask).item()):
+            self.vessel_reconnect_added_mask = cp.zeros_like(
+                vessel_mask, dtype=bool)
+            return
+
+        lung_mask = self.vessel_reconnect_lung_mask
+        if lung_mask is None:
+            raise ValueError(
+                'Vessel CC reconnection requires a processed lung mask.')
+
+        ct_img = _sample_ct_numpy(self.sample)
+        affine = _affine_to_numpy(self.sample.affine)
+
+        lung_and_vessel_overlap = cp.logical_and(vessel_mask, lung_mask)
+        conn = cndi.generate_binary_structure(rank=3, connectivity=3)
+        filled_lung_and_vessel_overlap = cndi.binary_fill_holes(
+            lung_and_vessel_overlap.astype(bool), structure=conn)
+
+        new_vessels = cndi.binary_dilation(vessel_mask.astype(
+            bool), iterations=10, structure=conn, mask=((~lung_mask) & filled_lung_and_vessel_overlap), brute_force=True)
+
+        # Update the vessel mask with the new dilated vessels before CC reconnection.
+        self.processed_one_hot[self.vessels_label] = new_vessels.astype(
+            cp.uint8)
+        try:
+            result = reduce_and_reconnect_vessel_mask(
+                vessel_mask=cp.asnumpy(vessel_mask),
+                lung_mask=cp.asnumpy(lung_mask),
+                ct_img=ct_img,
+                affine=affine,
+                config=self.vessel_cc_reconnect_config,
+            )
+        except Exception as exc:
+            logging.warning(
+                'Vessel CC reconnection failed; keeping pre-reconnection vessel mask: %s', exc)
+            self.vessel_reconnect_added_mask = cp.zeros_like(
+                vessel_mask, dtype=bool)
+            return
+
+        fallback_reason = result.stats.get('fallback_reason')
+        if fallback_reason is not None:
+            logging.warning(
+                'Vessel CC reconnection fell back to small-CC filtering only: %s', fallback_reason)
+
+        final_vessels = cp.asarray(
+            result.final_mask.astype(np.uint8, copy=False))
+        final_vessel_voxels = final_vessels.astype(bool)
+
+        # Bridge voxels can be inside the processed lung channel. Clear other
+        # foreground channels so vessels win during final argmax assembly.
+        for label_idx in range(self.processed_one_hot.shape[0]):
+            if label_idx == self.vessels_label:
+                continue
+            if self.has_background and label_idx == 0:
+                continue
+            self.processed_one_hot[label_idx][final_vessel_voxels] = 0
+
+        self.processed_one_hot[self.vessels_label] = final_vessels
+        self.vessel_reconnect_added_mask = cp.asarray(
+            result.added_bridge_mask.astype(bool, copy=False))
+        self.vessel_reconnect_stats = result.stats
 
     def _finalize_segmentation(self, lesion_ccs: cp.ndarray | None):
         """Reassemble final segmentation and update sample.
@@ -237,29 +337,53 @@ class SegmentationPostProcessor:
         """
         if self.has_background and self.processed_one_hot.shape[0] > 1:
             # Ensure class 0 stays background wherever no other label occupies a voxel.
-            self.processed_one_hot[0] = (cp.sum(self.processed_one_hot[1:], axis=0) == 0).astype(cp.uint8)
+            occupied = cp.max(self.processed_one_hot[1:], axis=0) > 0
+            self.processed_one_hot[0] = (~occupied).astype(cp.uint8)
             final_pred = cp.argmax(self.processed_one_hot, axis=0)
         else:
             final_pred = self.processed_one_hot[0].astype(cp.uint8)
 
         if self.split_lesions_to_ccs and lesion_ccs is not None and self.lesions_label is not None:
             lesions_seg = self.processed_one_hot[self.lesions_label] > 0
-            final_pred[lesions_seg] = lesion_ccs[lesions_seg] + self.lesions_label - 1
+            final_pred[lesions_seg] = lesion_ccs[lesions_seg] + \
+                self.lesions_label - 1
 
         device = self.sample.volumes[PRED_SEG_INDICES].device
-        self.sample.volumes[PRED_SEG_INDICES] = _cupy_to_torch(final_pred, device=device).unsqueeze(0)
+        self.sample.volumes[PRED_SEG_INDICES] = _cupy_to_torch(
+            final_pred, device=device).unsqueeze(0)
 
         # For sigmoid models (binary_mode=True), keep raw probabilities unchanged.
         # For softmax models, adjust background probabilities to match new segmentation.
         if not self.binary_mode:
             probs = self.sample.volumes[PRED_SEG_PROBS]
+
+            if (
+                self.vessel_reconnect_added_mask is not None
+                and self.vessels_label is not None
+                and self.vessels_label < probs.shape[0]
+            ):
+                added_mask = _cupy_to_torch(
+                    self.vessel_reconnect_added_mask, device=device).bool()
+                if bool(added_mask.any().item()):
+                    probs = probs.clone()
+                    probs[:, added_mask] = 0.0
+                    probs[self.vessels_label, added_mask] = 1.0
+
             bg_mask = (self.sample.volumes[PRED_SEG_INDICES] == 0)
             bg_mask = bg_mask.expand_as(probs)
 
             # Softmax model: set background class probability to 1.0 where segmentation is 0
             bg_probs = torch.zeros_like(probs)
             bg_probs[0] = 1.0
-            self.sample.volumes[PRED_SEG_PROBS] = torch.where(bg_mask, bg_probs, probs)
+            self.sample.volumes[PRED_SEG_PROBS] = torch.where(
+                bg_mask, bg_probs, probs)
+
+    def _get_label_mask(self, label_idx: int | None) -> cp.ndarray:
+        if label_idx is None:
+            return cp.zeros(self.pred.shape, dtype=bool)
+        if self.has_background:
+            return (self.pred == label_idx)
+        return (self.pred > 0)
 
     def _get_largest_central_lung_ccs(
             self,
@@ -296,12 +420,14 @@ class SegmentationPostProcessor:
             Binary CuPy mask containing only the selected lung component(s).
         """
         structure = cndi.generate_binary_structure(3, 1)
-        labeled, num_features = cndi.label(mask.astype(bool), structure=structure)
+        labeled, num_features = cndi.label(
+            mask.astype(bool), structure=structure)
 
         if num_features == 0:
             return cp.zeros_like(mask, dtype=bool)
 
-        component_sizes = cp.bincount(labeled.ravel(), minlength=num_features + 1)[1:]
+        component_sizes = cp.bincount(
+            labeled.ravel(), minlength=num_features + 1)[1:]
         component_indices = cp.arange(1, num_features + 1, dtype=labeled.dtype)
 
         # Step 1: Filter components by minimum size.
@@ -331,7 +457,8 @@ class SegmentationPostProcessor:
                 | (x < axial_boundary_margin)
                 | (x >= (shape_x - axial_boundary_margin))
             )
-            boundary_fraction = float(cp.mean(in_axial_margin.astype(cp.float32)).item())
+            boundary_fraction = float(
+                cp.mean(in_axial_margin.astype(cp.float32)).item())
 
             if boundary_fraction <= float(max_axial_boundary_fraction):
                 filtered_indices.append(idx)
@@ -356,7 +483,8 @@ class SegmentationPostProcessor:
                     | (x < axial_boundary_margin)
                     | (x >= (shape_x - axial_boundary_margin))
                 )
-                frac = float(cp.mean(in_axial_margin.astype(cp.float32)).item())
+                frac = float(
+                    cp.mean(in_axial_margin.astype(cp.float32)).item())
                 all_indices.append(idx)
                 all_fractions.append(frac)
                 if min_fraction is None or frac < min_fraction:
@@ -378,7 +506,8 @@ class SegmentationPostProcessor:
 
         # Step 3: Select up to max_components that are central among the
         # boundary-contact-filtered candidates.
-        volume_center = cp.asarray([shape_z / 2.0, shape_y / 2.0, shape_x / 2.0], dtype=cp.float32)
+        volume_center = cp.asarray(
+            [shape_z / 2.0, shape_y / 2.0, shape_x / 2.0], dtype=cp.float32)
         centroid_distances = []
         for idx in filtered_indices:
             coords = cp.argwhere(labeled == idx).astype(cp.float32)
@@ -391,18 +520,20 @@ class SegmentationPostProcessor:
             zip(filtered_indices, boundary_fractions, centroid_distances),
             key=lambda item: (item[2], item[1])
         )
-        selected = cp.asarray([idx for idx, _, _ in ranked[:max_components]], dtype=labeled.dtype)
+        selected = cp.asarray(
+            [idx for idx, _, _ in ranked[:max_components]], dtype=labeled.dtype)
 
         return cp.isin(labeled, selected)
 
 
 def post_process_segmentation(
-        sample: PipelineSample,
-        segmentation_fnames: Sequence[str],
-        split_lesions_to_ccs: bool,
-    binary_mode: bool = False,
-    precomputed_lung_mask: Optional[torch.Tensor] = None,
-    device: Optional[Union[str, torch.device, int]] = None) -> PipelineSample:
+    sample: PipelineSample,
+    segmentation_fnames: Sequence[str],
+    split_lesions_to_ccs: bool,
+        binary_mode: bool = False,
+        precomputed_lung_mask: Optional[torch.Tensor] = None,
+        device: Optional[Union[str, torch.device, int]] = None,
+        vessel_cc_reconnect_config: Optional[VesselCCReconnectConfig] = None) -> PipelineSample:
     """Post-process raw network predictions using only the predicted segmentation.
 
     This is a convenience wrapper around SegmentationPostProcessor class.
@@ -412,6 +543,7 @@ def post_process_segmentation(
         segmentation_fnames: Human readable class names aligned with logits.
         split_lesions_to_ccs: Whether to relabel lesion voxels by component.
         binary_mode: Whether model uses sigmoid activation (True) or softmax (False).
+        vessel_cc_reconnect_config: Optional final vessel CC reduction/reconnection settings.
 
     Returns:
         The same `sample` with refined `PRED_SEG_INDICES` and probabilities.
@@ -424,7 +556,8 @@ def post_process_segmentation(
                                                   segmentation_fnames,
                                                   split_lesions_to_ccs,
                                                   binary_mode,
-                                                  precomputed_lung_mask=precomputed_lung_mask)
+                                                  precomputed_lung_mask=precomputed_lung_mask,
+                                                  vessel_cc_reconnect_config=vessel_cc_reconnect_config)
             return processor.process()
 
         with cp.cuda.Device(cupy_device):
@@ -432,7 +565,8 @@ def post_process_segmentation(
                                                   segmentation_fnames,
                                                   split_lesions_to_ccs,
                                                   binary_mode,
-                                                  precomputed_lung_mask=precomputed_lung_mask)
+                                                  precomputed_lung_mask=precomputed_lung_mask,
+                                                  vessel_cc_reconnect_config=vessel_cc_reconnect_config)
             return processor.process()
     except cp.cuda.memory.OutOfMemoryError as exc:
         logging.warning(
@@ -444,10 +578,10 @@ def post_process_segmentation(
 
 
 def extract_processed_lung_mask(
-        sample: PipelineSample,
-        segmentation_fnames: Sequence[str],
-    binary_mode: bool = False,
-    device: Optional[Union[str, torch.device, int]] = None) -> Optional[torch.Tensor]:
+    sample: PipelineSample,
+    segmentation_fnames: Sequence[str],
+        binary_mode: bool = False,
+        device: Optional[Union[str, torch.device, int]] = None) -> Optional[torch.Tensor]:
     """Return postprocessed lung mask only (shape [1, z, y, x]) for reuse.
 
     This applies only lung refinement (largest central CCs) and avoids full
@@ -455,10 +589,12 @@ def extract_processed_lung_mask(
     """
     cupy_device: Optional[int] = _resolve_cupy_device(sample, device)
     if cupy_device is None:
-        processor = SegmentationPostProcessor(sample, segmentation_fnames, split_lesions_to_ccs=False, binary_mode=binary_mode)
+        processor = SegmentationPostProcessor(
+            sample, segmentation_fnames, split_lesions_to_ccs=False, binary_mode=binary_mode)
     else:
         with cp.cuda.Device(cupy_device):
-            processor = SegmentationPostProcessor(sample, segmentation_fnames, split_lesions_to_ccs=False, binary_mode=binary_mode)
+            processor = SegmentationPostProcessor(
+                sample, segmentation_fnames, split_lesions_to_ccs=False, binary_mode=binary_mode)
 
     if processor.lungs_label is None:
         return None
@@ -537,7 +673,8 @@ def _filter_lesion_components(
 
         mins = cp.min(coords, axis=0)
         maxs = cp.max(coords, axis=0)
-        axis_lengths_mm = cp.asnumpy(maxs - mins + 1).astype(np.float64, copy=False) * spacing_np
+        axis_lengths_mm = cp.asnumpy(
+            maxs - mins + 1).astype(np.float64, copy=False) * spacing_np
         component = LesionComponentMeasurement(
             label_id=label_id,
             voxel_count=int(coords.shape[0]),
@@ -571,7 +708,8 @@ def _dilate_lung_mask(
     dilated = mask.astype(bool)
     # cupyx binary_dilation only supports brute_force for iterations>1.
     for _ in range(max(iterations, 0)):
-        dilated = cndi.binary_dilation(dilated, structure=structure, iterations=1)
+        dilated = cndi.binary_dilation(
+            dilated, structure=structure, iterations=1)
     return dilated.astype(bool)
 
 
@@ -635,7 +773,8 @@ def _filter_tubular_branchy_ccs(
         voxel_vol = float(sx) * float(sy) * float(sz)
         comp_vol = float(coords.shape[0]) * voxel_vol
         fill_ratio = comp_vol / bbox_vol
-        non_compactness = float(cp.clip(cp.asarray(1.0 - fill_ratio), 0.0, 1.0).item())
+        non_compactness = float(
+            cp.clip(cp.asarray(1.0 - fill_ratio), 0.0, 1.0).item())
 
         if non_compactness > branchy_thresh:
             keep_labels.append(label_id)
@@ -647,12 +786,36 @@ def _filter_tubular_branchy_ccs(
     return cp.isin(lbl, keep_labels_cp)
 
 
+def _sample_ct_numpy(sample: PipelineSample) -> np.ndarray | None:
+    """Return sample CT/image data as a 3D NumPy array when available."""
+    ct_volume = sample.volumes.get(IMG)
+    if not isinstance(ct_volume, torch.Tensor):
+        return None
+
+    ct_np = ct_volume.detach().cpu().numpy()
+    if ct_np.ndim == 4 and ct_np.shape[0] == 1:
+        ct_np = ct_np[0]
+    if ct_np.ndim != 3:
+        return None
+    return ct_np.astype(np.float32, copy=False)
+
+
+def _affine_to_numpy(affine: torch.Tensor | np.ndarray | None) -> np.ndarray | None:
+    """Return affine as NumPy for CPU vessel reconnection."""
+    if affine is None:
+        return None
+    if isinstance(affine, torch.Tensor):
+        return affine.detach().cpu().numpy()
+    return np.asarray(affine)
+
+
 def _torch_to_cupy(tensor: torch.Tensor) -> cp.ndarray:
     """Convert torch tensor to CuPy with DLPack when possible."""
     tensor_detached = tensor.detach()
     if tensor_detached.device.type == 'cuda':
         return cp.from_dlpack(torch.utils.dlpack.to_dlpack(tensor_detached.contiguous()))
     return cp.asarray(tensor_detached.cpu().numpy())
+
 
 def _resolve_cupy_device(
         sample: PipelineSample,
@@ -681,6 +844,7 @@ def _resolve_cupy_device(
         return torch.cuda.current_device() if pred_tensor.device.index is None else int(pred_tensor.device.index)
 
     return torch.cuda.current_device()
+
 
 def _cupy_to_torch(array: cp.ndarray, device: torch.device) -> torch.Tensor:
     """Convert CuPy array to torch tensor with DLPack when possible."""

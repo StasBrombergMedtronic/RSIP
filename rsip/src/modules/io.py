@@ -47,7 +47,7 @@ class ConvertCtVolumeToSample:
         return PipelineSample(volumes=volumes, affine=affine)
 
 
-class WriteResults: #pragma: no cover
+class WriteResults:
     def __init__(self,
                  volume_filename_templates: Optional[Mapping[str, str]] = None,
                  centerlines_filename_templates: Optional[Mapping[str, str]] = None,
@@ -118,7 +118,7 @@ class SampleToVolumeTreeAndArray:
         return vessel_volume_tree, vessel_segmentation
 
 
-class ShowResults: #pragma: no cover
+class ShowResults:
     def __init__(self):
         self._process = None
 
@@ -139,7 +139,7 @@ class ShowResults: #pragma: no cover
             self._process = None
 
 
-def _worker(vessels, head, affine, raw_centerlines, smooth_centerlines) -> None: #pragma: no cover
+def _worker(vessels, head, affine, raw_centerlines, smooth_centerlines) -> None:
     visualizer = Visualizer()
 
     # Show vessels and head segmentations as meshes
@@ -159,7 +159,7 @@ def _worker(vessels, head, affine, raw_centerlines, smooth_centerlines) -> None:
     visualizer.show()
 
 
-def _volume_to_mesh(volume: torch.Tensor, affine: torch.Tensor, color: Tuple[float, float, float], opacity: float) -> vtk.vtkPolyData: #pragma: no cover
+def _volume_to_mesh(volume: torch.Tensor, affine: torch.Tensor, color: Tuple[float, float, float], opacity: float) -> vtk.vtkPolyData:
     visualizer = Visualizer()
     mesh = visualizer.add_mesh(volume.squeeze(
         0).numpy(), affine.numpy(), color, opacity)

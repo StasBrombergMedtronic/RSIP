@@ -1,5 +1,5 @@
-from dataclasses import dataclass
 from typing import Optional
+from dataclasses import dataclass
 
 
 @dataclass
@@ -8,12 +8,8 @@ class LesionDetEvalParams:
     pred_lesion_label_offset: int
     dice_threshold: float
     pred_lesion_label_max: Optional[int] = None
-
-    @classmethod
-    def init_from_dict(cls, cfg: dict) -> 'LesionDetEvalParams':
-        return cls(
-            gt_lesion_label_offset=cfg['gt_lesion_label_offset'],
-            pred_lesion_label_offset=cfg['pred_lesion_label_offset'],
-            dice_threshold=cfg['dice_threshold'],
-            pred_lesion_label_max=cfg.get('pred_lesion_label_max', None),
-        )
+    # NRRD filtering (drops GT lesions fully covered by Slicer ``maybe`` /
+    # ``not a nodule`` masks, plus their greedy-Dice matched PRED partners).
+    filter_by_nrrd_masks: bool = False
+    nrrd_root: Optional[str] = None
+    nrrd_relative: str = "Lesions/lesions_overlap.seg.nrrd"

@@ -162,7 +162,7 @@ def frangi_multiscale_np_wrapper(img_np, sigmas=(1.0, 2.0), invert_output=True, 
     return img_tensor.cpu().detach().numpy()
 
 
-if __name__ == "__main__":
+if __name__ == "__main__":  # pragma: no cover
     # -----------------------------
     # Example usage
     # -----------------------------

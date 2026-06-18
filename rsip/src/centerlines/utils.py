@@ -84,7 +84,9 @@ def circularity_score_area(mask: np.ndarray) -> float:
     center = (np.array(mask.shape) / 2).astype(int)
     if not mask[tuple(center)]:
         labeled, num_features = ndi.label(mask)
-        center_label = labeled[center]
+        center_label = labeled[tuple(center)]
+        if center_label == 0:
+            return 0.0
         mask = labeled == center_label
 
     # Remove small noise if needed (optional)

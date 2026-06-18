@@ -1,5 +1,5 @@
 from typing import Annotated, Optional, Dict, List, Set, Tuple, Any
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import logging
 import shutil
 
@@ -17,7 +17,7 @@ from rsip.src.utils.sample_weights_utils import (default_case_weights,
                                            is_zero_weight_vector,
                                            parse_case_weight_csv,
                                            write_case_weight_mapping)
-from rsip.src.data import prepare_case, RAW_IMG_PATTERN, RAW_SEG_PATTERN_BASE, TRAIN_IMG_PATTERN, TRAIN_TRUE_SEG_PATTERN, AUG, CENTER, IMG, TRUE_SEG_INDICES, CASE_ID, TRAIN_FINE_MASK_PATTERN, FINE_STRUCTURE_MASK, TRAIN_PLEURA_EDGE_DISTANCE_MAP_PATTERN, PLEURA_EDGE_DISTANCE_MAP
+from rsip.src.data import prepare_case, RAW_IMG_PATTERN, RAW_SEG_PATTERN_BASE, TRAIN_IMG_PATTERN, TRAIN_TRUE_SEG_PATTERN, AUG, CENTER, IMG, TRUE_SEG_INDICES, CASE_ID, SERIES, TRAIN_FINE_MASK_PATTERN, FINE_STRUCTURE_MASK, TRAIN_PLEURA_EDGE_DISTANCE_MAP_PATTERN, PLEURA_EDGE_DISTANCE_MAP
 
 
 def main(src_data_directory: Annotated[str, Option(prompt=True)] = '/NAS/Medical/Lungs/Medtronic/lung_seg/data_nii',
@@ -46,12 +46,19 @@ def main(src_data_directory: Annotated[str, Option(prompt=True)] = '/NAS/Medical
     actual_dst_directory = Path(actual_dst_directory)
 
     records = manager.discover_src_paths()
+    records, excluded_dataset_names = _filter_records_by_included_datasets(
+        records,
+        cfg.data.include_datasets_for_training,
+    )
     held_out_case_ids = read_case_ids_csv(TEST_SET_CASES_FILENAME)
     records, excluded_case_ids = _split_trainable_records(records, held_out_case_ids)
     if not records:
+        include_text = ''
+        if cfg.data.include_datasets_for_training:
+            include_text = f' and restricting to datasets {list(cfg.data.include_datasets_for_training)}'
         raise ValueError(
             'No trainable cases remain after excluding held-out cases from '
-            f'{TEST_SET_CASES_FILENAME} while preparing data from {src_data_directory}.'
+            f'{TEST_SET_CASES_FILENAME}{include_text} while preparing data from {src_data_directory}.'
         )
 
     if actual_dst_directory.is_dir():
@@ -64,6 +71,12 @@ def main(src_data_directory: Annotated[str, Option(prompt=True)] = '/NAS/Medical
             'Skipping %d held-out cases from %s during preparation.',
             len(excluded_case_ids),
             TEST_SET_CASES_FILENAME,
+        )
+    if cfg.data.include_datasets_for_training:
+        logging.info(
+            'Restricting preparation to datasets %s; skipped datasets: %s.',
+            list(cfg.data.include_datasets_for_training),
+            sorted(excluded_dataset_names),
         )
     cfg.data.to_path(actual_dst_directory/'data-config.json')
     samples, dst_templates = [], []
@@ -129,7 +142,8 @@ def main(src_data_directory: Annotated[str, Option(prompt=True)] = '/NAS/Medical
                                                'fine_structure_masks',
                                                'sample_weight_source',
                                                'sample_min_weight',
-                                               'sample_weights_fname'])
+                                               'sample_weights_fname',
+                                               'include_datasets_for_training'])
     # Keep config objects intact; model_dump serializes them to lists.
     data_kwargs['lesions_rule'] = cfg.data.lesions_rule
     data_kwargs['fine_structure_masks'] = cfg.data.fine_structure_masks
@@ -176,6 +190,32 @@ def _split_trainable_records(records: List[Tuple[Dict[str, Any], List[str]]],
         trainable_records.append((attributes, filenames))
 
     return trainable_records, excluded_case_ids
+
+
+def _filter_records_by_included_datasets(records: List[Tuple[Dict[str, Any], List[str]]],
+                                         include_datasets: Tuple[str, ...]) -> Tuple[List[Tuple[Dict[str, Any], List[str]]], Set[str]]:
+    """Keep only records whose root dataset folder is explicitly included."""
+    if not include_datasets:
+        return records, set()
+
+    include_set = set(include_datasets)
+    filtered_records = []
+    excluded_dataset_names = set()
+
+    for attributes, filenames in records:
+        dataset_name = _root_dataset_name(attributes.get(SERIES, ''))
+        if dataset_name in include_set:
+            filtered_records.append((attributes, filenames))
+            continue
+
+        excluded_dataset_names.add(dataset_name)
+
+    return filtered_records, excluded_dataset_names
+
+
+def _root_dataset_name(series: Any) -> str:
+    parts = PurePosixPath(str(series)).parts
+    return parts[0] if parts else ''
 
 
 if __name__ == '__main__':

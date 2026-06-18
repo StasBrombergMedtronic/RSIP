@@ -85,16 +85,14 @@ def test_config_base_from_path_replace_and_nested_updates():
     assert list(config.data.segmentation_fnames) == ["vessels_seg.nii.gz"]
 
     replaced = config.replace(
-        infer={"use_sliding_window": True, "min_blob_size_mmc": 7.5, "background_down_weight_factor": 0.25, "perform_postprocessing_clearml_metrics": True},
+        infer={"min_blob_size_mmc": 7.5, "background_down_weight_factor": 0.25, "perform_postprocessing_clearml_metrics": True},
         **{"net.net_kwargs.dropout": 0.3},
     )
 
     assert replaced is not config
     assert replaced.net.net_kwargs["dropout"] == 0.3
-    assert replaced.infer.use_sliding_window is True
     assert replaced.infer.min_blob_size_mmc == 7.5
     assert config.net.net_kwargs["dropout"] == 0.1
-    assert config.infer.use_sliding_window is True
 
 
 def test_set_into_mapping_updates_nested_dict_in_place():
@@ -143,7 +141,9 @@ def test_import_and_instantiate_and_make_partial_cover_string_and_passthrough_pa
         assert func(3) == 7
         assert kwargs == {"offset": 4}
 
-        existing_callable = lambda value: value * 2
+        def existing_callable(value):
+            return value * 2
+
         same_module, same_func, same_kwargs = import_and_make_partial(
             ("ignored.module", existing_callable, {"offset": 1})
         )
@@ -221,6 +221,15 @@ def test_fine_structure_masks_config_instance_none_list_and_helpers():
     assert single_cfg.target_fnames() == ["vessels_seg.nii.gz"]
     assert single_cfg.mask_function_label() == "keep_small_structures"
     assert single_cfg.has_any_masks() is True
+
+    combined_cfg = FineStructureMasksConfig.model_validate(
+        [
+            [["vessels_seg.nii.gz"], ["rsip.src.data.mask_functions", "keep_small_structures", {"radius": 1}]],
+            [["AirwaysSegmentation.nii.gz"], ["rsip.src.data.mask_functions", "keep_all_but_large_structures", {"radius": 1}]],
+        ]
+    )
+    assert combined_cfg.target_fnames() == ["vessels_seg.nii.gz", "AirwaysSegmentation.nii.gz"]
+    assert combined_cfg.mask_function_label() == "combined"
 
 
 def test_fine_structure_masks_config_invalid_inputs_raise():
@@ -323,7 +332,6 @@ def test_config_binary_mode_validation_error():
 
     with pytest.raises(ValidationError, match="requires exactly one entry"):
         Config(**payload)
-
 
 def test_edge_weighted_fn_loss_requires_prepared_distance_map():
     payload = _load_payload()

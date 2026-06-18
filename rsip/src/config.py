@@ -129,6 +129,7 @@ class FineStructureMasksConfig(ConfigBase):
 
 class DataConfig(ConfigBase):
     segmentation_fnames: Tuple[str,...]
+    include_datasets_for_training: Tuple[str, ...] = ()
     fine_structure_masks: Optional[FineStructureMasksConfig] = None
     pleura_edge_distance_map: bool = False
     lesions_rule: Optional[DynamicFunction[[Path, List[Path]], None]] = None
@@ -241,7 +242,8 @@ class TrainConfig(ConfigBase):
 
 
 class InferenceConfig(ConfigBase):
-    use_sliding_window: bool
+    """Inference options for the always-on sliding-window prediction path."""
+
     min_blob_size_mmc: Optional[float] = None
     background_down_weight_factor: float = 1.0
     perform_postprocessing_clearml_metrics: bool = True
@@ -257,8 +259,6 @@ class Config(ConfigBase):
     def _validate_binary_mode(self):
         if self.train.binary_mode and len(self.data.segmentation_fnames) != 1:
             raise ValueError('train.binary_mode=True requires exactly one entry in data.segmentation_fnames.')
-        if not self.infer.use_sliding_window:
-            raise ValueError('infer.use_sliding_window=False is no longer supported after ROI/input-seg removal.')
         uses_edge_loss = any(
             loss.__class__.__name__ == 'EdgeWeightedFNLoss'
             for _, (_, loss, _) in self.train.losses

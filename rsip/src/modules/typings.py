@@ -1,4 +1,4 @@
-from typing import Any, Dict, Optional, Protocol, Union
+from typing import Any, Dict, Optional, Protocol, Sequence, Union
 from dataclasses import dataclass
 
 from useful_types import StrPath
@@ -13,6 +13,7 @@ class PipelineSample:
     affine: Optional[torch.Tensor] = None
     vessel_volume_trees: Optional[VolumeTree] = None
     attributes: Optional[Dict[str, str]] = None
+    segmentation_fnames: Optional[Sequence[str]] = None
 
 
 class Module(Protocol): #pragma: no cover

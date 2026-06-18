@@ -72,6 +72,22 @@ def test_sample_points_on_segmentation_filters_small_components():
     assert len(result) == 8
 
 
+def test_sample_points_on_segmentation_skips_empty_labels_and_subsamples(monkeypatch):
+    seg = torch.zeros((1, 3, 3, 3), dtype=torch.int64)
+    seg[0, 0, 0, 0] = 1
+    seg[0, 1, 1, 1] = 1
+
+    monkeypatch.setattr(torch, "randperm", lambda n: torch.tensor([1, 0]))
+
+    result = sample_points_on_segmentation(
+        seg,
+        num_points={0: 1, 1: 2},
+        random_displacement=(0, 0, 0),
+    )
+
+    assert result == [(1, 1, 1)]
+
+
 def test_iter_patch_centers_covering_segmentation_yields_sparse_covering_points():
     seg = torch.zeros((1, 5, 5, 5), dtype=torch.int64)
     seg[0, 0, 0, 0] = 1

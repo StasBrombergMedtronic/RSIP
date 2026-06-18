@@ -33,6 +33,11 @@ def test_convex_hull_3d_handles_small_and_cupy_inputs():
     assert isinstance(hull, cp.ndarray)
     assert bool(cp.asnumpy(hull).any())
 
+    hull_np = mask_ops.convex_hull_3d(cube_corners)
+    assert isinstance(hull_np, np.ndarray)
+    assert hull_np.shape == cube_corners.shape
+    assert hull_np.any()
+
 
 def test_remove_small_ccs_cp_returns_empty_for_no_components_and_no_kept_components():
     class FakeScalar(int):
@@ -85,9 +90,23 @@ def test_remove_small_ccs_cp_returns_empty_for_no_components_and_no_kept_compone
         single[1, 1, 1] = True
         result_filtered = mask_ops.remove_small_ccs_cp(single, min_voxels=2)
         assert not bool(np.asarray(result_filtered).any())
+
+        result_kept = mask_ops.remove_small_ccs_cp(single, min_voxels=1)
+        assert bool(np.asarray(result_kept).any())
     finally:
         mask_ops.cp = original_cp
         mask_ops.cndi = original_cndi
+
+
+def test_remove_small_cc_keeps_only_components_at_or_above_min_size():
+    seg = np.zeros((5, 5, 5), dtype=np.uint8)
+    seg[0, 0, 0] = 1
+    seg[2:4, 2:4, 2:4] = 1
+
+    filtered = mask_ops.remove_small_cc(seg, min_size=2)
+
+    assert filtered[0, 0, 0] == 0
+    assert filtered[2:4, 2:4, 2:4].sum() == 8
 
 
 def test_binary_erosion_torch_handles_zero_radius_and_erodes_volume():
@@ -132,53 +151,34 @@ def test_binary_morphology_2d_wrappers_cover_2d_and_3d_cases():
     assert eroded.sum().item() < mask_3d.sum().item()
 
 
-def test_morphological_closing_2d_handles_2d_and_invalid_dim():
+def test_morphological_closing_2d_rejects_cpu_tensors():
     kernel = torch.ones((3, 3), dtype=torch.bool)
     mask_2d = torch.zeros((5, 5), dtype=torch.bool)
+
+    with pytest.raises(ValueError, match="Expected CUDA tensor"):
+        mask_ops.morphological_closing_2d(mask_2d, kernel)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA-specific CuPy morphology requires a GPU")
+def test_morphological_closing_2d_handles_2d_3d_and_invalid_dim_on_cuda():
+    kernel = torch.ones((3, 3), dtype=torch.bool, device="cuda:0")
+    mask_2d = torch.zeros((5, 5), dtype=torch.bool, device="cuda:0")
     mask_2d[1:4, 1:4] = True
     mask_2d[2, 2] = False
 
-    class FakeCP:
-        bool_ = np.bool_
+    closed_2d = mask_ops.morphological_closing_2d(mask_2d, kernel)
+    assert closed_2d.shape == mask_2d.shape
+    assert closed_2d[2, 2].item() is True
 
-        @staticmethod
-        def from_dlpack(tensor):
-            return tensor.detach().cpu().numpy()
+    mask_3d = torch.zeros((2, 5, 5), dtype=torch.bool, device="cuda:0")
+    mask_3d[:, 1:4, 1:4] = True
+    mask_3d[:, 2, 2] = False
+    closed_3d = mask_ops.morphological_closing_2d(mask_3d, kernel)
+    assert closed_3d.shape == mask_3d.shape
+    assert closed_3d[:, 2, 2].all().item() is True
 
-        @staticmethod
-        def asarray(x, dtype=None):
-            return np.asarray(x, dtype=dtype)
-
-        @staticmethod
-        def pad(arr, pad_width, mode="constant", constant_values=False):
-            return np.pad(arr, pad_width, mode=mode, constant_values=constant_values)
-
-        @staticmethod
-        def zeros(shape, dtype=None):
-            return np.zeros(shape, dtype=dtype)
-
-    class FakeCNDI:
-        @staticmethod
-        def binary_closing(arr, structure=None):
-            return ndi.binary_closing(arr, structure=structure)
-
-    original_cp = mask_ops.cp
-    original_cndi = mask_ops.cndi
-    original_from_dlpack = mask_ops.torch.from_dlpack
-    mask_ops.cp = FakeCP
-    mask_ops.cndi = FakeCNDI
-    mask_ops.torch.from_dlpack = lambda arr: torch.as_tensor(arr)
-    try:
-        closed = mask_ops.morphological_closing_2d(mask_2d, kernel)
-        assert closed.shape == mask_2d.shape
-        assert closed[2, 2].item() is True
-
-        with pytest.raises(ValueError, match="Expected 2D or 3D mask"):
-            mask_ops.morphological_closing_2d(torch.zeros((1, 2, 3, 4), dtype=torch.bool), kernel)
-    finally:
-        mask_ops.cp = original_cp
-        mask_ops.cndi = original_cndi
-        mask_ops.torch.from_dlpack = original_from_dlpack
+    with pytest.raises(ValueError, match="Expected 2D or 3D mask"):
+        mask_ops.morphological_closing_2d(torch.zeros((1, 2, 3, 4), dtype=torch.bool, device="cuda:0"), kernel)
 
 
 def test_numpy_binary_morphology_helpers_and_spherical_closing():
@@ -277,6 +277,11 @@ def test_distance_transform_edt_gpu_covers_gpu_and_cpu_fallback(monkeypatch):
     assert isinstance(gpu_result, np.ndarray)
     assert gpu_result.shape == volume.shape
 
+    mask_ops._EDT_GPU_AVAILABLE = None
+    gpu_result_no_sampling = mask_ops.distance_transform_edt_gpu(volume)
+    assert isinstance(gpu_result_no_sampling, np.ndarray)
+    assert gpu_result_no_sampling.shape == volume.shape
+
     def fail_gpu(*args, **kwargs):
         raise RuntimeError("forced fallback")
 
@@ -290,3 +295,7 @@ def test_distance_transform_edt_gpu_covers_gpu_and_cpu_fallback(monkeypatch):
     assert isinstance(fallback_result, cp.ndarray)
     assert fallback_result.shape == cp_volume.shape
     assert mask_ops._EDT_GPU_AVAILABLE is False
+
+    cpu_fallback = mask_ops.distance_transform_edt_gpu(volume)
+    assert isinstance(cpu_fallback, np.ndarray)
+    assert cpu_fallback.shape == volume.shape

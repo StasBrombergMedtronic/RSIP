@@ -122,7 +122,6 @@ class SegmentationPipeline:
                 preprocessed_sample,
                 infer_slices,
                 patch_size=cfg.data.patch_size,
-                use_sliding_window=cfg.infer.use_sliding_window,
                 min_blob_size_mmc=cfg.infer.min_blob_size_mmc,
                 background_down_weight_factor=cfg.infer.background_down_weight_factor,
                 binary_mode=binary_mode,
@@ -140,7 +139,6 @@ class SegmentationPipeline:
             if model_name == 'main' and restrict_additional_to_lung_bbox:
                 additional_infer_slices, precomputed_lung_mask = self._lung_bbox_planner.derive_from_main(
                     pred_indices,
-                    pred_probs,
                     list(cfg.data.segmentation_fnames),
                     preprocessed_sample,
                     binary_mode=binary_mode,
@@ -162,6 +160,8 @@ class SegmentationPipeline:
 
         if combined_indices is None or combined_probs is None:
             raise RuntimeError('No model outputs were produced during prediction.')
+
+        sample.segmentation_fnames = tuple(combined_segmentation_fnames)
 
         pred_sample: TensorDict = {
             AFFINE: preprocessed_sample[AFFINE],
@@ -257,7 +257,6 @@ class SegmentationPipeline:
                          bbox_slices: Tuple[slice, slice, slice],
                          *,
                          patch_size: Tuple[int, int, int],
-                         use_sliding_window: bool,
                          min_blob_size_mmc: Optional[float],
                          background_down_weight_factor: float,
                          binary_mode: bool) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -271,7 +270,6 @@ class SegmentationPipeline:
             cropped_sample,
             device=self._device,
             patch_size=patch_size,
-            use_sliding_window=use_sliding_window,
             min_blob_size_mmc=min_blob_size_mmc,
             background_down_weight_factor=background_down_weight_factor,
             binary_mode=binary_mode,

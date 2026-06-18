@@ -26,6 +26,26 @@ def test_build_medtronic_labelmap_uses_current_payload_conventions():
     assert result[0, 0, 0] < 128
 
 
+def test_build_medtronic_labelmap_uses_segmentation_fnames_for_sparse_model_labels():
+    seg = np.zeros((4, 4, 4), dtype=np.uint8)
+    filled_lungmask = np.zeros((4, 4, 4), dtype=np.uint8)
+    segmentation_fnames = [
+        "lung_tissue_seg.nii.gz",
+        "vessels_seg.nii.gz",
+        "lesions_seg.nii.gz",
+    ]
+
+    filled_lungmask[1:4, 1:4, 1:4] = 1
+    seg[1, 1, 1] = 2
+    seg[2, 2, 2] = 3
+
+    result = build_medtronic_labelmap(seg, filled_lungmask, segmentation_fnames)
+
+    assert result[1, 1, 1] == 128 + 1
+    assert result[2, 2, 2] > 128 + 2
+    assert result[2, 2, 2] != 128 + 2
+
+
 def test_decode_medtronic_labelmap_restores_semantic_classes():
     composite = np.zeros((2, 2, 3), dtype=np.uint8)
     composite[0, 0, 0] = 128

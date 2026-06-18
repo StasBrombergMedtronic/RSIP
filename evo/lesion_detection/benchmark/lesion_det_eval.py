@@ -16,10 +16,9 @@ class LesionDetEval:
         """Match predicted and ground truth lesions based on Dice threshold."""
         matched_pred, matched_gt = set(), set()
         for pair in sorted(lesion_pairs, key=lambda x: x.dice, reverse=True):
-            if pair.dice > dice_threshold:
-                if pair.pred_lesion_label not in matched_pred and pair.gt_lesion_label not in matched_gt:
-                    matched_pred.add(pair.pred_lesion_label)
-                    matched_gt.add(pair.gt_lesion_label)
+            if pair.dice > dice_threshold and pair.pred_lesion_label not in matched_pred and pair.gt_lesion_label not in matched_gt:
+                matched_pred.add(pair.pred_lesion_label)
+                matched_gt.add(pair.gt_lesion_label)
         return matched_pred, matched_gt
 
     def process(self, case_id: str, gt_lesions: list[VoxelSet], pred_lesions: list[VoxelSet]) -> LesionDetEvalResult:

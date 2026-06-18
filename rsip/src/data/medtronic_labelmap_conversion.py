@@ -1,10 +1,18 @@
 from __future__ import annotations
 
+from typing import Sequence
+
 import numpy as np
 from scipy import ndimage
 
+from rsip.src.utils.label_utils import get_label_index_from_fnames
 
-def build_medtronic_labelmap(seg: np.ndarray, filled_lungmask: np.ndarray) -> np.ndarray:
+
+def build_medtronic_labelmap(
+    seg: np.ndarray,
+    filled_lungmask: np.ndarray,
+    segmentation_fnames: Sequence[str] | None = None,
+) -> np.ndarray:
     """Encode semantic labels into the Medtronic composite labelmap format.
 
     The composite uses bit 128 for the filled lung mask and reserves the lower
@@ -14,15 +22,16 @@ def build_medtronic_labelmap(seg: np.ndarray, filled_lungmask: np.ndarray) -> np
     - 2: airways
     - 3..127: lesion connected-component ids
 
-    The input ``seg`` is expected to use the codebase semantic labels where
-    vessels are 2, airways are 3, and lesions are any value greater than 3.
+    When ``segmentation_fnames`` is omitted, ``seg`` is expected to use the
+    legacy codebase semantic labels where vessels are 2, airways are 3, and
+    lesions are any value greater than 3. When names are provided, they define
+    the meaning of the numeric labels in ``seg`` after the background label.
+    Missing vessel, airway, or lesion labels are treated as empty masks.
     Lesions are re-labeled into connected components so the composite preserves
     distinct lesions, subject to the available 7-bit payload space.
     """
     pleura_mask = filled_lungmask > 0
-    vessel_mask = seg == 2
-    airway_mask = seg == 3
-    lesion_mask = seg > 3
+    vessel_mask, airway_mask, lesion_mask = _extract_medtronic_masks(seg, segmentation_fnames)
 
     composite_labelmap = np.zeros(seg.shape, dtype=np.uint8)
     composite_labelmap += pleura_mask.astype(np.uint8) * 128
@@ -39,6 +48,30 @@ def build_medtronic_labelmap(seg: np.ndarray, filled_lungmask: np.ndarray) -> np
         composite_labelmap += np.where(lesion_cc_labels > 0, lesion_cc_labels + 2, 0).astype(np.uint8)
 
     return composite_labelmap
+
+
+def _extract_medtronic_masks(
+    seg: np.ndarray,
+    segmentation_fnames: Sequence[str] | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    if segmentation_fnames is None:
+        return seg == 2, seg == 3, seg > 3
+
+    vessel_label = get_label_index_from_fnames(segmentation_fnames, 'vessel')
+    airway_label = get_label_index_from_fnames(segmentation_fnames, 'airway')
+    lesion_label = get_label_index_from_fnames(segmentation_fnames, 'lesion')
+
+    return (
+        _label_mask(seg, vessel_label),
+        _label_mask(seg, airway_label),
+        _label_mask(seg, lesion_label),
+    )
+
+
+def _label_mask(seg: np.ndarray, label: int | None) -> np.ndarray:
+    if label is None:
+        return np.zeros(seg.shape, dtype=bool)
+    return seg == label
 
 
 def decode_medtronic_labelmap(composite_labelmap: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

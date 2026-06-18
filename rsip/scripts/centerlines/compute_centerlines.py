@@ -15,7 +15,7 @@ from typer import Option
 from scipy.ndimage import binary_dilation
 
 from useful_types import StrPath
-from rsip.scripts.models.evaluate import evaluate_using_paths
+from deprecated.metrics_eytan.evaluate import evaluate_using_paths
 from rsip.src.utils.io import load_nifti_np, save_nifti_np
 from rsip.src.centerlines.centerlines import LungPathsFinder
 from rsip.src.centerlines.enums_and_configs import (
@@ -25,7 +25,7 @@ from rsip.src.centerlines.enums_and_configs import (
 )
 from rsip.src.utils.data_manager.paths import locate_files
 from rsip.src.utils.loggers import set_logger
-from rsip.src.models.evaluation import iter_with_progress
+from deprecated.metrics_eytan.evaluation import iter_with_progress
 
 
 app = typer.Typer(no_args_is_help=True)

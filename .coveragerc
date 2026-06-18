@@ -3,6 +3,7 @@ source =
     rsip/src
 
 omit =
+    rsip/margin_ann_gui/*
     rsip/scripts/*
     rsip/data/*
     rsip/models/*

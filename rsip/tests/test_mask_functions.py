@@ -110,6 +110,17 @@ def test_keep_small_structures_uses_numpy_fallback_when_cupy_fails(monkeypatch, 
     assert "falling back to NumPy" in caplog.text
 
 
+def test_keep_small_structures_uses_numpy_path_when_cupy_unavailable(monkeypatch):
+    seg = torch.zeros(5, 5, 5)
+    seg[2, 2, 2] = 1
+
+    monkeypatch.setattr(mask_functions, "HAS_CUPY", False)
+
+    result = keep_small_structures(seg, radius=1)
+
+    assert result.shape == seg.shape
+
+
 def test_keep_all_but_large_structures_returns_complement_of_large_opened_regions():
     seg = torch.zeros(7, 7, 7)
     seg[1:6, 1:6, 1:6] = 1
@@ -143,3 +154,14 @@ def test_keep_all_but_large_structures_uses_numpy_fallback_when_cupy_fails(monke
 
     assert result.shape == seg.shape
     assert "falling back to NumPy" in caplog.text
+
+
+def test_keep_all_but_large_structures_uses_numpy_path_when_cupy_unavailable(monkeypatch):
+    seg = torch.zeros(5, 5, 5)
+    seg[2, 2, 2] = 1
+
+    monkeypatch.setattr(mask_functions, "HAS_CUPY", False)
+
+    result = keep_all_but_large_structures(seg, radius=1)
+
+    assert result.shape == seg.shape

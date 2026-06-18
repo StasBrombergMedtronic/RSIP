@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from rsip.src.utils.volumes.lesion_filtering import (
     DEFAULT_MIN_MAJOR_AXIS_MM,
@@ -8,7 +9,11 @@ from rsip.src.utils.volumes.lesion_filtering import (
     filter_lesion_mask,
     keep_lesion_component,
     label_lesion_components,
+    _as_3d_mask,
+    _coerce_length,
+    _normalize_spacing,
 )
+from rsip.src.utils.volumes import lesion_filtering as lesion_filtering_module
 
 
 def _make_sparse_component_in_3x2x2_box() -> np.ndarray:
@@ -93,3 +98,43 @@ def test_filter_lesion_mask_returns_empty_for_empty_mask():
 
     assert filtered.shape == (8, 8, 8)
     assert not filtered.any()
+
+
+def test_private_lesion_filtering_helpers_cover_shape_spacing_and_nonfinite_values():
+    mask_4d = np.zeros((1, 3, 3, 3), dtype=np.uint8)
+    assert _as_3d_mask(mask_4d).shape == (3, 3, 3)
+
+    with pytest.raises(ValueError, match="Expected a 3D lesion mask"):
+        _as_3d_mask(np.zeros((2, 3, 3, 3), dtype=np.uint8))
+
+    with pytest.raises(ValueError, match="Expected three spacing values"):
+        _normalize_spacing((1.0, 2.0))
+
+    assert _coerce_length(float("nan")) == 0.0
+    assert _coerce_length(-5.0) == 0.0
+
+
+def test_label_lesion_components_defensive_find_objects_paths(monkeypatch):
+    mask = np.zeros((4, 4, 4), dtype=np.uint8)
+    mask[1, 1, 1] = 1
+
+    monkeypatch.setattr(
+        lesion_filtering_module,
+        "find_objects",
+        lambda labeled: [None, (slice(1, 2), slice(1, 2), slice(1, 2))],
+    )
+    labeled, components = label_lesion_components(mask, spacing=(1.0, 1.0, 1.0))
+
+    assert labeled.shape == mask.shape
+    assert len(components) == 1
+
+    values = iter([1.0, 5.0])
+    monkeypatch.setattr(
+        lesion_filtering_module,
+        "_coerce_length",
+        lambda _value: next(values),
+    )
+    _, swapped_components = label_lesion_components(_make_sparse_component_in_3x2x2_box(), spacing=(1.0, 1.0, 1.0))
+
+    assert swapped_components[0].major_axis_mm == 5.0
+    assert swapped_components[0].minor_axis_mm == 1.0

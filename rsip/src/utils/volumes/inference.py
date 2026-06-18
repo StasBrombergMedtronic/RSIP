@@ -1,56 +1,10 @@
-from typing import Callable, Tuple, Sequence, Any, Iterable
+from typing import Callable, Tuple, Sequence, Any
 
-import numpy as np
 import torch
-from monai.transforms.utility.array import convert_to_tensor
 from monai.utils import ensure_tuple_size
-from monai.inferers import PatchInferer, SlidingWindowSplitter, AvgMerger, Splitter
+from monai.inferers import PatchInferer, SlidingWindowSplitter, AvgMerger
 
 from rsip.src.typings import TensorDict
-from rsip.src.utils.geometry import iter_patch_centers_covering_segmentation
-
-
-class MaskCoverSplitter(Splitter):
-    def __init__(self, mask: torch.Tensor, patch_size: Sequence[int] | int, device: torch.device | str | None = None, pad_mode: str | None = 'constant', pad_value: float | int = 0) -> None:
-        self.patch_size = tuple(patch_size)
-        self.device = device
-        self._orig_mask = mask.clone().squeeze(0).squeeze(0)
-        self.pad_mode = pad_mode
-        self.pad_value = pad_value
-
-    def get_input_shape(self, inputs: torch.Tensor) -> tuple:
-        input_shape = tuple(inputs.shape[2:])
-
-        if input_shape != tuple(self._orig_mask.shape):
-            raise ValueError(f'{input_shape = } must equal the mask_shape = {tuple(self._orig_mask.shape)}')
-
-        return input_shape
-
-    def get_padded_shape(self, inputs: torch.Tensor) -> tuple:
-        return tuple(i_dim + 2*(p_dim//2 + 1) for i_dim, p_dim in zip(self.get_input_shape(inputs), self.patch_size))
-
-    def __call__(self, inputs: torch.Tensor) -> Iterable[tuple[torch.Tensor, Sequence[int]]]:
-        # Pad the inputs and mask by half a patch size on each side
-        pad_size = []
-
-        for size in self.patch_size:
-            half_size = size // 2 + 1
-            pad_size.extend([half_size, half_size])
-
-        inputs = torch.nn.functional.pad(inputs, pad_size[::-1], mode=self.pad_mode, value=self.pad_value)
-        mask = torch.nn.functional.pad(self._orig_mask, pad_size[::-1], mode='constant', value=0)
-
-        # Splitting
-        for center in iter_patch_centers_covering_segmentation(mask.unsqueeze(0), self.patch_size):
-            corner = np.asarray(center) - np.asarray(self.patch_size) // 2
-            corner = corner.tolist()
-            slices = (slice(None),) * 2 + tuple(slice(loc, loc + ps) for loc, ps in zip(corner, self.patch_size))
-            patch = inputs[slices]
-            patch = convert_to_tensor(patch, device=self.device)
-            # correct the location with respect to original inputs (remove starting pads)
-            # corner = tuple(loc - p for loc, p in zip(corner, pad_size[1::2]))
-
-            yield patch, corner
 
 
 class GaussianMerger(AvgMerger):
@@ -133,15 +87,16 @@ class PatchInfererd(PatchInferer):
         return super().__call__(inputs, network_tensor_to_tensordict_adapter, *args, **kwargs)
 
 
-def infer_patchwise(keys: Sequence[str], model: Callable[[TensorDict], torch.Tensor], inp: TensorDict, patch_size: Tuple[int, int, int], use_sliding_window: bool, mask_key: str) -> torch.Tensor:
-    if use_sliding_window:
-        splitter = SlidingWindowSplitter(patch_size, overlap=0.5, pad_value=-1000)
-        Merger = AvgMerger
-    else:
-        splitter = MaskCoverSplitter(inp[mask_key], patch_size, pad_value=-1000)
-        Merger = CenterCropSafeAvgMerger
+def infer_patchwise(
+    keys: Sequence[str],
+    model: Callable[[TensorDict], torch.Tensor],
+    inp: TensorDict,
+    patch_size: Tuple[int, int, int],
+) -> torch.Tensor:
+    """Run patch inference using the only supported sliding-window strategy."""
 
-    inferer = PatchInfererd(keys, splitter, Merger, postprocessing=lambda patch: patch.to('cpu'), device='cpu')
+    splitter = SlidingWindowSplitter(patch_size, overlap=0.5, pad_value=-1000)
+    inferer = PatchInfererd(keys, splitter, AvgMerger, postprocessing=lambda patch: patch.to('cpu'), device='cpu')
     result = inferer(inp, model)
 
     return result

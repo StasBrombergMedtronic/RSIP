@@ -79,5 +79,35 @@ def test_vessel_tree():
     assert np.sum(dilated_volume_from_trees & tube_seg) / np.sum(tube_seg) > 0.5, "Vessel tree does not cover enough of the tube segmentation."
 
 
+def test_lung_paths_finder_geodesics_empty_target_and_ndarray_travel_time(monkeypatch):
+    finder = LungPathsFinder()
+    seg = np.ones((3, 3, 3), dtype=np.uint8)
+    affine = np.eye(4)
+
+    with pytest.raises(ValueError, match="Target map is empty"):
+        finder._calc_geodesics(np.zeros_like(seg, dtype=bool), seg, affine, np.ones_like(seg, dtype=np.float32))
+
+    target = np.zeros_like(seg, dtype=bool)
+    target[1, 1, 1] = True
+    travel_time = np.arange(seg.size, dtype=np.float32).reshape(seg.shape)
+    travel_time[0, 0, 0] = np.inf
+
+    monkeypatch.setattr(
+        "rsip.src.centerlines.centerlines.skfmm.travel_time",
+        lambda phi, speed: travel_time.copy(),
+    )
+    monkeypatch.setattr(
+        "rsip.src.centerlines.centerlines.fast_distance_transform_edt",
+        lambda mask, sampling=None: np.ones_like(mask, dtype=np.float32) * (2 if sampling is None else 3),
+    )
+
+    result = finder._calc_geodesics(target, seg.copy(), affine, np.ones_like(seg, dtype=np.float32))
+
+    assert result[0][1, 1, 1] == -1
+    assert result[1][0, 0, 0] == 0
+    assert np.all(result[2] == 2)
+    assert np.all(result[3] == 3)
+
+
 if __name__ == '__main__':
     test_vessel_tree()

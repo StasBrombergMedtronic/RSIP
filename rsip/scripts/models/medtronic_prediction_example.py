@@ -22,6 +22,7 @@ from rsip.src.data import PRED_SEG_INDICES
 from rsip.src.data.medtronic_labelmap_conversion import build_medtronic_labelmap
 from rsip.src.modules import ConvertCtVolumeToSample, SegmentationPipeline
 from rsip.src.modules.io import convert_ctvolume_to_volume_and_affine, save_nifti_np
+from rsip.src.utils.label_utils import get_label_index_from_fnames
 from rsip.src.utils.loggers import log_duration
 from rsip.src.utils.volumes.mask_ops import create_filled_lung_mask
 from useful_types import StrPath
@@ -99,12 +100,21 @@ def predict_from_ctvolume_and_model_path(
     prediction_pipeline(sample)
     volume_tree = getattr(sample, 'vessel_volume_trees', None)
     pred_array = sample.volumes[PRED_SEG_INDICES].squeeze(0).cpu().numpy()
+    segmentation_fnames = tuple(sample.segmentation_fnames or main_cfg.data.segmentation_fnames)
 
     # Build a cleaned lung mask used by downstream processing / debugging outputs.
     with log_duration('Filling lungs'):
-        filled_lungmask = create_filled_lung_mask(pred_array)
+        lung_label = get_label_index_from_fnames(segmentation_fnames, ('lung', 'pleura'))
+        if lung_label is None:
+            filled_lungmask = np.zeros_like(pred_array, dtype=np.uint8)
+        else:
+            filled_lungmask = create_filled_lung_mask(
+                pred_array,
+                lung_label=lung_label,
+                preserved_labels=tuple(range(1, len(segmentation_fnames) + 1)),
+            )
 
-    composite_labelmap = build_medtronic_labelmap(pred_array, filled_lungmask)
+    composite_labelmap = build_medtronic_labelmap(pred_array, filled_lungmask, segmentation_fnames)
 
     # Return centerline trees only when explicitly requested.
     if compute_centerlines:
@@ -116,9 +126,10 @@ def predict_from_ctvolume_and_model_path(
 
 
 if __name__ == '__main__':
-    # Example CT volume and model setup.
+   # Example CT volume and model setup.
    # ctvolume_root = Path('/NAS/Medical/Lungs/Medtronic/lung_seg/medtronic_compare_6vids/1.2.826.0.1.3680043.8.498.62256600686264424207794721375785699241')
-    ctvolume_root = Path('C:/git/gfxEngine/medGfxEngine/volumes/shared/128_mdt/')
+    #ctvolume_root = Path('C:/Users/Arie/Desktop/mdt_lungs/mdt_metrics_test/scans')
+    ctvolume_root = Path('C:/Users/Arie/Downloads/913slices DICOM/')
 
 
     # Load the serialized CT volume bundle from disk.
@@ -126,8 +137,8 @@ if __name__ == '__main__':
     gpu_id = 0
 
     # Define model checkpoints/configs used for the main and optional auxiliary models.
-    model_root = Path('C:/Users/Arie/Desktop/mdt_lungs/t/models')
-    model_name = 'unet_augs_pleura_edge_loss0.3'
+    model_root = Path('C:/Users/Arie/Desktop/mdt_lungs/mdt_lungs_src/rsip/models')
+    model_name = 'vessels_pleura_no_edt_weighting_v2'
     lesion_model_name = 'unet_lesions_augs_dice+focal'
     additional_models: List[AdditionalModelSpec] = [
         (

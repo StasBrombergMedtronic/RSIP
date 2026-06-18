@@ -165,5 +165,106 @@ def test_convert_ct_volume_to_sample_uses_volume_converter(monkeypatch):
     assert torch.equal(sample.affine, affine)
 
 
+def test_sample_to_volume_tree_and_array_writes_debug_outputs(tmp_path, monkeypatch):
+    writes = []
+
+    class DummyTree:
+        def write(self, filename):
+            writes.append(filename)
+
+    saved = {}
+    monkeypatch.setattr(
+        io_module,
+        "save_nifti_np",
+        lambda array, affine, header, path: saved.update(array=array.copy(), affine=affine, path=path),
+    )
+
+    sample = PipelineSample(
+        volumes={PRED_SEG_INDICES: torch.ones(1, 2, 2, 2)},
+        affine=torch.eye(4),
+    )
+    sample.vessel_volume_trees = DummyTree()
+
+    tree, array = io_module.SampleToVolumeTreeAndArray(save_input_as_nifti_dir=tmp_path)(sample)
+
+    assert tree is sample.vessel_volume_trees
+    assert array.shape == (2, 2, 2)
+    assert saved["path"] == tmp_path / "vessel_segmentation.nii.gz"
+    assert writes == [tmp_path / "skeleton_graph_128.graph"]
+
+
+def test_show_results_starts_and_stops_visualization_process(monkeypatch):
+    started = []
+    stopped = []
+
+    class DummyProcess:
+        def __init__(self, target, kwargs):
+            self.target = target
+            self.kwargs = kwargs
+
+        def start(self):
+            started.append((self.target, self.kwargs))
+
+        def terminate(self):
+            stopped.append("terminate")
+
+        def kill(self):
+            stopped.append("kill")
+
+    monkeypatch.setattr(io_module, "Process", DummyProcess)
+
+    sample = PipelineSample(
+        volumes={
+            PRED_SEG_INDICES: torch.ones(1, 2, 2, 2),
+            io_module.LUNGS_SEG_INDICES: torch.ones(1, 2, 2, 2),
+        },
+        affine=torch.eye(4),
+    )
+    sample.centerlines = {io_module.RAW_CENTERLINES: {1: np.array([[0.0, 0.0, 0.0]])}, io_module.SMOOTH_CENTERLINES: {1: np.array([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]])}}
+
+    viewer = io_module.ShowResults()
+    viewer(sample)
+
+    assert len(started) == 1
+    viewer.close()
+    assert stopped == ["terminate", "kill"]
+
+
+def test_worker_and_volume_to_mesh_forward_to_visualizer(monkeypatch):
+    calls = []
+
+    class DummyVisualizer:
+        def add_mesh(self, *args, **kwargs):
+            calls.append(("mesh", args, kwargs))
+            return "mesh-result"
+
+        def add_points(self, *args, **kwargs):
+            calls.append(("points", args, kwargs))
+
+        def add_lines(self, *args, **kwargs):
+            calls.append(("lines", args, kwargs))
+
+        def show(self):
+            calls.append(("show", (), {}))
+
+    monkeypatch.setattr(io_module, "Visualizer", DummyVisualizer)
+
+    io_module._worker(
+        vessels=np.ones((2, 2, 2), dtype=np.uint8),
+        head=np.ones((2, 2, 2), dtype=np.uint8),
+        affine=np.eye(4),
+        raw_centerlines={1: np.array([[0.0, 0.0, 0.0]])},
+        smooth_centerlines={1: np.array([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]])},
+    )
+
+    mesh = io_module._volume_to_mesh(torch.ones(1, 2, 2, 2), torch.eye(4), (1.0, 0.0, 0.0), 0.5)
+
+    assert any(call[0] == "mesh" for call in calls)
+    assert any(call[0] == "points" for call in calls)
+    assert any(call[0] == "lines" for call in calls)
+    assert any(call[0] == "show" for call in calls)
+    assert mesh == "mesh-result"
+
+
 if __name__ == "__main__":
     test_read_volumes_and_write_results_roundtrip_nifti()

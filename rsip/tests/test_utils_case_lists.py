@@ -23,6 +23,13 @@ def test_read_case_ids_csv_reads_case_id_column_and_normalizes_values(tmp_path: 
     assert read_case_ids_csv(filename) == {'case_001', 'case_002'}
 
 
+def test_read_case_ids_csv_returns_empty_set_for_empty_file(tmp_path: Path):
+    filename = tmp_path / 'cases.csv'
+    filename.write_text('')
+
+    assert read_case_ids_csv(filename) == set()
+
+
 def test_read_case_ids_csv_rejects_missing_case_id_column(tmp_path: Path):
     filename = tmp_path / 'cases.csv'
     filename.write_text('wrong_column\ncase_001\n')

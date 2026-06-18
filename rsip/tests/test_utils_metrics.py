@@ -4,9 +4,9 @@ import numpy as np
 import pytest
 import torch
 
-from rsip.scripts.models import evaluate as evaluate_script
-from rsip.src.models.metrics import LesionDetectionMetric
-from rsip.src.models.metrics.lesion_detection_metric import LESION_CLASS_LABEL
+from deprecated import evaluate as evaluate_script
+from deprecated.metrics_eytan.metrics import LesionDetectionMetric
+from deprecated.metrics_eytan.metrics.lesion_detection_metric import LESION_CLASS_LABEL
 from rsip.src.utils import nrrd_io
 from rsip.src.utils.pytorch.metrics import (
     REDUCTION_NONE,
@@ -170,6 +170,59 @@ def test_evaluate_single_gt_pred_pair_forwards_maybe_overlap_mask(monkeypatch, t
     assert captured['spacing'] is None
     assert isinstance(captured['ignore_pred_mask'], np.ndarray)
     assert np.array_equal(captured['ignore_pred_mask'], maybe_mask.astype(bool))
+
+
+def test_evaluate_single_gt_pred_pair_warns_and_continues_when_scan_load_fails(monkeypatch, tmp_path):
+    pleura_gt_path = tmp_path / 'pleura.nii.gz'
+    pred_path = tmp_path / 'pred.nii.gz'
+    scan_path = tmp_path / 'CT.nii.gz'
+    pleura_gt_path.touch()
+    pred_path.touch()
+    scan_path.touch()
+
+    pleura_gt = np.ones((8, 8, 8), dtype=np.uint8)
+    pred = np.zeros_like(pleura_gt)
+    warnings: list[str] = []
+    captured: dict[str, object] = {}
+
+    def fake_load_nifti_np(path, IAL_orientation=True):
+        current_path = Path(path)
+        if current_path == pleura_gt_path:
+            return pleura_gt, None, None
+        if current_path == pred_path:
+            return pred, None, None
+        if current_path == scan_path:
+            raise RuntimeError('corrupt CT')
+        raise AssertionError(f'unexpected NIfTI load: {path}')
+
+    class DummyMetric:
+        def evaluate(self, **kwargs):
+            captured.update(kwargs)
+            return 'vessel-metric'
+
+    monkeypatch.setattr(evaluate_script, 'load_nifti_np', fake_load_nifti_np)
+    monkeypatch.setattr(evaluate_script, 'VesselConnectivityMetric', DummyMetric)
+    monkeypatch.setattr(evaluate_script, 'warn', warnings.append)
+
+    result = evaluate_script.evaluate_single_gt_pred_pair(
+        pleura_gt_path=pleura_gt_path,
+        lesion_gt_path=None,
+        vessels_graph_gt_paths=[tmp_path / 'gt.graph'],
+        vessels_graph_pred_paths=[tmp_path / 'pred.graph'],
+        vessel_seg_gt_path=None,
+        airway_gt_path=None,
+        pred_path=pred_path,
+        scan_path=scan_path,
+        process_pleura=False,
+        process_lesions=False,
+        process_vessels=True,
+    )
+
+    assert result.vessel_metric == 'vessel-metric'
+    assert captured['scan_volume'] is None
+    assert warnings == [
+        f'Failed to load CT scan for vessel intensity histogram from {scan_path}: corrupt CT'
+    ]
 
 
 def test_load_segmentation_nrrd_mask_returns_empty_mask_when_included_segments_missing(monkeypatch, tmp_path):

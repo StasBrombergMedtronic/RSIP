@@ -3,7 +3,8 @@ from dataclasses import dataclass
 
 @dataclass
 class PleuraDetEvalParams:
-
-    @classmethod
-    def init_from_dict(cls, cfg: dict) -> 'PleuraDetEvalParams':
-        return cls()
+    max_gap_vox: float
+    horizontal_buffer_vox: float
+    mediastinum_zone_clean: bool
+    adaptive_mad_multiplier: float
+    enable_mediastinum_filtering: bool
