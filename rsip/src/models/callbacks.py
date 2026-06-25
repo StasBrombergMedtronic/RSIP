@@ -15,7 +15,7 @@ from rsip.src.utils.experiment_manager import Experiment
 from rsip.src.utils.label_utils import get_label_index_from_fnames
 from rsip.src.utils.volumes import draw_segmentation
 from rsip.src.utils.io import write_nifti, read_scans, read_nifti
-from rsip.src.utils.pytorch.metrics import compute_dice, compute_masked_dice, REDUCTION_MEAN, REDUCTION_NONE
+from rsip.src.utils.pytorch.metrics import compute_dice, compute_foreground_metrics, compute_masked_dice, REDUCTION_MEAN, REDUCTION_NONE
 from rsip.src.utils.volumes.lesion_filtering import filter_lesion_mask
 from rsip.src.utils.volumes.label_filtering import filter_vessels_outside_pleura
 from rsip.src.utils.volumes.mask_ops import spacing_from_affine
@@ -30,7 +30,15 @@ VAL_KEY = 'validation'
 TEST_KEY = 'test'
 
 METRIC_FULL_SCAN_DICE = 'full scan dice'
+METRIC_FULL_SCAN_PRECISION = 'full scan precision/PPV'
+METRIC_FULL_SCAN_RECALL = 'full scan recall/sensitivity'
+METRIC_FULL_SCAN_F2 = 'full scan F2'
+METRIC_FULL_SCAN_PRED_FG_RATIO = 'full scan predicted foreground voxel ratio'
 METRIC_PATCH_DICE = 'patch dice'
+METRIC_PATCH_PRECISION = 'patch precision/PPV'
+METRIC_PATCH_RECALL = 'patch recall/sensitivity'
+METRIC_PATCH_F2 = 'patch F2'
+METRIC_PATCH_PRED_FG_RATIO = 'patch predicted foreground voxel ratio'
 METRIC_LOSS = 'loss'
 METRIC_FULL_SCAN_CLASS_DICE = 'full scan {class_name} dice'
 METRIC_FINE_STRUCTURE_PATCH_DICE = 'fine structure {class_name} patch dice'
@@ -61,6 +69,10 @@ class SegmentationCallback(Callback):
 
         self._loss = {TRAIN_KEY: 0.0, VAL_KEY: 0.0}
         self._dice_metric = {TRAIN_KEY: 0.0, VAL_KEY: 0.0}
+        self._foreground_metric_sums = {
+            TRAIN_KEY: self._new_foreground_metric_sums(),
+            VAL_KEY: self._new_foreground_metric_sums(),
+        }
         # For binary: all channels are foreground. For softmax: subtract 1 for background
         num_foreground_classes = self._num_classes if binary_mode else (self._num_classes - 1)
         self._dice_metrics_classes = {TRAIN_KEY: [0.0] * num_foreground_classes, VAL_KEY: [0.0] * num_foreground_classes}
@@ -157,6 +169,9 @@ class SegmentationCallback(Callback):
         dice_value = self._compute_dice(outputs[PRED_SEG_INDICES], batch[TRUE_SEG_INDICES], reduction=REDUCTION_NONE)    
 
         self._dice_metric[key] += (dice_value.mean().item() * num_elements)  # Again, we multiply by num_elements to get a weighted average of the mean dice scores
+        foreground_metrics = compute_foreground_metrics(outputs[PRED_SEG_INDICES], batch[TRUE_SEG_INDICES])
+        for metric_name, metric_value in foreground_metrics.items():
+            self._foreground_metric_sums[key][metric_name] += metric_value.item() * num_elements
 
         # Also keep per-class dice metrics, without background
         if self._binary_mode:
@@ -208,6 +223,7 @@ class SegmentationCallback(Callback):
         # Compute and report full scan dice (on test set only)
         if (key == VAL_KEY) and (self._full_scan_predictor is not None):
             full_scan_dices = []
+            full_scan_foreground_metrics = []
             full_scan_dices_perclass_nobg = []
             # Per-class fine structure dice for full scans
             full_scan_fine_structure_dices: Dict[str, List[float]] = {}
@@ -249,6 +265,12 @@ class SegmentationCallback(Callback):
                                                         reduction=REDUCTION_NONE)  # Segmentations must be batched for the dice computation
                     full_scan_dice=full_scan_dice_perclass.mean().item()
                     full_scan_dices.append(full_scan_dice)
+                    full_scan_foreground_metrics.append(
+                        compute_foreground_metrics(
+                            inp[PRED_SEG_INDICES].unsqueeze(0),
+                            true_seg.to(torch.long).unsqueeze(0),
+                        )
+                    )
                     
                     # For binary mode: no background channel to skip. For softmax: skip background (channel 0)
                     if self._binary_mode:
@@ -299,6 +321,20 @@ class SegmentationCallback(Callback):
                 else:
                     full_scan_dice = 0.0
                 self._experiment.set_scalar(METRIC_FULL_SCAN_DICE, TEST_KEY, epoch, full_scan_dice)
+                if full_scan_foreground_metrics:
+                    full_scan_precision = sum(metric['precision'].item() for metric in full_scan_foreground_metrics) / len(full_scan_foreground_metrics)
+                    full_scan_recall = sum(metric['recall'].item() for metric in full_scan_foreground_metrics) / len(full_scan_foreground_metrics)
+                    full_scan_f2 = sum(metric['f2'].item() for metric in full_scan_foreground_metrics) / len(full_scan_foreground_metrics)
+                    full_scan_pred_fg_ratio = sum(metric['pred_foreground_ratio'].item() for metric in full_scan_foreground_metrics) / len(full_scan_foreground_metrics)
+                else:
+                    full_scan_precision = 0.0
+                    full_scan_recall = 0.0
+                    full_scan_f2 = 0.0
+                    full_scan_pred_fg_ratio = 0.0
+                self._experiment.set_scalar(METRIC_FULL_SCAN_PRECISION, TEST_KEY, epoch, full_scan_precision)
+                self._experiment.set_scalar(METRIC_FULL_SCAN_RECALL, TEST_KEY, epoch, full_scan_recall)
+                self._experiment.set_scalar(METRIC_FULL_SCAN_F2, TEST_KEY, epoch, full_scan_f2)
+                self._experiment.set_scalar(METRIC_FULL_SCAN_PRED_FG_RATIO, TEST_KEY, epoch, full_scan_pred_fg_ratio)
 
                 # Sum across batch dimension (axis 0)
                 # batch_dice_sum = dice_no_bg.sum(axis=0)
@@ -345,11 +381,19 @@ class SegmentationCallback(Callback):
         patch_dice = self._dice_metric[key] / self._num_elements[key]
 
         patch_dice_classes = [x /self._num_elements[key] for x in self._dice_metrics_classes[key]]
+        foreground_metrics = {
+            metric_name: metric_value / self._num_elements[key]
+            for metric_name, metric_value in self._foreground_metric_sums[key].items()
+        }
 
         num_foreground_classes = self._num_classes if self._binary_mode else (self._num_classes - 1)
         for class_index in range(0, num_foreground_classes):
             self._experiment.set_scalar(f'{self._class_names[class_index]} patch dice', key, epoch, patch_dice_classes[class_index])
         self._experiment.set_scalar(METRIC_PATCH_DICE, key, epoch, patch_dice)
+        self._experiment.set_scalar(METRIC_PATCH_PRECISION, key, epoch, foreground_metrics['precision'])
+        self._experiment.set_scalar(METRIC_PATCH_RECALL, key, epoch, foreground_metrics['recall'])
+        self._experiment.set_scalar(METRIC_PATCH_F2, key, epoch, foreground_metrics['f2'])
+        self._experiment.set_scalar(METRIC_PATCH_PRED_FG_RATIO, key, epoch, foreground_metrics['pred_foreground_ratio'])
         self._experiment.set_scalar(METRIC_LOSS, key, epoch, loss)
         
         # Report fine structure dice for patches (per class)
@@ -367,12 +411,23 @@ class SegmentationCallback(Callback):
     def _clear_scalars(self, key: str) -> None:
         self._loss[key] = 0.0
         self._dice_metric[key] = 0.0
+        self._foreground_metric_sums[key] = self._new_foreground_metric_sums()
         num_foreground_classes = self._num_classes if self._binary_mode else (self._num_classes - 1)
         self._dice_metrics_classes[key] = [0.0] * num_foreground_classes
         self._fine_structure_dice[key] = {}
         self._fine_structure_count[key] = {}
         self._num_elements[key] = 0
         self._num_debug_samples_reported[key] = 0
+
+    @staticmethod
+    def _new_foreground_metric_sums() -> Dict[str, float]:
+        return {
+            'precision': 0.0,
+            'recall': 0.0,
+            'dice': 0.0,
+            'f2': 0.0,
+            'pred_foreground_ratio': 0.0,
+        }
 
     def _report_seg_debug_samples(self, key: str, epoch: int, batch: TensorDict, outputs: TensorDict) -> None:
         if self._num_debug_samples_reported[key] == self._num_debug_samples:

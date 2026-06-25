@@ -351,6 +351,88 @@ def test_edge_weighted_fn_loss_requires_prepared_distance_map():
         Config(**payload)
 
 
+def test_sampling_center_source_accepts_skeleton_mode():
+    payload = _load_payload()
+    payload["data"]["sampling_center_source"] = "skeleton"
+
+    config = Config(**payload)
+
+    assert config.data.sampling_center_source == "skeleton"
+
+
+def test_sampling_center_source_rejects_leaf_biased_mode():
+    payload = _load_payload()
+    payload["data"]["sampling_center_source"] = "segmentation_skeleton_leaf"
+
+    with pytest.raises(ValidationError, match="sampling_center_source"):
+        Config(**payload)
+
+
+def test_signed_edt_loss_requires_prepared_distance_map():
+    payload = _load_payload()
+    payload["net"]["auxiliary_output_channels"] = 1
+    payload["train"]["losses"].append(
+        [
+            [0.0, 0.0, 0.0, 0.0, 0.5],
+            [
+                "rsip.src.utils.pytorch.losses",
+                "SignedEDTSmoothL1Loss",
+                {"target_channels": [4], "distance_map_key": "airway-signed-edt-distance-map"},
+            ],
+        ]
+    )
+
+    with pytest.raises(ValidationError, match="airway-signed-edt-distance-map"):
+        Config(**payload)
+
+
+def test_signed_edt_loss_validates_auxiliary_target_channel():
+    payload = _load_payload()
+    payload["data"]["airway_signed_edt_distance_map"] = True
+    payload["net"]["auxiliary_output_channels"] = 1
+    payload["train"]["losses"].append(
+        [
+            [0.0, 0.0, 0.0, 0.0, 0.5],
+            [
+                "rsip.src.utils.pytorch.losses",
+                "SignedEDTSmoothL1Loss",
+                {"target_channels": [5], "distance_map_key": "airway-signed-edt-distance-map"},
+            ],
+        ]
+    )
+
+    with pytest.raises(ValidationError, match="outside"):
+        Config(**payload)
+
+
+def test_signed_edt_lower_caps_must_be_non_positive():
+    payload = _load_payload()
+    payload["data"]["airway_signed_edt_lower_cap"] = 1.0
+
+    with pytest.raises(ValidationError, match="non-positive"):
+        Config(**payload)
+
+
 if __name__ == "__main__":
     test_config_json_roundtrip()
     test_config_base_from_path_replace_and_nested_updates()
+
+
+def test_asymmetric_binary_lesion_experiment_configs_share_data_block():
+    config_dir = Path(__file__).parents[1] / 'config' / 'experiments'
+    paths = sorted(config_dir.glob('asymmetric_binary_lesions_*.json'))
+
+    configs = [Config.from_path(path) for path in paths]
+
+    assert len(configs) == 7
+    assert len({json.dumps(config.data.model_dump()) for config in configs}) == 1
+    assert all(config.train.binary_mode for config in configs)
+    assert all(len(config.train.losses) == 1 for config in configs)
+    assert {
+        config.train.losses[0][1][1].__class__.__name__
+        for config in configs
+    } == {
+        'FbetaPlusFocalLoss',
+        'TverskyPlusFocalLoss',
+        'SensitivitySpecificityPlusFocalLoss',
+    }

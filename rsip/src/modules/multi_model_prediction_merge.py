@@ -45,6 +45,9 @@ class ModelOutputMerger:
             else:
                 target_label = existing_label
 
+            target_update_region = updated_region.unsqueeze(0)
+            merged_indices[(merged_indices == target_label) & target_update_region] = 0
+            merged_probs[target_label][updated_region] = 0
             merged_indices[local_mask] = target_label
             merged_probs[target_label][updated_region] = model_probs[local_label][updated_region]
 

@@ -20,15 +20,25 @@ def predict_on_preprocessed_sample(module: torch.nn.Module,
                                    patch_size: Tuple[int, int, int],
                                    min_blob_size_mmc: Optional[float],
                                    background_down_weight_factor: float,
-                                   binary_mode: bool = False) -> Tuple[torch.Tensor, torch.Tensor]:
+                                   binary_mode: bool = False,
+                                   num_segmentation_channels: Optional[int] = None) -> Tuple[torch.Tensor, torch.Tensor]:
+
     infer_keys = [IMG]
 
     with log_duration('Predicting'), evaluating(module):
-        sample_for_infer = {key: sample_for_preprocess[key].unsqueeze(0).to(device) for key in infer_keys}
+        sample_for_infer = {key: sample_for_preprocess[key].unsqueeze(
+            0).to(device) for key in infer_keys}
         module = partial(forward_and_discard_deep_supervision_heads, module)
-        pred_logits = infer_patchwise(infer_keys, module, sample_for_infer, patch_size)
+        pred_logits = infer_patchwise(
+            infer_keys, module, sample_for_infer, patch_size)
         del sample_for_infer
         pred_logits = pred_logits.squeeze(0)
+        if num_segmentation_channels is not None:
+            if num_segmentation_channels <= 0 or num_segmentation_channels > pred_logits.shape[0]:
+                raise ValueError(
+                    'num_segmentation_channels must be in [1, output_channels], '
+                    f'got {num_segmentation_channels} for logits shape {tuple(pred_logits.shape)}')
+            pred_logits = pred_logits[:num_segmentation_channels]
 
         if binary_mode:
             pred_probs = torch.sigmoid(pred_logits)
@@ -46,12 +56,14 @@ def predict_on_preprocessed_sample(module: torch.nn.Module,
             weights = torch.ones(pred_probs.size(0), 1, 1, 1).to(pred_probs)
             weights[0, ...] = 1.0 / background_down_weight_factor
             down_weighted_pred_probs = pred_probs * weights
-            pred_indices = torch.argmax(down_weighted_pred_probs, dim=0, keepdim=True).to(torch.uint8)
+            pred_indices = torch.argmax(
+                down_weighted_pred_probs, dim=0, keepdim=True).to(torch.uint8)
             del down_weighted_pred_probs
 
         if min_blob_size_mmc is not None:
             spacing = affine_to_spacing(sample_for_preprocess[AFFINE])
-            pred_indices = remove_small_objects(pred_indices, min_blob_size_mmc, by_measure=True, pixdim=spacing)
+            pred_indices = remove_small_objects(
+                pred_indices, min_blob_size_mmc, by_measure=True, pixdim=spacing)
 
     return pred_indices.to('cpu'), pred_probs.to('cpu')
 

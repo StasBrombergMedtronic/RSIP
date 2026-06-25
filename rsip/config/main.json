@@ -6,11 +6,7 @@
     "include_datasets_for_training": [],
     "fine_structure_masks": null,
     "pleura_edge_distance_map": false,
-    "lesions_rule": [
-        "rsip.src.data.prepare",
-        "write_overlap_nrrd",
-        {}
-    ],
+    "lesions_rule": null,
     "orientation": "RAS",
     "patch_size": [
         160,
@@ -25,8 +21,8 @@
     "num_offline_augs": 0,
     "min_voxel_count": 10,
     "sample_weights_fname": "class-weights.json",
-    "sample_weight_source": "https://docs.google.com/spreadsheets/d/1uMETQHz_OgwqW7COGJ6F9YTEtpojmAuXiYm4y99FMWk/export?format=csv&gid=0",
-    "sample_min_weight": 0.0
+    "sample_weight_source": null,
+    "sample_min_weight": 1.0
 },
     "net": {
         "net_type": "DynUNet",

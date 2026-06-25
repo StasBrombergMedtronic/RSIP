@@ -14,17 +14,23 @@ from rsip.src.config import Config
 from rsip.src.utils.case_lists import normalize_case_id, read_case_ids_csv
 from rsip.src.utils.google_drive_io import download_sheet_csv
 from rsip.src.utils.sample_weights_utils import (default_case_weights,
-                                           is_zero_weight_vector,
-                                           parse_case_weight_csv,
-                                           write_case_weight_mapping)
-from rsip.src.data import prepare_case, RAW_IMG_PATTERN, RAW_SEG_PATTERN_BASE, TRAIN_IMG_PATTERN, TRAIN_TRUE_SEG_PATTERN, AUG, CENTER, IMG, TRUE_SEG_INDICES, CASE_ID, SERIES, TRAIN_FINE_MASK_PATTERN, FINE_STRUCTURE_MASK, TRAIN_PLEURA_EDGE_DISTANCE_MAP_PATTERN, PLEURA_EDGE_DISTANCE_MAP
+                                                 is_zero_weight_vector,
+                                                 parse_case_weight_csv,
+                                                 write_case_weight_mapping)
+from rsip.src.data import prepare_case, RAW_IMG_PATTERN, RAW_SEG_PATTERN_BASE, TRAIN_IMG_PATTERN, TRAIN_TRUE_SEG_PATTERN, AUG, CENTER, IMG, TRUE_SEG_INDICES, CASE_ID, SERIES, TRAIN_FINE_MASK_PATTERN, FINE_STRUCTURE_MASK, TRAIN_PLEURA_EDGE_DISTANCE_MAP_PATTERN, PLEURA_EDGE_DISTANCE_MAP, TRAIN_AIRWAY_SIGNED_EDT_DISTANCE_MAP_PATTERN, AIRWAY_SIGNED_EDT_DISTANCE_MAP, TRAIN_VESSEL_SIGNED_EDT_DISTANCE_MAP_PATTERN, VESSEL_SIGNED_EDT_DISTANCE_MAP
 
 
 def main(src_data_directory: Annotated[str, Option(prompt=True)] = '/NAS/Medical/Lungs/Medtronic/lung_seg/data_nii',
-         dst_data_directory: Annotated[Path, Option(prompt=True)] = '/projects/mdt_lungs_seg/ssd/data_prepared',
-         num_workers: Annotated[Optional[int], Option(prompt=True)] = 0) -> None:
-    """Transform raw scans into training patches and metadata."""
-    cfg = Config.from_path(MAIN_CONFIG_FILENAME)
+         dst_data_directory: Annotated[Path, Option(
+             prompt=True)] = '/projects/mdt_lungs_seg/ssd/data_prepared',
+         num_workers: Annotated[Optional[int], Option(prompt=True)] = 0,
+         config_path: Annotated[Path, Option(help='Path to the data/preprocess config JSON.')] = MAIN_CONFIG_FILENAME) -> None:
+    """Transform raw scans into training patches and metadata.
+
+    Prepared-data paths are derived from the loaded config's `data` section only, so
+    loss-only experiment configs with identical data settings reuse the same cache.
+    """
+    cfg = Config.from_path(config_path)
 
     # Prepare source paths and destination path patterns
     manager = DataManager()
@@ -36,11 +42,17 @@ def main(src_data_directory: Annotated[str, Option(prompt=True)] = '/NAS/Medical
     manager.add_src(src_data_directory, [RAW_IMG_PATTERN,] + raw_seg_patterns)
     has_fine_mask = cfg.data.fine_structure_masks is not None and cfg.data.fine_structure_masks.has_any_masks()
     has_pleura_edge_map = cfg.data.pleura_edge_distance_map
+    has_airway_signed_edt_map = cfg.data.airway_signed_edt_distance_map
+    has_vessel_signed_edt_map = cfg.data.vessel_signed_edt_distance_map
     dst_patterns = [TRAIN_IMG_PATTERN, TRAIN_TRUE_SEG_PATTERN]
     if has_fine_mask:
         dst_patterns.append(TRAIN_FINE_MASK_PATTERN)
     if has_pleura_edge_map:
         dst_patterns.append(TRAIN_PLEURA_EDGE_DISTANCE_MAP_PATTERN)
+    if has_airway_signed_edt_map:
+        dst_patterns.append(TRAIN_AIRWAY_SIGNED_EDT_DISTANCE_MAP_PATTERN)
+    if has_vessel_signed_edt_map:
+        dst_patterns.append(TRAIN_VESSEL_SIGNED_EDT_DISTANCE_MAP_PATTERN)
     manager.set_dst(dst_data_directory, dst_patterns, cfg.data.model_dump())
     [actual_dst_directory, *_] = manager.dst_directories
     actual_dst_directory = Path(actual_dst_directory)
@@ -51,7 +63,8 @@ def main(src_data_directory: Annotated[str, Option(prompt=True)] = '/NAS/Medical
         cfg.data.include_datasets_for_training,
     )
     held_out_case_ids = read_case_ids_csv(TEST_SET_CASES_FILENAME)
-    records, excluded_case_ids = _split_trainable_records(records, held_out_case_ids)
+    records, excluded_case_ids = _split_trainable_records(
+        records, held_out_case_ids)
     if not records:
         include_text = ''
         if cfg.data.include_datasets_for_training:
@@ -83,13 +96,15 @@ def main(src_data_directory: Annotated[str, Option(prompt=True)] = '/NAS/Medical
     sample_weight_source = (cfg.data.sample_weight_source or '').strip()
     # Allow downstream training to keep consuming ``class-weights.json`` even when no sheet is supplied by
     # deterministically assigning every case a vector of ones.
-    use_uniform_case_weights = (not sample_weight_source) or (sample_weight_source.lower() == 'none')
+    use_uniform_case_weights = (not sample_weight_source) or (
+        sample_weight_source.lower() == 'none')
     weight_source_defined = not use_uniform_case_weights
 
     if weight_source_defined:
         case_weight_mapping = _load_case_weight_mapping(cfg)
     else:
-        logging.info('No sample_weight_source configured; assigning weight vector of ones to every case.')
+        logging.info(
+            'No sample_weight_source configured; assigning weight vector of ones to every case.')
         case_weight_mapping = {}
 
     default_weights = default_case_weights(
@@ -99,22 +114,23 @@ def main(src_data_directory: Annotated[str, Option(prompt=True)] = '/NAS/Medical
     dataset_case_weights: Dict[str, List[float]] = {}
     for attrs, src_filenames in records:
 
-        src_img_filename =src_filenames[0]
-        #(src_img_filename, src_lung_tissue_seg_filename, src_vessels_seg_filename, src_lesions_seg_filename)
+        src_img_filename = src_filenames[0]
+        # (src_img_filename, src_lung_tissue_seg_filename, src_vessels_seg_filename, src_lesions_seg_filename)
         src_seg_filenames = src_filenames[1:]
         dst_paths = manager.form_dst_paths(attrs, skip=[AUG, CENTER])
-
 
         case_id = attrs[CASE_ID]
         normalized_case_id = normalize_case_id(case_id)
         weights = case_weight_mapping.get(normalized_case_id)
         if weights is None:
             if weight_source_defined and normalized_case_id not in missing_weight_cases:
-                logging.warning('Missing sample weights for case %s; using defaults.', case_id)
+                logging.warning(
+                    'Missing sample weights for case %s; using defaults.', case_id)
                 missing_weight_cases.add(normalized_case_id)
             weights = default_weights
         if is_zero_weight_vector(weights):
-            logging.info('Skipping case %s because its weight vector is all zeros.', case_id)
+            logging.info(
+                'Skipping case %s because its weight vector is all zeros.', case_id)
             continue
         sample = {IMG: src_img_filename, TRUE_SEG_INDICES: src_seg_filenames}
 
@@ -127,6 +143,14 @@ def main(src_data_directory: Annotated[str, Option(prompt=True)] = '/NAS/Medical
 
         if has_pleura_edge_map:
             dst_template[PLEURA_EDGE_DISTANCE_MAP] = dst_paths[next_dst_index]
+            next_dst_index += 1
+
+        if has_airway_signed_edt_map:
+            dst_template[AIRWAY_SIGNED_EDT_DISTANCE_MAP] = dst_paths[next_dst_index]
+            next_dst_index += 1
+
+        if has_vessel_signed_edt_map:
+            dst_template[VESSEL_SIGNED_EDT_DISTANCE_MAP] = dst_paths[next_dst_index]
 
         samples.append(sample)
         dst_templates.append(dst_template)
@@ -160,11 +184,13 @@ def _load_case_weight_mapping(cfg: Config) -> Dict[str, List[float]]:
     """Return a case -> weight vector mapping derived from the configured sheet."""
     source = cfg.data.sample_weight_source
     if not source:
-        raise ValueError('sample_weight_source must be provided when sample weighting is enabled.')
+        raise ValueError(
+            'sample_weight_source must be provided when sample weighting is enabled.')
 
     csv_text = download_sheet_csv(source)
     if not csv_text:
-        raise RuntimeError(f'Failed to download sample weights CSV from {source}.')
+        raise RuntimeError(
+            f'Failed to download sample weights CSV from {source}.')
 
     mapping = parse_case_weight_csv(csv_text,
                                     list(cfg.data.segmentation_fnames),

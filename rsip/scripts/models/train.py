@@ -1,6 +1,7 @@
 from rsip.src.modules import PipelineSample, SegmentationPipeline
 
 from typing import Annotated, Set
+from pathlib import Path
 
 import typer
 from typer import Option
@@ -15,7 +16,7 @@ from rsip.src.utils.case_lists import normalize_case_id, read_case_ids_csv, read
 from rsip.src.utils.io import load_pretrained_model_weights
 from rsip.src.config import Config
 from rsip.src.data import SegmentationDataModule, RAW_IMG_PATTERN, RAW_SEG_PATTERN_BASE, TRAIN_IMG_PATTERN, TRAIN_TRUE_SEG_PATTERN, CASE_ID, \
-    IMG, TRUE_SEG_INDICES, AFFINE, PRED_SEG_INDICES, PRED_SEG_PROBS, TRAIN_FINE_MASK_PATTERN, TRAIN_PLEURA_EDGE_DISTANCE_MAP_PATTERN
+    IMG, TRUE_SEG_INDICES, AFFINE, PRED_SEG_INDICES, PRED_SEG_PROBS, TRAIN_FINE_MASK_PATTERN, TRAIN_PLEURA_EDGE_DISTANCE_MAP_PATTERN, TRAIN_AIRWAY_SIGNED_EDT_DISTANCE_MAP_PATTERN, TRAIN_VESSEL_SIGNED_EDT_DISTANCE_MAP_PATTERN
 from rsip.src.models import SegmentationModule, SegmentationCallback
 
 
@@ -23,7 +24,8 @@ def main(gpu: Annotated[int, Option(prompt=True, min=0)],
          experiment_manager: Annotated[ExperimentManager, Option(prompt=True)] = ExperimentManager.CLEARML.value,
          experiment_name: Annotated[str, Option(prompt=True)] = '',
          scan_directory: Annotated[str, Option(prompt=True)] = '/NAS/Medical/Lungs/Medtronic/lung_seg/data_nii/',
-         patch_directory: Annotated[str, Option(prompt=True)] = '/projects/mdt_lungs_seg/ssd/data_prepared/') -> None:
+         patch_directory: Annotated[str, Option(prompt=True)] = '/projects/mdt_lungs_seg/ssd/data_prepared/',
+         config_path: Annotated[Path, Option(help='Path to the training config JSON.')] = MAIN_CONFIG_FILENAME) -> None:
     """Train a vessel segmentation model from scratch using previously prepared data.
 
             Besides the core PyTorch Lightning loop, the script now:
@@ -41,8 +43,9 @@ def main(gpu: Annotated[int, Option(prompt=True, min=0)],
                     scan_directory: Directory inside which raw CT image files will be discovered. Test cases may now live alongside all other cases here; only cases listed in ``TEST_CASES_FOR_CLEARML_FILENAME`` are used for full-scan metric computation.
                     patch_directory: Directory inside which CT image patch and vessel segmentation patch file pairs are discovered and used for the actual training and validation. This should be a directory that was used
                             as `dst_data_directory` of the `scripts/models/prepare.py` script, here too, the data configuration will be used to point to a subdirectory under `patch_directory`.
+                    config_path: Config JSON to load. Different loss experiment configs can reuse one prepared dataset when their `data` sections match.
             """
-    cfg = Config.from_path(MAIN_CONFIG_FILENAME)
+    cfg = Config.from_path(config_path)
     callbacks = []
     training_cases, validation_cases, test_cases = set(), set(), set()
     held_out_case_ids = read_case_ids_csv(TEST_SET_CASES_FILENAME)
@@ -54,6 +57,10 @@ def main(gpu: Annotated[int, Option(prompt=True, min=0)],
         src_patterns.append(TRAIN_FINE_MASK_PATTERN)
     if cfg.data.pleura_edge_distance_map:
         src_patterns.append(TRAIN_PLEURA_EDGE_DISTANCE_MAP_PATTERN)
+    if cfg.data.airway_signed_edt_distance_map:
+        src_patterns.append(TRAIN_AIRWAY_SIGNED_EDT_DISTANCE_MAP_PATTERN)
+    if cfg.data.vessel_signed_edt_distance_map:
+        src_patterns.append(TRAIN_VESSEL_SIGNED_EDT_DISTANCE_MAP_PATTERN)
     full_scan_filenames = {}
 
     raw_seg_patterns = []
@@ -67,11 +74,14 @@ def main(gpu: Annotated[int, Option(prompt=True, min=0)],
     # Create lightning module
     losses = [(weight, loss) for weight, (_, loss, _) in cfg.train.losses]
     augmentations = [(prob, aug) for prob, (_, aug, _) in cfg.train.augmentations]
-    # For binary mode, we need 1 output channel (sigmoid); otherwise num_classes (softmax)
-    num_output_channels = 1 if cfg.train.binary_mode else cfg.data.num_classes
+    # For binary mode, we need 1 segmentation channel (sigmoid); otherwise num_classes (softmax).
+    # Auxiliary channels are extra regression outputs and are not part of the segmentation softmax.
+    num_segmentation_channels = cfg.num_segmentation_channels
+    num_output_channels = cfg.num_output_channels
     module = SegmentationModule(lr=cfg.train.lr,
                                 weight_decay=cfg.train.weight_decay,
                                 num_output_channels=num_output_channels,
+                                num_segmentation_channels=num_segmentation_channels,
                                 net_type=cfg.net.net_type,
                                 ignore_empty_channels=cfg.train.ignore_empty_channels,
                                 deep_supervision_weight_mode=cfg.train.deep_supervision_weight_mode,

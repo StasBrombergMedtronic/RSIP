@@ -3,6 +3,8 @@ FILENAME = 'filename'
 TRUE_SEG_INDICES = 'true-seg-indices'
 FINE_STRUCTURE_MASK = 'fine-structure-mask'
 PLEURA_EDGE_DISTANCE_MAP = 'pleura-edge-distance-map'
+AIRWAY_SIGNED_EDT_DISTANCE_MAP = 'airway-signed-edt-distance-map'
+VESSEL_SIGNED_EDT_DISTANCE_MAP = 'vessel-signed-edt-distance-map'
 
 PRED_SEG_PROBS = 'pred-seg-probs'
 PRED_SEG_INDICES = 'pred-seg-indices'

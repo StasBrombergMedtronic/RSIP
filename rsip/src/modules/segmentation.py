@@ -115,6 +115,7 @@ class SegmentationPipeline:
         for model_ind, (model, cfg, model_name) in enumerate(self._model_entries, start=1):
             model_start = time.perf_counter()
             binary_mode = getattr(cfg.train, 'binary_mode', False)
+            num_segmentation_channels = cfg.num_segmentation_channels
 
             infer_slices = full_infer_slices if (additional_infer_slices is None or model_name == 'main') else additional_infer_slices
             pred_indices, pred_probs = self._predict_on_bbox(
@@ -125,6 +126,7 @@ class SegmentationPipeline:
                 min_blob_size_mmc=cfg.infer.min_blob_size_mmc,
                 background_down_weight_factor=cfg.infer.background_down_weight_factor,
                 binary_mode=binary_mode,
+                num_segmentation_channels=num_segmentation_channels,
             )
 
             combined_indices, combined_probs, combined_segmentation_fnames = self._output_merger.merge(
@@ -259,7 +261,8 @@ class SegmentationPipeline:
                          patch_size: Tuple[int, int, int],
                          min_blob_size_mmc: Optional[float],
                          background_down_weight_factor: float,
-                         binary_mode: bool) -> Tuple[torch.Tensor, torch.Tensor]:
+                         binary_mode: bool,
+                         num_segmentation_channels: int) -> Tuple[torch.Tensor, torch.Tensor]:
         cropped_sample = {
             IMG: preprocessed_sample[IMG][(slice(None),) + bbox_slices],
             AFFINE: preprocessed_sample[AFFINE],
@@ -273,6 +276,7 @@ class SegmentationPipeline:
             min_blob_size_mmc=min_blob_size_mmc,
             background_down_weight_factor=background_down_weight_factor,
             binary_mode=binary_mode,
+            num_segmentation_channels=num_segmentation_channels,
         )
 
         pred_indices = torch.zeros_like(preprocessed_sample[IMG], dtype=cropped_indices.dtype)

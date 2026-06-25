@@ -1,4 +1,5 @@
 from typing import List, Set, Tuple, Any, Mapping, Callable, Optional, Dict
+import glob
 import re
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import shutil
@@ -19,7 +20,7 @@ def locate_files(*patterns: str) -> List[Tuple[Dict[str, str], List[str]]]:
     # Locate all files matching the primary pattern
     glob_pattern = _user_pattern_to_glob_pattern(primary_pattern)
     re_pattern = _user_pattern_to_re_pattern(primary_pattern)
-    primary_paths: List[str] = fs.glob(glob_pattern)
+    primary_paths = _glob_files(fs, glob_pattern)
     results = []
 
     for primary_path in primary_paths:
@@ -42,6 +43,13 @@ def locate_files(*patterns: str) -> List[Tuple[Dict[str, str], List[str]]]:
             results.append(result)
 
     return results
+
+
+def _glob_files(fs: fsspec.AbstractFileSystem, pattern: str) -> List[str]:
+    if getattr(fs, "protocol", None) in ("file", "local", ("file", "local")):
+        return glob.glob(pattern)
+
+    return fs.glob(pattern)
 
 
 def parmetrized_directory(directory: StrPath, parameters: Mapping[str, Any]) -> str:

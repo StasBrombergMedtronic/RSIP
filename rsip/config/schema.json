@@ -60,6 +60,35 @@
           "title": "Pleura Edge Distance Map",
           "type": "boolean"
         },
+        "airway_signed_edt_distance_map": {
+          "default": false,
+          "title": "Airway Signed Edt Distance Map",
+          "type": "boolean"
+        },
+        "airway_signed_edt_lower_cap": {
+          "default": -20.0,
+          "title": "Airway Signed Edt Lower Cap",
+          "type": "number"
+        },
+        "vessel_signed_edt_distance_map": {
+          "default": false,
+          "title": "Vessel Signed Edt Distance Map",
+          "type": "boolean"
+        },
+        "vessel_signed_edt_lower_cap": {
+          "default": -20.0,
+          "title": "Vessel Signed Edt Lower Cap",
+          "type": "number"
+        },
+        "sampling_center_source": {
+          "default": "segmentation",
+          "enum": [
+            "segmentation",
+            "skeleton"
+          ],
+          "title": "Sampling Center Source",
+          "type": "string"
+        },
         "lesions_rule": {
           "anyOf": [
             {
@@ -296,6 +325,11 @@
           },
           "title": "Additional Input Channels",
           "type": "array"
+        },
+        "auxiliary_output_channels": {
+          "default": 0,
+          "title": "Auxiliary Output Channels",
+          "type": "integer"
         }
       },
       "required": [

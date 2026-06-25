@@ -62,7 +62,12 @@
         "min_voxel_count": 25,
         "sample_weights_fname": "custom-class-weights.json",
         "sample_weight_source": "case",
-        "sample_min_weight": 0.15
+        "sample_min_weight": 0.15,
+        "airway_signed_edt_distance_map": false,
+        "airway_signed_edt_lower_cap": -20.0,
+        "vessel_signed_edt_distance_map": false,
+        "vessel_signed_edt_lower_cap": -20.0,
+        "sampling_center_source": "segmentation"
     },
     "net": {
         "net_type": "DynUNet",
@@ -99,7 +104,8 @@
                     "frangi_black_vesselness": false
                 }
             ]
-        ]
+        ],
+        "auxiliary_output_channels": 0
     },
     "train": {
         "max_num_train_cases": 12,

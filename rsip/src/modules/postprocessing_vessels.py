@@ -326,13 +326,20 @@ def close_lung_mask(mask: np.ndarray, iterations: int) -> np.ndarray:
     if cupy_closed is not None:
         return cupy_closed
 
-    # CPU fallback for small volumes or environments without CuPy. The caller
-    # passes lung | vessel as the ROI, so even weak or missing lung predictions
-    # retain vessel candidates instead of closing an empty mask.
-    return nd.binary_closing(
+    # CPU fallback for small volumes or environments without CuPy. Use a
+    # boundary-preserving closing: dilation sees outside-volume as background,
+    # while erosion sees it as foreground so valid edge slices are not stripped.
+    dilated = nd.binary_dilation(
         mask_bool,
         structure=np.ones((3, 3, 3), dtype=bool),
         iterations=int(iterations),
+        border_value=0,
+    )
+    return nd.binary_erosion(
+        dilated,
+        structure=np.ones((3, 3, 3), dtype=bool),
+        iterations=int(iterations),
+        border_value=1,
     ).astype(bool, copy=False)
 
 
@@ -346,9 +353,10 @@ def _close_lung_mask_cupy(mask: np.ndarray, iterations: int) -> Optional[np.ndar
         work = cp.asarray(mask, dtype=cp.bool_)
         for _ in range(iterations):
             work = cndi.binary_dilation(
-                work, structure=structure, iterations=1)
+                work, structure=structure, iterations=1, border_value=0)
         for _ in range(iterations):
-            work = cndi.binary_erosion(work, structure=structure, iterations=1)
+            work = cndi.binary_erosion(
+                work, structure=structure, iterations=1, border_value=1)
         cp.cuda.Stream.null.synchronize()
         return cp.asnumpy(work).astype(bool, copy=False)
     except Exception:

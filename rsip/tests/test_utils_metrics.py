@@ -11,6 +11,7 @@ from rsip.src.utils import nrrd_io
 from rsip.src.utils.pytorch.metrics import (
     REDUCTION_NONE,
     compute_dice,
+    compute_foreground_metrics,
     compute_masked_dice,
 )
 
@@ -70,6 +71,33 @@ def test_compute_dice_rejects_unknown_reduction():
 
     with pytest.raises(ValueError, match="Unknown reduction mode"):
         compute_dice(y_pred, y_true, num_classes=2, reduction="invalid")
+
+
+
+def test_compute_foreground_metrics_reports_precision_recall_f2_and_ratio():
+    y_pred = torch.tensor([[[[1, 1, 0, 0]]]], dtype=torch.int64)
+    y_true = torch.tensor([[[[1, 0, 1, 0]]]], dtype=torch.int64)
+
+    metrics = compute_foreground_metrics(y_pred, y_true)
+
+    assert torch.isclose(metrics['precision'], torch.tensor(0.5), atol=1e-6)
+    assert torch.isclose(metrics['recall'], torch.tensor(0.5), atol=1e-6)
+    assert torch.isclose(metrics['dice'], torch.tensor(0.5), atol=1e-6)
+    assert torch.isclose(metrics['f2'], torch.tensor(0.5), atol=1e-6)
+    assert torch.isclose(metrics['pred_foreground_ratio'], torch.tensor(0.5), atol=1e-6)
+
+
+def test_compute_foreground_metrics_empty_empty_returns_finite_perfect_scores():
+    y_pred = torch.zeros(1, 1, 2, 2, dtype=torch.int64)
+    y_true = torch.zeros_like(y_pred)
+
+    metrics = compute_foreground_metrics(y_pred, y_true)
+
+    assert metrics['precision'].item() == 1.0
+    assert metrics['recall'].item() == 1.0
+    assert metrics['dice'].item() == 1.0
+    assert metrics['f2'].item() == 1.0
+    assert metrics['pred_foreground_ratio'].item() == 0.0
 
 
 def test_lesion_detection_metric_uses_shared_eligibility_filter():

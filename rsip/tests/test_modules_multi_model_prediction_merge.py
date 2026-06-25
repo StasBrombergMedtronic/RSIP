@@ -78,6 +78,66 @@ def test_model_output_merger_updates_existing_label_probability():
     assert merged_probs[0, 0, 0, 0].item() == pytest.approx(0.4)
 
 
+def test_model_output_merger_replaces_existing_label_with_model_background():
+    merger = ModelOutputMerger()
+    combined_indices = torch.zeros((1, 2, 2, 2), dtype=torch.uint8)
+    combined_indices[0, 0, 0, 0] = 2
+    combined_indices[0, 0, 0, 1] = 2
+    combined_probs = torch.zeros((3, 2, 2, 2), dtype=torch.float32)
+    combined_probs[0] = 1.0
+    combined_probs[2, 0, 0, 0] = 0.8
+    combined_probs[2, 0, 0, 1] = 0.9
+
+    model_indices = torch.zeros_like(combined_indices)
+    model_indices[0, 0, 0, 0] = 1
+    model_probs = torch.zeros((2, 2, 2, 2), dtype=torch.float32)
+    model_probs[1, 0, 0, 0] = 0.7
+    model_probs[1, 0, 0, 1] = 0.2
+
+    merged_indices, merged_probs, merged_names = merger.merge(
+        combined_indices,
+        combined_probs,
+        ["lung_tissue_seg.nii.gz", "lesions_seg.nii.gz"],
+        model_indices,
+        model_probs,
+        ["lesions_seg.nii.gz"],
+    )
+
+    assert merged_names == ["lung_tissue_seg.nii.gz", "lesions_seg.nii.gz"]
+    assert merged_indices[0, 0, 0, 0].item() == 2
+    assert merged_indices[0, 0, 0, 1].item() == 0
+    assert merged_probs[2, 0, 0, 0].item() == pytest.approx(0.7)
+    assert merged_probs[2, 0, 0, 1].item() == pytest.approx(0.2)
+    assert merged_probs[0, 0, 0, 1].item() == pytest.approx(0.8)
+
+
+def test_model_output_merger_preserves_non_target_labels_when_model_predicts_background():
+    merger = ModelOutputMerger()
+    combined_indices = torch.zeros((1, 2, 2, 2), dtype=torch.uint8)
+    combined_indices[0, 0, 0, 0] = 1
+    combined_probs = torch.zeros((3, 2, 2, 2), dtype=torch.float32)
+    combined_probs[0] = 1.0
+    combined_probs[1, 0, 0, 0] = 0.85
+
+    model_indices = torch.zeros_like(combined_indices)
+    model_probs = torch.zeros((2, 2, 2, 2), dtype=torch.float32)
+    model_probs[1, 0, 0, 0] = 0.15
+
+    merged_indices, merged_probs, merged_names = merger.merge(
+        combined_indices,
+        combined_probs,
+        ["vessels_seg.nii.gz", "lesions_seg.nii.gz"],
+        model_indices,
+        model_probs,
+        ["lesions_seg.nii.gz"],
+    )
+
+    assert merged_names == ["vessels_seg.nii.gz", "lesions_seg.nii.gz"]
+    assert merged_indices[0, 0, 0, 0].item() == 1
+    assert merged_probs[1, 0, 0, 0].item() == pytest.approx(0.85)
+    assert merged_probs[2, 0, 0, 0].item() == pytest.approx(0.15)
+
+
 def test_lung_bbox_planner_disabled_and_missing_lung_mask(monkeypatch):
     sample = {IMG: torch.zeros((1, 3, 3, 3)), AFFINE: torch.eye(4)}
     indices = torch.zeros((1, 3, 3, 3), dtype=torch.uint8)

@@ -132,6 +132,11 @@ class DataConfig(ConfigBase):
     include_datasets_for_training: Tuple[str, ...] = ()
     fine_structure_masks: Optional[FineStructureMasksConfig] = None
     pleura_edge_distance_map: bool = False
+    airway_signed_edt_distance_map: bool = False
+    airway_signed_edt_lower_cap: float = -20.0
+    vessel_signed_edt_distance_map: bool = False
+    vessel_signed_edt_lower_cap: float = -20.0
+    sampling_center_source: Literal["segmentation", "skeleton"] = "segmentation"
     lesions_rule: Optional[DynamicFunction[[Path, List[Path]], None]] = None
     orientation: str
     patch_size: Tuple[int, int, int]
@@ -143,6 +148,14 @@ class DataConfig(ConfigBase):
     sample_weights_fname: str = 'class-weights.json'
     sample_weight_source: Optional[str] = None
     sample_min_weight: float = 0.1
+
+    @model_validator(mode='after')
+    def _validate_signed_edt_caps(self):
+        if self.airway_signed_edt_lower_cap > 0:
+            raise ValueError('airway_signed_edt_lower_cap must be non-positive.')
+        if self.vessel_signed_edt_lower_cap > 0:
+            raise ValueError('vessel_signed_edt_lower_cap must be non-positive.')
+        return self
 
     @property
     def num_classes(self) -> int:
@@ -213,6 +226,13 @@ class NetConfig(ConfigBase):
     net_type: Literal["DynUNet", "MedNeXt", "UNeXt", "UNeXt_S"]
     net_kwargs: Dict[str, Any]
     additional_input_channels: Tuple[AdditionalInputConfig, ...] = ()
+    auxiliary_output_channels: int = 0
+
+    @model_validator(mode='after')
+    def _validate_auxiliary_output_channels(self):
+        if self.auxiliary_output_channels < 0:
+            raise ValueError('net.auxiliary_output_channels must be non-negative.')
+        return self
 
 
 class TrainConfig(ConfigBase):
@@ -255,6 +275,14 @@ class Config(ConfigBase):
     train: TrainConfig
     infer: InferenceConfig
 
+    @property
+    def num_segmentation_channels(self) -> int:
+        return 1 if self.train.binary_mode else self.data.num_classes
+
+    @property
+    def num_output_channels(self) -> int:
+        return self.num_segmentation_channels + self.net.auxiliary_output_channels
+
     @model_validator(mode='after')
     def _validate_binary_mode(self):
         if self.train.binary_mode and len(self.data.segmentation_fnames) != 1:
@@ -265,6 +293,42 @@ class Config(ConfigBase):
         )
         if uses_edge_loss and not self.data.pleura_edge_distance_map:
             raise ValueError('EdgeWeightedFNLoss requires data.pleura_edge_distance_map=True. Regenerate prepared data after enabling it.')
+
+        prepared_edt_maps = {
+            'airway-signed-edt-distance-map': self.data.airway_signed_edt_distance_map,
+            'vessel-signed-edt-distance-map': self.data.vessel_signed_edt_distance_map,
+        }
+        signed_edt_loss_names = {
+            'AirwaySignedEDTSmoothL1Loss',
+            'SignedEDTSmoothL1Loss',
+        }
+        for class_weights, (_, loss, loss_kwargs) in self.train.losses:
+            loss_name = loss.__class__.__name__
+            if self.net.auxiliary_output_channels > 0:
+                expected_lengths = {self.num_segmentation_channels, self.num_output_channels}
+                if len(class_weights) not in expected_lengths:
+                    raise ValueError(
+                        'Loss class weight vectors must match either segmentation output channels or total output channels when auxiliary outputs are configured, '
+                        f'got {len(class_weights)} weights for {self.num_segmentation_channels} segmentation outputs and {self.num_output_channels} total outputs.'
+                    )
+            if loss_name in signed_edt_loss_names:
+                distance_map_key = loss_kwargs.get('distance_map_key', 'airway-signed-edt-distance-map')
+                if not prepared_edt_maps.get(distance_map_key, False):
+                    raise ValueError(
+                        f'{loss_name} requires prepared EDT map {distance_map_key}. '
+                        'Regenerate prepared data after enabling it.'
+                    )
+                if len(class_weights) != self.num_output_channels:
+                    raise ValueError(
+                        f'{loss_name} class weights must match total output channels, '
+                        f'got {len(class_weights)} weights for {self.num_output_channels} outputs.'
+                    )
+                for channel in loss_kwargs.get('target_channels') or [0]:
+                    if channel < 0 or channel >= self.num_output_channels:
+                        raise ValueError(
+                            f'{loss_name} target channel {channel} is outside '
+                            f'the configured output channels [0, {self.num_output_channels - 1}].'
+                        )
         return self
 
 

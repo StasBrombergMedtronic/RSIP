@@ -7,11 +7,11 @@ from monai.transforms import RandAffined, Rand3DElasticd, RandFlipd, RandGaussia
 from rsip.src.typings import TensorDict
 from rsip.src.utils.volumes import reduce_contrast_where_masked
 
-from .keys import IMG, TRUE_SEG_INDICES, FINE_STRUCTURE_MASK, PLEURA_EDGE_DISTANCE_MAP
+from .keys import IMG, TRUE_SEG_INDICES, FINE_STRUCTURE_MASK, PLEURA_EDGE_DISTANCE_MAP, AIRWAY_SIGNED_EDT_DISTANCE_MAP, VESSEL_SIGNED_EDT_DISTANCE_MAP
 
 
-SPATIAL_AUG_KEYS = [IMG, TRUE_SEG_INDICES, FINE_STRUCTURE_MASK, PLEURA_EDGE_DISTANCE_MAP]
-SPATIAL_AUG_MODES = ['bilinear', 'nearest', 'nearest', 'bilinear']
+SPATIAL_AUG_KEYS = [IMG, TRUE_SEG_INDICES, FINE_STRUCTURE_MASK, PLEURA_EDGE_DISTANCE_MAP, AIRWAY_SIGNED_EDT_DISTANCE_MAP, VESSEL_SIGNED_EDT_DISTANCE_MAP]
+SPATIAL_AUG_MODES = ['bilinear', 'nearest', 'nearest', 'bilinear', 'bilinear', 'bilinear']
 
 
 def reduce_vessel_contrast(inp: TensorDict, **kwargs) -> None:

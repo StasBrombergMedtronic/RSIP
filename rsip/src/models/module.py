@@ -32,7 +32,8 @@ class SegmentationModule(LightningModule):
                  using_input_seg: bool = False,
                  additional_input_channels: Optional[Sequence[AdditionalInputConfig]] = None,
                  smooth_gt_masks: bool = False,
-                 binary_mode: bool = False):
+                 binary_mode: bool = False,
+                 num_segmentation_channels: Optional[int] = None):
         super().__init__()
         self.save_hyperparameters(ignore=['losses', 'augmentations'])
 
@@ -42,6 +43,14 @@ class SegmentationModule(LightningModule):
         self._weight_decay = weight_decay
         self._lr = lr
         self._num_output_channels = num_output_channels
+        self._num_segmentation_channels = (
+            num_output_channels if num_segmentation_channels is None else num_segmentation_channels)
+        if self._num_segmentation_channels <= 0:
+            raise ValueError(f'num_segmentation_channels must be positive, got {self._num_segmentation_channels}')
+        if self._num_segmentation_channels > self._num_output_channels:
+            raise ValueError(
+                'num_segmentation_channels cannot exceed num_output_channels, '
+                f'got {self._num_segmentation_channels} > {self._num_output_channels}')
         self._binary_mode = binary_mode
         if using_input_seg:
             raise ValueError('Checkpoint requested deprecated input_seg support, which was removed with the ROI pipeline.')
@@ -67,7 +76,12 @@ class SegmentationModule(LightningModule):
             #if ignore_empty_channels:
             #    losses = [(weight, IgnoreEmptyChannelsLossWrapper(loss)) for weight, loss in losses]
 
-            self._weighted_loss = WeightedLossWrapper(losses, ignore_empty_channels, binary_mode=self._binary_mode)
+            self._weighted_loss = WeightedLossWrapper(
+                losses,
+                ignore_empty_channels,
+                binary_mode=self._binary_mode,
+                segmentation_channel_count=self._num_segmentation_channels,
+            )
             loss_module: nn.Module = self._weighted_loss
 
             if self._is_deep_supervision:
@@ -134,7 +148,7 @@ class SegmentationModule(LightningModule):
         # Possibly binarize groundtruth
         batch[TRUE_SEG_INDICES] = batch[TRUE_SEG_INDICES].to(torch.long)
 
-        if self._num_output_channels == 2:
+        if self._num_segmentation_channels == 2:
             batch[TRUE_SEG_INDICES] = binarize(batch[TRUE_SEG_INDICES])
 
 
@@ -143,7 +157,7 @@ class SegmentationModule(LightningModule):
         if self._binary_mode:
             max_allowed_label = 1
         else:
-            max_allowed_label = self._num_output_channels - 1
+            max_allowed_label = self._num_segmentation_channels - 1
         
         if torch.min(batch[TRUE_SEG_INDICES]) < 0 or torch.max(batch[TRUE_SEG_INDICES]) > max_allowed_label:
             print('after aug labels err:', batch['filename'][0] if 'filename' in batch else 'unknown')
@@ -185,7 +199,7 @@ class SegmentationModule(LightningModule):
             # For binary mode: convert indices to float mask (no one-hot)
             y_true = (batch[TRUE_SEG_INDICES] > 0).to(y_pred.dtype)
         else:
-            y_true = one_hot(batch[TRUE_SEG_INDICES], self._num_output_channels).to(y_pred.dtype)
+            y_true = one_hot(batch[TRUE_SEG_INDICES], self._num_segmentation_channels).to(y_pred.dtype)
         if self._smooth_gt_masks:
             y_true = self._smooth_gt_for_loss(y_true)
 
@@ -193,14 +207,15 @@ class SegmentationModule(LightningModule):
 
         # Convert logits to probabilities for output (loss already applied its own softmax/sigmoid internally)
         # Pack results in a dict
+        segmentation_logits = y_pred[:, :self._num_segmentation_channels]
         if self._binary_mode:
             # For binary mode: y_pred is logits, apply sigmoid for probs and threshold
-            pred_probs = torch.sigmoid(y_pred)
+            pred_probs = torch.sigmoid(segmentation_logits)
             prob_thresh = 0.5
             pred_indices = (pred_probs > prob_thresh).to(torch.uint8)
         else:
-            pred_probs = torch.nn.functional.softmax(y_pred, dim=1)
-            pred_indices = torch.argmax(y_pred, dim=1, keepdim=True)
+            pred_probs = torch.nn.functional.softmax(segmentation_logits, dim=1)
+            pred_indices = torch.argmax(segmentation_logits, dim=1, keepdim=True)
         return {LOSS: loss, PRED_SEG_PROBS: pred_probs, PRED_SEG_INDICES: pred_indices}
 
     def _build_network(self, net_type: Union[NetType, str], net_kwargs: Optional[Dict[str, Any]]) -> torch.nn.Module:
@@ -256,7 +271,7 @@ class SegmentationModule(LightningModule):
         ct_channel = tensor[:, 0, ...].detach()
         labels_present = TRUE_SEG_INDICES in batch
         filenames = batch.get('filename') if hasattr(batch, 'get') else None
-        expected_labels = tuple(range(self._num_output_channels))
+        expected_labels = tuple(range(self._num_segmentation_channels))
 
         for sample_idx in range(ct_channel.shape[0]):
             sample_name = self._resolve_sample_name(filenames, sample_idx)

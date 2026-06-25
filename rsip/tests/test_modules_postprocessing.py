@@ -1,6 +1,7 @@
 from rsip.src.modules.typings import PipelineSample
 from rsip.src.modules.postprocessing_vessels import (
     VesselCCReconnectConfig,
+    close_lung_mask,
     filter_small_connected_components,
     reduce_and_reconnect_vessel_mask,
 )
@@ -465,6 +466,16 @@ def test_filter_small_connected_components_removes_tiny_islands():
     assert count == 1
     assert filtered[1, 1, 1]
     assert not filtered[6, 6, 6]
+
+
+def test_close_lung_mask_preserves_boundary_slices():
+    mask = np.ones((8, 8, 8), dtype=bool)
+
+    closed = close_lung_mask(mask, iterations=2)
+
+    assert closed.all()
+    assert closed[0].all()
+    assert closed[-1].all()
 
 
 def test_reduce_and_reconnect_vessel_mask_adds_ct_gated_bridge():
