@@ -2,7 +2,6 @@ import pytest
 import torch
 
 from rsip.src.models.additional_input_channels import (
-    _mip_kernel_from_dimension,
     build_ct_mip_channel,
     build_frangi_channel,
 )
@@ -45,10 +44,6 @@ def test_build_ct_mip_channel_builds_expected_multi_axis_mips():
     assert torch.equal(result[:, 0:1, ...], expected_dim0)
     assert torch.equal(result[:, 1:2, ...], expected_dim2)
 
-
-def test_mip_helpers_return_expected_kernel_and_channel_count():
-    assert _mip_kernel_from_dimension(1, 5) == (1, 5, 1)
-    assert build_ct_mip_channel.channel_count(mip_dimensions=(0, 1, 2)) == 3
 
 
 def test_build_frangi_channel_rejects_invalid_inputs():

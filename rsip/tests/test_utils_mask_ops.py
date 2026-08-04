@@ -199,6 +199,93 @@ def test_numpy_binary_morphology_helpers_and_spherical_closing():
     assert closed_sphere.shape == mask.shape
 
 
+def _filled_lung_mask_test_segmentation() -> np.ndarray:
+    segmentation = np.zeros((25, 25, 25), dtype=np.uint8)
+    segmentation[4:21, 4:21, 4:21] = 1
+    segmentation[9:16, 9:16, 9:16] = 0
+    segmentation[12, 12, 12] = 2
+    segmentation[2, 2, 2] = 1
+    return segmentation
+
+
+def test_create_filled_lung_mask_numpy_uses_gpu_fast_path_for_large_inputs(monkeypatch):
+    segmentation = _filled_lung_mask_test_segmentation()
+    calls = {"count": 0}
+
+    def counted_cupy_impl(*args, **kwargs):
+        calls["count"] += 1
+        return cp.ones_like(args[0], dtype=cp.uint8)
+
+    monkeypatch.setattr(mask_ops, "_MIN_CUPY_FILLED_LUNG_MASK_VOXELS", 0)
+    monkeypatch.setattr(mask_ops, "_create_filled_lung_mask_cupy", counted_cupy_impl)
+
+    actual = mask_ops.create_filled_lung_mask(
+        segmentation,
+        lung_label=1,
+        preserved_labels=(1, 2),
+        closing_radius=2,
+    )
+
+    assert calls["count"] == 1
+    assert np.array_equal(actual, np.ones_like(segmentation, dtype=np.uint8))
+
+
+@pytest.mark.parametrize("force_gpu_failure", [False, True])
+def test_create_filled_lung_mask_numpy_falls_back_to_cpu_when_gpu_skipped_or_fails(
+    monkeypatch,
+    caplog,
+    force_gpu_failure,
+):
+    segmentation = _filled_lung_mask_test_segmentation()
+    expected = mask_ops._create_filled_lung_mask_cpu(
+        segmentation,
+        lung_label=1,
+        preserved_labels=(1, 2),
+        closing_radius=2,
+    )
+
+    if force_gpu_failure:
+        def fail_cupy_impl(*args, **kwargs):
+            raise RuntimeError("forced GPU failure")
+
+        monkeypatch.setattr(mask_ops, "_MIN_CUPY_FILLED_LUNG_MASK_VOXELS", 0)
+        monkeypatch.setattr(mask_ops, "_create_filled_lung_mask_cupy", fail_cupy_impl)
+
+    actual = mask_ops.create_filled_lung_mask(
+        segmentation,
+        lung_label=1,
+        preserved_labels=(1, 2),
+        closing_radius=2,
+    )
+
+    assert np.array_equal(actual, expected)
+    if force_gpu_failure:
+        assert "Falling back to CPU filled lung mask" in caplog.text
+    else:
+        assert "Falling back to CPU filled lung mask" not in caplog.text
+
+
+def test_create_filled_lung_mask_cupy_input_returns_cupy():
+    segmentation = _filled_lung_mask_test_segmentation()
+    expected = mask_ops._create_filled_lung_mask_cpu(
+        segmentation,
+        lung_label=1,
+        preserved_labels=(1, 2),
+        closing_radius=2,
+    )
+    segmentation_cp = cp.asarray(segmentation)
+    actual_cp = mask_ops.create_filled_lung_mask(
+        segmentation_cp,
+        lung_label=1,
+        preserved_labels=(1, 2),
+        closing_radius=2,
+    )
+
+    assert isinstance(actual_cp, cp.ndarray)
+    assert actual_cp.dtype == cp.uint8
+    assert np.array_equal(cp.asnumpy(actual_cp), expected)
+
+
 def test_cupy_binary_helpers_cover_structure_sphere_fill_and_gray_dilation():
     volume = np.zeros((5, 5, 5), dtype=np.uint8)
     volume[1:4, 1:4, 1:4] = 1

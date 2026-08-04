@@ -107,7 +107,3 @@ def test_lung_paths_finder_geodesics_empty_target_and_ndarray_travel_time(monkey
     assert result[1][0, 0, 0] == 0
     assert np.all(result[2] == 2)
     assert np.all(result[3] == 3)
-
-
-if __name__ == '__main__':
-    test_vessel_tree()

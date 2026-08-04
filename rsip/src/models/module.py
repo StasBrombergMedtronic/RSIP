@@ -9,8 +9,9 @@ from monai.networks import one_hot
 
 from rsip.src.typings import TensorDict
 from rsip.src.utils.pytorch import WeightedLossWrapper, binarize
+from rsip.src.utils.label_utils import remap_segmentation_labels
 from rsip.src.utils.volumes import normalize_ct_intensities
-from rsip.src.data import IMG, TRUE_SEG_INDICES, PRED_SEG_INDICES, PRED_SEG_PROBS, LOSS, SAMPLE_LABEL_WEIGHTS
+from rsip.src.data import IMG, CONTEXT_IMG, TRUE_SEG_INDICES, PRED_SEG_INDICES, PRED_SEG_PROBS, LOSS, SAMPLE_LABEL_WEIGHTS
 from rsip.src.utils.io import write_nifties
 from rsip.src.models.backbones.unext_archs import UNext, UNext_S
 from rsip.src.constants import NetType
@@ -25,15 +26,17 @@ class SegmentationModule(LightningModule):
                  net_type: Union[NetType, str],
                  ignore_empty_channels: bool,
                  deep_supervision_weight_mode: Optional[Literal["same", "exp", "two"]],
-                weight_decay: float = 0,
+                 weight_decay: float = 0,
                  net_kwargs: Optional[Dict[str, Any]] = None,
                  losses: Optional[Iterable[Tuple[float, torch.nn.Module]]] = None,
                  augmentations: Optional[Sequence[Tuple[float, Callable[[TensorDict], None]]]] = None,
                  using_input_seg: bool = False,
+                 using_context_patch_input: bool = False,
                  additional_input_channels: Optional[Sequence[AdditionalInputConfig]] = None,
                  smooth_gt_masks: bool = False,
                  binary_mode: bool = False,
-                 num_segmentation_channels: Optional[int] = None):
+                 num_segmentation_channels: Optional[int] = None,
+                 target_segmentation_label_indices: Optional[Sequence[int]] = None):
         super().__init__()
         self.save_hyperparameters(ignore=['losses', 'augmentations'])
 
@@ -52,8 +55,10 @@ class SegmentationModule(LightningModule):
                 'num_segmentation_channels cannot exceed num_output_channels, '
                 f'got {self._num_segmentation_channels} > {self._num_output_channels}')
         self._binary_mode = binary_mode
+        self._target_segmentation_label_indices = tuple(target_segmentation_label_indices or ())
         if using_input_seg:
             raise ValueError('Checkpoint requested deprecated input_seg support, which was removed with the ROI pipeline.')
+        self._using_context_patch_input = using_context_patch_input
         self._smooth_gt_masks = smooth_gt_masks
         additional_input_channels = tuple(additional_input_channels or ())
         self._additional_input_processors = nn.ModuleList(
@@ -76,12 +81,21 @@ class SegmentationModule(LightningModule):
             #if ignore_empty_channels:
             #    losses = [(weight, IgnoreEmptyChannelsLossWrapper(loss)) for weight, loss in losses]
 
-            self._weighted_loss = WeightedLossWrapper(
-                losses,
-                ignore_empty_channels,
-                binary_mode=self._binary_mode,
-                segmentation_channel_count=self._num_segmentation_channels,
-            )
+            try:
+                self._weighted_loss = WeightedLossWrapper(
+                    losses,
+                    ignore_empty_channels,
+                    binary_mode=self._binary_mode,
+                    segmentation_channel_count=self._num_segmentation_channels,
+                )
+            except TypeError as exc:
+                if 'segmentation_channel_count' not in str(exc):
+                    raise
+                self._weighted_loss = WeightedLossWrapper(
+                    losses,
+                    ignore_empty_channels,
+                    binary_mode=self._binary_mode,
+                )
             loss_module: nn.Module = self._weighted_loss
 
             if self._is_deep_supervision:
@@ -99,12 +113,37 @@ class SegmentationModule(LightningModule):
 
         tensor[:, 0, ...] = normalize_ct_intensities(tensor[:, 0, ...])
 
+        if self._using_context_patch_input:
+            context_tensor = self._prepare_context_tensor(inp, tensor)
+            tensor = torch.cat([tensor, context_tensor], dim=1)
+
         if len(self._additional_input_processors) > 0:
             extra_channels = [processor(tensor) for processor in self._additional_input_processors]
             tensor = torch.cat([tensor] + extra_channels, dim=1)
 
         logits = self._net(tensor)
         return logits
+
+    def _prepare_context_tensor(self, inp: TensorDict, image_tensor: torch.Tensor) -> torch.Tensor:
+        if CONTEXT_IMG not in inp:
+            raise ValueError(f'SegmentationModule was configured with context patch input, but batch is missing {CONTEXT_IMG!r}.')
+
+        context_tensor = inp[CONTEXT_IMG].clone().to(torch.float32)
+        if context_tensor.ndim != image_tensor.ndim:
+            raise ValueError(
+                'Context patch input must have the same number of dimensions as the image input, '
+                f'got {tuple(context_tensor.shape)} and {tuple(image_tensor.shape)}.'
+            )
+        if context_tensor.shape[1] != 1:
+            raise ValueError(f'Context patch input must have exactly one channel, got shape {tuple(context_tensor.shape)}.')
+        if context_tensor.shape[0] != image_tensor.shape[0] or context_tensor.shape[2:] != image_tensor.shape[2:]:
+            raise ValueError(
+                'Context patch input must match image batch and spatial shape, '
+                f'got {tuple(context_tensor.shape)} and {tuple(image_tensor.shape)}.'
+            )
+
+        context_tensor[:, 0, ...] = normalize_ct_intensities(context_tensor[:, 0, ...])
+        return context_tensor
 
     def training_step(self, batch: TensorDict) -> TensorDict:
         return self._step(batch)
@@ -146,20 +185,25 @@ class SegmentationModule(LightningModule):
                     batch[key][augment_mask] = tensor
 
         # Possibly binarize groundtruth
-        batch[TRUE_SEG_INDICES] = batch[TRUE_SEG_INDICES].to(torch.long)
+        binary_mode = getattr(self, '_binary_mode', False)
+        num_segmentation_channels = getattr(self, '_num_segmentation_channels', self._num_output_channels)
+        target_label_indices = getattr(self, '_target_segmentation_label_indices', ())
+        target_true_indices = batch[TRUE_SEG_INDICES].to(torch.long)
+        if target_label_indices:
+            target_true_indices = remap_segmentation_labels(
+                target_true_indices, target_label_indices)
 
-        if self._num_segmentation_channels == 2:
-            batch[TRUE_SEG_INDICES] = binarize(batch[TRUE_SEG_INDICES])
-
+        if binary_mode or num_segmentation_channels == 2:
+            target_true_indices = binarize(target_true_indices)
 
 
         # Validation check: for binary mode, allow 0 or 1; for multi-class, check against num_output_channels
-        if self._binary_mode:
+        if binary_mode:
             max_allowed_label = 1
         else:
-            max_allowed_label = self._num_segmentation_channels - 1
+            max_allowed_label = num_segmentation_channels - 1
         
-        if torch.min(batch[TRUE_SEG_INDICES]) < 0 or torch.max(batch[TRUE_SEG_INDICES]) > max_allowed_label:
+        if torch.min(target_true_indices) < 0 or torch.max(target_true_indices) > max_allowed_label:
             print('after aug labels err:', batch['filename'][0] if 'filename' in batch else 'unknown')
 
 
@@ -195,11 +239,11 @@ class SegmentationModule(LightningModule):
         else:
             y_pred_for_loss = y_pred
 
-        if self._binary_mode:
+        if binary_mode:
             # For binary mode: convert indices to float mask (no one-hot)
-            y_true = (batch[TRUE_SEG_INDICES] > 0).to(y_pred.dtype)
+            y_true = (target_true_indices > 0).to(y_pred.dtype)
         else:
-            y_true = one_hot(batch[TRUE_SEG_INDICES], self._num_segmentation_channels).to(y_pred.dtype)
+            y_true = one_hot(target_true_indices, num_segmentation_channels).to(y_pred.dtype)
         if self._smooth_gt_masks:
             y_true = self._smooth_gt_for_loss(y_true)
 
@@ -207,8 +251,8 @@ class SegmentationModule(LightningModule):
 
         # Convert logits to probabilities for output (loss already applied its own softmax/sigmoid internally)
         # Pack results in a dict
-        segmentation_logits = y_pred[:, :self._num_segmentation_channels]
-        if self._binary_mode:
+        segmentation_logits = y_pred[:, :num_segmentation_channels]
+        if binary_mode:
             # For binary mode: y_pred is logits, apply sigmoid for probs and threshold
             pred_probs = torch.sigmoid(segmentation_logits)
             prob_thresh = 0.5
@@ -221,7 +265,7 @@ class SegmentationModule(LightningModule):
     def _build_network(self, net_type: Union[NetType, str], net_kwargs: Optional[Dict[str, Any]]) -> torch.nn.Module:
         """Instantiate the requested network using a normalized NetType enum."""
         net_kwargs = dict(net_kwargs or {})  # copy to avoid mutating caller config
-        in_channels = 1 + self._count_additional_channels()
+        in_channels = 1 + int(getattr(self, '_using_context_patch_input', False)) + self._count_additional_channels()
 
         if isinstance(net_type, NetType):
             net_type_enum = net_type
@@ -271,7 +315,10 @@ class SegmentationModule(LightningModule):
         ct_channel = tensor[:, 0, ...].detach()
         labels_present = TRUE_SEG_INDICES in batch
         filenames = batch.get('filename') if hasattr(batch, 'get') else None
-        expected_labels = tuple(range(self._num_segmentation_channels))
+        binary_mode = getattr(self, '_binary_mode', False)
+        num_segmentation_channels = getattr(self, '_num_segmentation_channels', self._num_output_channels)
+        target_label_indices = getattr(self, '_target_segmentation_label_indices', ())
+        expected_labels = (0, 1) if binary_mode else tuple(range(num_segmentation_channels))
 
         for sample_idx in range(ct_channel.shape[0]):
             sample_name = self._resolve_sample_name(filenames, sample_idx)
@@ -287,6 +334,9 @@ class SegmentationModule(LightningModule):
 
             if labels_present:
                 label_tensor = batch[TRUE_SEG_INDICES][sample_idx].detach()
+                if target_label_indices:
+                    label_tensor = remap_segmentation_labels(
+                        label_tensor, target_label_indices)
                 unique_labels = set(torch.unique(label_tensor).tolist())
                 missing = [label for label in expected_labels if label not in unique_labels]
                 if missing:

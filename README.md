@@ -1,5 +1,8 @@
 # Lungs
 
+CPMNetV2 lesion detection uses the normal model commands; see the
+[CPMNetV2 integration guide](rsip/docs/cpmnetv2.md).
+
 ## Background
 
 This repository provides code for automated segmentation lungs CT images, as well as extracting centerlines along the segmented vessels.
@@ -61,6 +64,8 @@ This script is a preliminary step of the model training process. It takes all th
 Held-out test cases are defined in `rsip/data/test_set_cases.csv` and are excluded during preparation even though they now reside alongside the rest of the raw cases.
 
 The particular transformations depend on the `data` section of the relevant configuration, and the transformed dataset would be stored seperately for each data configuration combination.
+
+See `rsip/config/README.md` for the experiment config reference, including label/output-channel semantics and all top-level config fields.
 
 #### `scripts/models/train.py`
 

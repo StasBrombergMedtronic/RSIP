@@ -165,6 +165,25 @@ def test_convert_ct_volume_to_sample_uses_volume_converter(monkeypatch):
     assert torch.equal(sample.affine, affine)
 
 
+def test_convert_ct_volume_to_sample_restores_medtronic_hu(monkeypatch):
+    volume = torch.tensor([0, 1023, 1623], dtype=torch.uint16).reshape(1, 1, 1, 3)
+    affine = torch.eye(4)
+
+    monkeypatch.setattr(
+        io_module,
+        "convert_ctvolume_to_volume_and_affine",
+        lambda ctvolume: (volume, affine),
+    )
+
+    sample = ConvertCtVolumeToSample()(object())
+
+    assert sample.volumes[IMG].dtype == torch.float32
+    assert torch.equal(
+        sample.volumes[IMG],
+        torch.tensor([-1023.0, 0.0, 600.0]).reshape(1, 1, 1, 3),
+    )
+
+
 def test_sample_to_volume_tree_and_array_writes_debug_outputs(tmp_path, monkeypatch):
     writes = []
 
@@ -264,7 +283,3 @@ def test_worker_and_volume_to_mesh_forward_to_visualizer(monkeypatch):
     assert any(call[0] == "lines" for call in calls)
     assert any(call[0] == "show" for call in calls)
     assert mesh == "mesh-result"
-
-
-if __name__ == "__main__":
-    test_read_volumes_and_write_results_roundtrip_nifti()

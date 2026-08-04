@@ -1,5 +1,5 @@
 from functools import partial
-from typing import Annotated, Callable, Tuple, Type, TypeVar, Generic, Dict, Any, ParamSpec
+from typing import Annotated, Callable, Tuple, Type, TypeVar, Generic, Dict, Any, Optional, ParamSpec
 from typing_extensions import Self
 from importlib import import_module
 import json
@@ -18,13 +18,13 @@ class ConfigBase(BaseModel, Generic[R]):
     model_config = ConfigDict(arbitrary_types_allowed=True, validate_default=True)
 
     @classmethod
-    def from_path(cls: Type[T], path: StrPath, **kwargs: Any) -> T:
+    def from_path(cls: Type[T], path: StrPath, *, validation_context: Optional[Dict[str, Any]] = None, **kwargs: Any) -> T:
         with open(path, 'rt') as fp:
             obj = json.load(fp)
 
         _set_into_mapping(obj, **kwargs)
 
-        return cls(**obj)
+        return cls.model_validate(obj, context=validation_context)
 
     def to_path(self, path: StrPath) -> None:
         Path(path).parent.mkdir(exist_ok=True, parents=True)
@@ -32,11 +32,11 @@ class ConfigBase(BaseModel, Generic[R]):
         with open(path, 'wt') as fp:
             json.dump(self.model_dump(), fp, indent=4)
 
-    def replace(self, **kwargs: Any) -> Self:
+    def replace(self, *, validation_context: Optional[Dict[str, Any]] = None, **kwargs: Any) -> Self:
         mapping = self.model_dump()
         _set_into_mapping(mapping, **kwargs)
 
-        return self.__class__(**mapping)
+        return self.__class__.model_validate(mapping, context=validation_context)
 
 
 def _set_into_mapping(mapping, **other: Any) -> None:

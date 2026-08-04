@@ -1,10 +1,11 @@
-from typing import Callable, Tuple, Sequence, Any
+from typing import Callable, Tuple, Sequence, Any, Optional
 
 import torch
 from monai.utils import ensure_tuple_size
-from monai.inferers import PatchInferer, SlidingWindowSplitter, AvgMerger
+from monai.inferers import PatchInferer, SlidingWindowSplitter, AvgMerger, Splitter
 
 from rsip.src.typings import TensorDict
+from rsip.src.utils.volumes.context import crop_and_downsample_context_patch
 
 
 class GaussianMerger(AvgMerger):
@@ -87,16 +88,100 @@ class PatchInfererd(PatchInferer):
         return super().__call__(inputs, network_tensor_to_tensordict_adapter, *args, **kwargs)
 
 
+class ContextPatchSplitter(Splitter):
+    def __init__(
+        self,
+        splitter: SlidingWindowSplitter,
+        patch_size: Tuple[int, int, int],
+        context_patch_scale: Tuple[float, float, float],
+        context_source: torch.Tensor,
+        location_offset: Tuple[int, int, int],
+    ) -> None:
+        super().__init__(patch_size, device=splitter.device)
+        self._splitter = splitter
+        self._patch_size = tuple(int(size) for size in patch_size)
+        self._context_patch_scale = tuple(float(scale) for scale in context_patch_scale)
+        self._context_source = context_source
+        self._location_offset = tuple(int(offset) for offset in location_offset)
+
+    def __call__(self, inputs: torch.Tensor):
+        if self._context_source.shape[0] != inputs.shape[0]:
+            raise ValueError(
+                'context_source batch size must match inputs batch size, '
+                f'got {self._context_source.shape[0]} and {inputs.shape[0]}.'
+            )
+
+        for patch, location in self._splitter(inputs):
+            center = tuple(
+                int(loc) + offset + size // 2
+                for loc, offset, size in zip(location, self._location_offset, self._patch_size)
+            )
+            context_patch = crop_and_downsample_context_patch(
+                self._context_source,
+                center,
+                self._patch_size,
+                self._context_patch_scale,
+                pad_value=-1000.0,
+            ).to(device=patch.device, dtype=patch.dtype)
+            yield torch.cat([patch, context_patch], dim=1), location
+
+    def get_input_shape(self, inputs: Any) -> tuple:
+        return self._splitter.get_input_shape(inputs)
+
+    def get_padded_shape(self, inputs: Any) -> tuple:
+        return self._splitter.get_padded_shape(inputs)
+
+
 def infer_patchwise(
     keys: Sequence[str],
     model: Callable[[TensorDict], torch.Tensor],
     inp: TensorDict,
     patch_size: Tuple[int, int, int],
+    *,
+    context_patch_scale: Optional[Tuple[float, float, float]] = None,
+    context_source: Optional[torch.Tensor] = None,
+    context_location_offset: Tuple[int, int, int] = (0, 0, 0),
+    context_key: Optional[str] = None,
 ) -> torch.Tensor:
     """Run patch inference using the only supported sliding-window strategy."""
 
-    splitter = SlidingWindowSplitter(patch_size, overlap=0.5, pad_value=-1000)
-    inferer = PatchInfererd(keys, splitter, AvgMerger, postprocessing=lambda patch: patch.to('cpu'), device='cpu')
-    result = inferer(inp, model)
+    channels = []
+    inputs_ = []
+    infer_keys = list(keys)
+
+    for key in keys:
+        input_ = inp[key]
+        channels.append(input_.size(1))
+        inputs_.append(input_)
+
+    inputs = torch.cat(inputs_, dim=1)
+    splitter: Any = SlidingWindowSplitter(patch_size, overlap=0.5, pad_value=-1000)
+
+    if context_patch_scale is not None:
+        if context_source is None:
+            raise ValueError('context_source is required when context_patch_scale is provided.')
+        if context_key is None:
+            raise ValueError('context_key is required when context_patch_scale is provided.')
+        if context_source.ndim == 4:
+            context_source = context_source.unsqueeze(0)
+        if context_source.ndim != 5:
+            raise ValueError(f'context_source must be shaped (B, C, D, H, W), got {tuple(context_source.shape)}.')
+        channels.append(context_source.size(1))
+        infer_keys.append(context_key)
+        splitter = ContextPatchSplitter(
+            splitter,
+            patch_size,
+            context_patch_scale,
+            context_source,
+            context_location_offset,
+        )
+
+    def network_tensor_to_tensordict_adapter(patch, *args_, **kwargs_):
+        patch = torch.split(patch, channels, dim=1)
+        patch = dict(zip(infer_keys, patch))
+        return model(patch, *args_, **kwargs_)
+
+    inferer = PatchInferer(splitter, AvgMerger, postprocessing=lambda patch: patch.to('cpu'), device='cpu')
+    result = inferer(inputs, network_tensor_to_tensordict_adapter)
 
     return result

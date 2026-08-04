@@ -63,22 +63,22 @@ def test_extract_segment_mask_supports_3d_and_4d_layouts():
     seg4d_list_first[1, 0, 0, 0] = 7
     assert extract_segment_mask_by_value(
         seg4d_list_first,
-        {"kinds": ["list", "domain", "domain", "domain"]},
-        label_value=7,
-        layer=1,
+        [{"kinds": ["list", "domain", "domain", "domain"]}],
+        label_value=[7],
+        layer=[1],
     )[0, 0, 0]
 
     seg4d_list_last = np.zeros((4, 2, 2, 2), dtype=np.uint8)
     seg4d_list_last[0, 0, 0, 1] = 5
     assert extract_segment_mask_by_value(
         seg4d_list_last,
-        {"kinds": ["domain", "domain", "domain", "list"]},
-        label_value=5,
-        layer=1,
+        [{"kinds": ["domain", "domain", "domain", "list"]}],
+        label_value=[5],
+        layer=[1],
     )[0, 0, 0]
-
     with pytest.raises(ValueError, match="3D or 4D"):
-        extract_segment_mask_by_value(np.zeros((2, 2)), {}, 1, 0)
+        extract_segment_mask_by_value(
+            np.zeros((2, 2)), [{}], label_value=[1], layer=[0])
 
 
 def test_merge_and_collapse_segmentation_masks_cover_supported_shapes():
@@ -88,19 +88,27 @@ def test_merge_and_collapse_segmentation_masks_cover_supported_shapes():
         NrrdSegment(1, "Segment1", "b", 2, 1),
     ]
 
-    assert np.array_equal(merge_segment_masks(seg3d, {}, segments), seg3d > 0)
+    # merge_segment_masks returns a boolean mask combining the given segments
+    expected_merged_3d = np.array([[[False, True], [True, False]]], dtype=bool)
+    assert np.array_equal(merge_segment_masks(
+        seg3d, {}, segments), expected_merged_3d)
     assert np.array_equal(collapse_segmentation_to_mask(seg3d, {}), seg3d > 0)
 
     seg4d = np.zeros((2, 1, 2, 2), dtype=np.uint8)
     seg4d[0, 0, 0, 0] = 1
     seg4d[1, 0, 1, 1] = 2
-    expected = np.array([[[True, False], [False, True]]])
+    # merge_segment_masks for 4D with segments having label values 1 and 2 should combine layers
+    expected_merged_4d = np.array([[[True, False], [False, True]]], dtype=bool)
 
     assert np.array_equal(
         merge_segment_masks(seg4d, {"kinds": ["list"]}, segments),
-        expected,
+        expected_merged_4d,
     )
-    assert np.array_equal(collapse_segmentation_to_mask(seg4d, {"kinds": ["list"]}), expected)
+    # collapse_segmentation_to_mask should return boolean mask of any non-zero values
+    expected_collapsed_4d = np.array(
+        [[[True, False], [False, True]]], dtype=bool)
+    assert np.array_equal(collapse_segmentation_to_mask(
+        seg4d, {"kinds": ["list"]}), expected_collapsed_4d)
 
     seg4d_last = np.zeros((3, 2, 2, 2), dtype=np.uint8)
     seg4d_last[0, 0, 0, 0] = 1
@@ -109,7 +117,8 @@ def test_merge_and_collapse_segmentation_masks_cover_supported_shapes():
     expected_last[0, 0, 0] = True
     expected_last[2, 1, 1] = True
     assert np.array_equal(
-        collapse_segmentation_to_mask(seg4d_last, {"kinds": ["domain", "domain", "domain", "list"]}),
+        collapse_segmentation_to_mask(
+            seg4d_last, {"kinds": ["domain", "domain", "domain", "list"]}),
         expected_last,
     )
 
@@ -130,7 +139,8 @@ def test_load_segmentation_nrrd_mask_filters_segments_and_reorients(monkeypatch,
         "Segment1_LabelValue": 2,
     }
 
-    monkeypatch.setattr(nrrd_io, "read_nrrd", lambda path: (segmentation, header))
+    monkeypatch.setattr(nrrd_io, "read_nrrd",
+                        lambda path: (segmentation, header))
     monkeypatch.setattr(nrrd_io, "nrrd_affine_to_ras", lambda hdr: np.eye(4))
 
     calls = {}
@@ -154,14 +164,17 @@ def test_load_segmentation_nrrd_mask_filters_segments_and_reorients(monkeypatch,
 
 
 def test_load_segmentation_nrrd_mask_uses_collapse_and_requires_affine(monkeypatch, tmp_path: Path):
-    monkeypatch.setattr(nrrd_io, "read_nrrd", lambda path: (np.ones((1, 1, 1), dtype=np.uint8), {}))
+    monkeypatch.setattr(nrrd_io, "read_nrrd", lambda path: (
+        np.ones((1, 1, 1), dtype=np.uint8), {}))
     monkeypatch.setattr(nrrd_io, "nrrd_affine_to_ras", lambda header: None)
 
     with pytest.raises(ValueError, match="Could not infer affine"):
         load_segmentation_nrrd_mask(tmp_path / "seg.nrrd", target_axcodes=None)
 
-    monkeypatch.setattr(nrrd_io, "nrrd_affine_to_ras", lambda header: np.eye(4))
-    mask, affine = load_segmentation_nrrd_mask(tmp_path / "seg.nrrd", target_axcodes=None)
+    monkeypatch.setattr(nrrd_io, "nrrd_affine_to_ras",
+                        lambda header: np.eye(4))
+    mask, affine = load_segmentation_nrrd_mask(
+        tmp_path / "seg.nrrd", target_axcodes=None)
 
     assert mask.shape == (1, 1, 1)
     assert mask[0, 0, 0] == 1
@@ -208,8 +221,10 @@ def test_reorient_array_and_nrrd_affine_to_ras_paths():
 
 def test_nrrd_affine_to_ras_invalid_headers_and_space_transform_defaults():
     assert nrrd_affine_to_ras({}) is None
-    assert nrrd_affine_to_ras({"space directions": ["bad"], "space origin": [0, 0, 0]}) is None
-    assert nrrd_affine_to_ras({"space directions": np.ones((2, 2)), "space origin": [0, 0, 0]}) is None
+    assert nrrd_affine_to_ras(
+        {"space directions": ["bad"], "space origin": [0, 0, 0]}) is None
+    assert nrrd_affine_to_ras({"space directions": np.ones(
+        (2, 2)), "space origin": [0, 0, 0]}) is None
 
     assert np.array_equal(_space_affine_to_ras(None), np.eye(4))
     assert np.array_equal(_space_affine_to_ras("right-anterior"), np.eye(4))

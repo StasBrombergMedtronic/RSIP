@@ -338,7 +338,7 @@ def test_velocity_map_factory_hu_mode_adds_expanded_region_target_boost_and_prob
     )
     monkeypatch.setattr(
         "rsip.src.centerlines.factories.skeletonize",
-        lambda arr: np.zeros_like(arr, dtype=bool),
+        lambda arr, method=None: np.zeros_like(arr, dtype=bool),
     )
 
     factory = VelocityMapFactory(
@@ -378,7 +378,10 @@ def test_velocity_map_factory_distance_mode_uses_distance_and_skeleton_priority(
 
     skeleton = np.zeros_like(seg, dtype=bool)
     skeleton[2, 2, 2] = True
-    monkeypatch.setattr("rsip.src.centerlines.factories.skeletonize", lambda arr: skeleton)
+    monkeypatch.setattr(
+        "rsip.src.centerlines.factories.skeletonize",
+        lambda arr, method=None: skeleton,
+    )
     monkeypatch.setattr("rsip.src.centerlines.factories.np.random.randn", lambda n: np.zeros(n, dtype=np.float32))
 
     factory = VelocityMapFactory(velocity_in_seg=VelocityInSeg.DIST_FROM_BOUNDARY)
@@ -423,7 +426,7 @@ def test_velocity_map_factory_closing_shell_receives_target_neighborhood_velocit
     )
     monkeypatch.setattr(
         "rsip.src.centerlines.factories.skeletonize",
-        lambda arr: np.zeros_like(arr, dtype=bool),
+        lambda arr, method=None: np.zeros_like(arr, dtype=bool),
     )
 
     factory = VelocityMapFactory(
@@ -448,8 +451,3 @@ def test_velocity_map_factory_rejects_unknown_velocity_mode():
 
     with pytest.raises(ValueError, match="Unknown velocity_in_seg"):
         factory.make_velocity_map(scan, seg)
-
-
-if __name__ == "__main__":
-    test_endpoint_map_factory_skeleton_method_filters_target_and_boundaries()
-    test_velocity_map_factory_rejects_unknown_velocity_mode()

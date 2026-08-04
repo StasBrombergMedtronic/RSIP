@@ -97,7 +97,3 @@ def test_iter_patch_centers_covering_segmentation_yields_sparse_covering_points(
     result = list(iter_patch_centers_covering_segmentation(seg, patch_size=(2, 2, 2)))
 
     assert result == [(0, 0, 0), (4, 4, 4)]
-
-
-if __name__ == '__main__':
-    test_sample_points_on_segmentation_returns_all_points_when_request_exceeds_count()

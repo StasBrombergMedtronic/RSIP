@@ -2,6 +2,10 @@ from rsip.src.modules import PipelineSample, SegmentationPipeline
 
 from typing import Annotated, Set
 from pathlib import Path
+from functools import partial
+import inspect
+import logging
+from time import perf_counter
 
 import typer
 from typer import Option
@@ -15,17 +19,41 @@ from rsip.src.utils.data_manager import DataManager
 from rsip.src.utils.case_lists import normalize_case_id, read_case_ids_csv, read_case_ids_txt
 from rsip.src.utils.io import load_pretrained_model_weights
 from rsip.src.config import Config
-from rsip.src.data import SegmentationDataModule, RAW_IMG_PATTERN, RAW_SEG_PATTERN_BASE, TRAIN_IMG_PATTERN, TRAIN_TRUE_SEG_PATTERN, CASE_ID, \
-    IMG, TRUE_SEG_INDICES, AFFINE, PRED_SEG_INDICES, PRED_SEG_PROBS, TRAIN_FINE_MASK_PATTERN, TRAIN_PLEURA_EDGE_DISTANCE_MAP_PATTERN, TRAIN_AIRWAY_SIGNED_EDT_DISTANCE_MAP_PATTERN, TRAIN_VESSEL_SIGNED_EDT_DISTANCE_MAP_PATTERN
-from rsip.src.models import SegmentationModule, SegmentationCallback
+from rsip.src.data import SegmentationDataModule, CPMNetV2DataModule, RAW_IMG_PATTERN, RAW_SEG_PATTERN_BASE, TRAIN_IMG_PATTERN, TRAIN_CONTEXT_IMG_PATTERN, TRAIN_TRUE_SEG_PATTERN, CASE_ID, SERIES, CPM_TRAIN_IMG_PATTERN, \
+    IMG, TRUE_SEG_INDICES, AFFINE, PRED_SEG_INDICES, PRED_SEG_PROBS, TRAIN_FINE_MASK_PATTERN, TRAIN_PLEURA_EDGE_DISTANCE_MAP_PATTERN, TRAIN_PLEURA_SIGNED_EDT_DISTANCE_MAP_PATTERN, TRAIN_AIRWAY_SIGNED_EDT_DISTANCE_MAP_PATTERN, TRAIN_VESSEL_SIGNED_EDT_DISTANCE_MAP_PATTERN
+from rsip.src.models import SegmentationModule, CPMNetV2Module, SegmentationCallback
+from rsip.src.data.cpmnetv2 import materialize_original_class_masks
+
+
+def _bind_context_patch_scale(augmentations, context_patch_scale):
+    if context_patch_scale is None:
+        return augmentations
+
+    bound = []
+    for probability, augmentation in augmentations:
+        if _accepts_context_patch_scale(augmentation):
+            augmentation = partial(
+                augmentation, context_patch_scale=context_patch_scale)
+        bound.append((probability, augmentation))
+    return bound
+
+
+def _accepts_context_patch_scale(augmentation) -> bool:
+    try:
+        return 'context_patch_scale' in inspect.signature(augmentation).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def main(gpu: Annotated[int, Option(prompt=True, min=0)],
-         experiment_manager: Annotated[ExperimentManager, Option(prompt=True)] = ExperimentManager.CLEARML.value,
+         experiment_manager: Annotated[ExperimentManager, Option(
+             prompt=True)] = ExperimentManager.CLEARML.value,
          experiment_name: Annotated[str, Option(prompt=True)] = '',
-         scan_directory: Annotated[str, Option(prompt=True)] = '/NAS/Medical/Lungs/Medtronic/lung_seg/data_nii/',
-         patch_directory: Annotated[str, Option(prompt=True)] = '/projects/mdt_lungs_seg/ssd/data_prepared/',
-         config_path: Annotated[Path, Option(help='Path to the training config JSON.')] = MAIN_CONFIG_FILENAME) -> None:
+         scan_directory: Annotated[str, Option(
+             prompt=True)] = '/NAS/Medical/Lungs/Medtronic/lung_seg/data_nii/',
+         patch_directory: Annotated[str, Option(
+             prompt=True)] = '/projects/mdt_lungs_seg/ssd/data_prepared/',
+         config_path: Annotated[Path, Option(help='Path to the training config JSON.', prompt=True)] = "/workspace/rsip/config/main.json") -> None:
     """Train a vessel segmentation model from scratch using previously prepared data.
 
             Besides the core PyTorch Lightning loop, the script now:
@@ -46,26 +74,46 @@ def main(gpu: Annotated[int, Option(prompt=True, min=0)],
                     config_path: Config JSON to load. Different loss experiment configs can reuse one prepared dataset when their `data` sections match.
             """
     cfg = Config.from_path(config_path)
+    is_detection = cfg.data.pipeline_kind == 'detection-based'
     callbacks = []
     training_cases, validation_cases, test_cases = set(), set(), set()
     held_out_case_ids = read_case_ids_csv(TEST_SET_CASES_FILENAME)
     metrics_case_ids = read_case_ids_txt(TEST_CASES_FOR_CLEARML_FILENAME)
     _validate_metrics_case_ids(metrics_case_ids, held_out_case_ids)
+    if cfg.train.max_num_clearml_test_cases is not None:
+        metrics_case_ids = set(sorted(metrics_case_ids)[
+            :cfg.train.max_num_clearml_test_cases])
     has_fine_mask = cfg.data.fine_structure_masks is not None and cfg.data.fine_structure_masks.has_any_masks()
+    has_context_patch = cfg.data.context_patch_scale is not None
+    has_pleura_edge_map = cfg.data.edt_maps.pleura_edge_distance_map
+    has_pleura_signed_edt_map = cfg.data.edt_maps.pleura_signed_edt_distance_map
+    has_airway_signed_edt_map = cfg.data.edt_maps.airway_signed_edt_distance_map
+    has_vessel_signed_edt_map = cfg.data.edt_maps.vessel_signed_edt_distance_map
     src_patterns = [TRAIN_IMG_PATTERN, TRAIN_TRUE_SEG_PATTERN]
+    if has_context_patch:
+        src_patterns.append(TRAIN_CONTEXT_IMG_PATTERN)
     if has_fine_mask:
         src_patterns.append(TRAIN_FINE_MASK_PATTERN)
-    if cfg.data.pleura_edge_distance_map:
+    if has_pleura_edge_map:
         src_patterns.append(TRAIN_PLEURA_EDGE_DISTANCE_MAP_PATTERN)
-    if cfg.data.airway_signed_edt_distance_map:
+    if has_pleura_signed_edt_map:
+        src_patterns.append(TRAIN_PLEURA_SIGNED_EDT_DISTANCE_MAP_PATTERN)
+    if has_airway_signed_edt_map:
         src_patterns.append(TRAIN_AIRWAY_SIGNED_EDT_DISTANCE_MAP_PATTERN)
-    if cfg.data.vessel_signed_edt_distance_map:
+    if has_vessel_signed_edt_map:
         src_patterns.append(TRAIN_VESSEL_SIGNED_EDT_DISTANCE_MAP_PATTERN)
     full_scan_filenames = {}
 
     raw_seg_patterns = []
-    for seg_filename in cfg.data.segmentation_fnames:
-        raw_seg_patterns.append(RAW_SEG_PATTERN_BASE + seg_filename)
+    if is_detection:
+        assert cfg.data.instance_annotations is not None
+        raw_seg_patterns.extend(
+            RAW_SEG_PATTERN_BASE + filename
+            for filename in cfg.data.instance_annotations.source_object.required_filenames
+        )
+    else:
+        for seg_filename in cfg.data.segmentation_fnames:
+            raw_seg_patterns.append(RAW_SEG_PATTERN_BASE + seg_filename)
 
     manager = DataManager()
     manager.add_src(scan_directory, [RAW_IMG_PATTERN,] + raw_seg_patterns)
@@ -73,34 +121,74 @@ def main(gpu: Annotated[int, Option(prompt=True, min=0)],
 
     # Create lightning module
     losses = [(weight, loss) for weight, (_, loss, _) in cfg.train.losses]
-    augmentations = [(prob, aug) for prob, (_, aug, _) in cfg.train.augmentations]
+    if cfg.train.stage_name is not None and cfg.train.stage_loss_multipliers is not None:
+        stage_multipliers = cfg.train.stage_loss_multipliers.get(
+            cfg.train.stage_name)
+        if stage_multipliers is not None:
+            if len(stage_multipliers) != len(losses):
+                raise ValueError(
+                    f'stage_loss_multipliers[{cfg.train.stage_name!r}] must have exactly {len(losses)} entries, '
+                    f'got {len(stage_multipliers)}.'
+                )
+            losses = [
+                ((weight * multiplier
+                  if isinstance(weight, (int, float))
+                  else [class_weight * multiplier for class_weight in weight]), loss)
+                for (weight, loss), multiplier in zip(losses, stage_multipliers)
+            ]
+    augmentations = _bind_context_patch_scale(
+        [(prob, aug) for prob, (_, aug, _) in cfg.train.augmentations],
+        cfg.data.context_patch_scale if has_context_patch else None,
+    )
     # For binary mode, we need 1 segmentation channel (sigmoid); otherwise num_classes (softmax).
     # Auxiliary channels are extra regression outputs and are not part of the segmentation softmax.
     num_segmentation_channels = cfg.num_segmentation_channels
     num_output_channels = cfg.num_output_channels
-    module = SegmentationModule(lr=cfg.train.lr,
-                                weight_decay=cfg.train.weight_decay,
-                                num_output_channels=num_output_channels,
-                                num_segmentation_channels=num_segmentation_channels,
-                                net_type=cfg.net.net_type,
-                                ignore_empty_channels=cfg.train.ignore_empty_channels,
-                                deep_supervision_weight_mode=cfg.train.deep_supervision_weight_mode,
-                                net_kwargs=dict(cfg.net.net_kwargs),
-                                augmentations=augmentations,
-                                losses=losses,
-                                additional_input_channels=cfg.net.additional_input_channels,
-                                smooth_gt_masks=cfg.train.smooth_gt_masks,
-                                binary_mode=cfg.train.binary_mode)
-    
+    if is_detection:
+        assert cfg.infer.detection is not None and cfg.data.spacing is not None
+        module = CPMNetV2Module(
+            lr=cfg.train.lr,
+            weight_decay=cfg.train.weight_decay,
+            num_classes=len(cfg.data.segmentation_fnames),
+            patch_size=cfg.data.patch_size,
+            spacing=cfg.data.spacing,
+            net_kwargs=cfg.net.net_kwargs,
+            losses=losses,
+            infer_kwargs=cfg.infer.detection.model_dump(),
+            scheduler_builder=None if cfg.train.scheduler is None else cfg.train.scheduler[1],
+            mask_refinement_kwargs=(
+                None if cfg.infer.mask_refinement is None
+                else cfg.infer.mask_refinement.model_dump()
+            ),
+            segmentation_weights=cfg.infer.segmentation_weights,
+            freeze_detection=cfg.train.freeze_detection,
+        )
+    else:
+        module = SegmentationModule(lr=cfg.train.lr,
+                                    weight_decay=cfg.train.weight_decay,
+                                    num_output_channels=num_output_channels,
+                                    num_segmentation_channels=num_segmentation_channels,
+                                    net_type=cfg.net.net_type,
+                                    ignore_empty_channels=cfg.train.ignore_empty_channels,
+                                    deep_supervision_weight_mode=cfg.train.deep_supervision_weight_mode,
+                                    net_kwargs=dict(cfg.net.net_kwargs),
+                                    augmentations=augmentations,
+                                    losses=losses,
+                                    additional_input_channels=cfg.net.additional_input_channels,
+                                    using_context_patch_input=has_context_patch,
+                                    smooth_gt_masks=cfg.train.smooth_gt_masks,
+                                    binary_mode=cfg.train.binary_mode,
+                                    target_segmentation_label_indices=cfg.target_segmentation_label_indices)
 
     # Load pretrained model weights if specified
     if cfg.train.pretrained_experiment_name:
-        load_pretrained_model_weights(module, cfg.train.pretrained_experiment_name)
-
+        load_pretrained_model_weights(
+            module, cfg.train.pretrained_experiment_name)
 
     if experiment_name:
         # Create experiment
-        experiment_type: Experiment = {ExperimentManager.LOCAL: LocalExperiment, ExperimentManager.CLEARML: ClearMLExperiment}[experiment_manager]
+        experiment_type: Experiment = {ExperimentManager.LOCAL: LocalExperiment,
+                                       ExperimentManager.CLEARML: ClearMLExperiment}[experiment_manager]
         experiment = experiment_type.new(experiment_name)
         experiment.set_config(cfg.model_dump())
         experiment.add_tag(MAIN.upper())
@@ -112,11 +200,28 @@ def main(gpu: Annotated[int, Option(prompt=True, min=0)],
         if metrics_case_ids:
             # Skip any scan that is not part of the ClearML metrics set to ensure the
             # expensive end-to-end inference only runs on the intended benchmarks.
-            records = [record for record in records if normalize_case_id(record[0][CASE_ID]) in metrics_case_ids]
+            records = [record for record in records if normalize_case_id(
+                record[0][CASE_ID]) in metrics_case_ids]
             if not records:
-                raise ValueError(f'No scan records found in {scan_directory} for cases listed in {TEST_CASES_FOR_CLEARML_FILENAME}.')
+                raise ValueError(
+                    f'No scan records found in {scan_directory} for cases listed in {TEST_CASES_FOR_CLEARML_FILENAME}.')
 
-        full_scan_filenames = {attrs[CASE_ID]: dict(zip(keys, [filenames[0], filenames[1:]])) for attrs, filenames in records}
+        if is_detection:
+            assert cfg.data.instance_annotations is not None
+            reporting_root = Path(
+                DataManager().add_src(patch_directory, CPM_TRAIN_IMG_PATTERN, cfg.data.model_dump()).src_directories[0]
+            ) / 'clearml-original-masks'
+            full_scan_filenames = {}
+            logging.info('Preparing CPMNetV2 ClearML ground truth for %d cases in %s.', len(records), reporting_root)
+            for index, (attrs, filenames) in enumerate(records, start=1):
+                masks = _get_or_materialize_cpm_reporting_masks(
+                    filenames[0], filenames[1], reporting_root / attrs[SERIES] / attrs[CASE_ID],
+                    cfg.data.instance_annotations, cfg.data.segmentation_fnames,
+                    index=index, total=len(records), case_id=attrs[CASE_ID])
+                full_scan_filenames[attrs[CASE_ID]] = {IMG: filenames[0], TRUE_SEG_INDICES: masks}
+        else:
+            full_scan_filenames = {attrs[CASE_ID]: dict(
+                zip(keys, [filenames[0], filenames[1:]])) for attrs, filenames in records}
         test_cases.update(full_scan_filenames.keys())
 
         # Create and adapter so that SegmentationCallback is not aware of src.modules (otherwise we get a circular import)
@@ -126,8 +231,12 @@ def main(gpu: Annotated[int, Option(prompt=True, min=0)],
         ).set_main_model(cfg, module)
 
         def full_scan_predictor(inp: TensorDict) -> None:
-            volumes = {key: tensor for key, tensor in inp.items() if key != AFFINE}
-            sample = PipelineSample(volumes=volumes, affine=inp[AFFINE])
+            source_image_filename = inp.pop('_source_image_filename', None)
+            volumes = {key: tensor for key,
+                       tensor in inp.items() if key != AFFINE}
+            attributes = ({'_source_image_filename': source_image_filename}
+                          if source_image_filename is not None else None)
+            sample = PipelineSample(volumes=volumes, affine=inp[AFFINE], attributes=attributes)
             seg_module(sample)
             inp[PRED_SEG_INDICES] = sample.volumes[PRED_SEG_INDICES]
             inp[PRED_SEG_PROBS] = sample.volumes[PRED_SEG_PROBS]
@@ -140,18 +249,42 @@ def main(gpu: Annotated[int, Option(prompt=True, min=0)],
                                               test_cases,
                                               full_scan_filenames,
                                               full_scan_predictor,
-                                              binary_mode=cfg.train.binary_mode))
+                                              binary_mode=cfg.train.binary_mode,
+                                              checkpoint_start_epoch=(
+                                                  cfg.train.periodic_checkpoints.start_epoch
+                                                  if is_detection and cfg.train.periodic_checkpoints is not None else None),
+                                              checkpoint_every_n_epochs=(
+                                                  cfg.train.periodic_checkpoints.every_n_epochs
+                                                  if is_detection and cfg.train.periodic_checkpoints is not None else None)))
 
     # The LightningDataModule refuses to load prepared patches if they contain any of the
     # held-out test cases from the tracked CSV, making it impossible to leak evaluation
     # data back into training even when datasets are regenerated by hand.
-    datamodule = SegmentationDataModule(patch_directory, cfg.data.model_dump(), src_patterns,
-                                        train_ratio=cfg.train.train_ratio,
-                                        use_offline_augs=cfg.train.use_offline_augs,
-                                        max_num_train_cases=cfg.train.max_num_train_cases,
-                                        training_cases=training_cases,
-                                        validation_cases=validation_cases,
-                                        forbidden_case_ids=held_out_case_ids)
+    if is_detection:
+        assert cfg.train.instance_sampling is not None and cfg.data.preprocessor is not None
+        datamodule = CPMNetV2DataModule(
+            patch_directory,
+            cfg.data.model_dump(),
+            patch_size=cfg.data.patch_size,
+            instance_sampler=cfg.train.instance_sampling[1],
+            augmentations=augmentations,
+            image_pad_value=cfg.data.preprocessor[1].pad_value,
+            num_workers=0 if cfg.train.num_workers is None else cfg.train.num_workers,
+            train_ratio=cfg.train.train_ratio,
+            max_num_train_cases=cfg.train.max_num_train_cases,
+            training_cases=training_cases,
+            validation_cases=validation_cases,
+            forbidden_case_ids=held_out_case_ids,
+        )
+    else:
+        datamodule = SegmentationDataModule(patch_directory, cfg.data.model_dump(), src_patterns,
+                                            train_ratio=cfg.train.train_ratio,
+                                            use_offline_augs=cfg.train.use_offline_augs,
+                                            max_num_train_cases=cfg.train.max_num_train_cases,
+                                            training_cases=training_cases,
+                                            validation_cases=validation_cases,
+                                            forbidden_case_ids=held_out_case_ids,
+                                            num_workers=cfg.train.num_workers)
 
     # Train
     trainer_kwargs = dict(devices=[gpu],
@@ -166,6 +299,33 @@ def main(gpu: Annotated[int, Option(prompt=True, min=0)],
 
     trainer = Trainer(**trainer_kwargs)
     trainer.fit(module, datamodule=datamodule)
+
+
+def _get_or_materialize_cpm_reporting_masks(
+    ct_path: str,
+    instance_path: str,
+    destination: Path,
+    instance_annotations,
+    segmentation_fnames,
+    *,
+    index: int,
+    total: int,
+    case_id: str,
+) -> list[str]:
+    """Cache ClearML masks until either raw CPM source is newer than the cache."""
+    expected = [destination / name for name in segmentation_fnames]
+    source_mtime = max(Path(ct_path).stat().st_mtime_ns, Path(instance_path).stat().st_mtime_ns)
+    if all(path.is_file() and path.stat().st_mtime_ns >= source_mtime for path in expected):
+        logging.info('CPMNetV2 ClearML GT [%d/%d] %s: cache hit.', index, total, case_id)
+        return [str(path) for path in expected]
+
+    start = perf_counter()
+    logging.info('CPMNetV2 ClearML GT [%d/%d] %s: materializing.', index, total, case_id)
+    masks = materialize_original_class_masks(
+        ct_path, instance_path, destination, instance_annotations, segmentation_fnames)
+    logging.info('CPMNetV2 ClearML GT [%d/%d] %s: finished in %.1fs.',
+                 index, total, case_id, perf_counter() - start)
+    return masks
 
 
 def _validate_metrics_case_ids(metrics_case_ids: Set[str], held_out_case_ids: Set[str]) -> None:

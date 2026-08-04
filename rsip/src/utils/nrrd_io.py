@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, List, Sequence, Union
 
 import nibabel as nib
 import numpy as np
@@ -28,7 +28,8 @@ class NrrdSegment:
 def read_nrrd(path: Path) -> tuple[np.ndarray, dict[str, Any]]:
     """Read an NRRD file and return its array payload and normalized header."""
     if nrrd is None:
-        raise ImportError("Reading NRRD files requires the 'nrrd' package to be installed.")
+        raise ImportError(
+            "Reading NRRD files requires the 'nrrd' package to be installed.")
 
     data, header = nrrd.read(str(path))
     return np.asarray(data), dict(header)
@@ -49,7 +50,8 @@ def parse_segment_definitions(header: dict[str, Any]) -> list[NrrdSegment]:
                 segment_index=segment_index,
                 segment_key=segment_key,
                 name=str(value),
-                label_value=int(header.get(f"{segment_key}_LabelValue", segment_index + 1)),
+                label_value=int(header.get(
+                    f"{segment_key}_LabelValue", segment_index + 1)),
                 layer=int(header.get(f"{segment_key}_Layer", 0)),
             )
         )
@@ -68,14 +70,16 @@ def filter_segments_by_name(
     filtered = list(segments)
 
     if included_name_fragments:
-        normalized_included = tuple(fragment.lower() for fragment in included_name_fragments)
+        normalized_included = tuple(fragment.lower()
+                                    for fragment in included_name_fragments)
         filtered = [
             segment for segment in filtered
             if any(fragment in segment.name.lower() for fragment in normalized_included)
         ]
 
     if excluded_name_fragments:
-        normalized_excluded = tuple(fragment.lower() for fragment in excluded_name_fragments)
+        normalized_excluded = tuple(fragment.lower()
+                                    for fragment in excluded_name_fragments)
         filtered = [
             segment for segment in filtered
             if not any(fragment in segment.name.lower() for fragment in normalized_excluded)
@@ -86,39 +90,46 @@ def filter_segments_by_name(
 
 def extract_segment_mask(
     segmentation: np.ndarray,
-    header: dict[str, Any],
-    segment: NrrdSegment,
+    header: Union[dict[str, Any], list[dict[str, Any]]],
+    segment: Union[NrrdSegment, List[NrrdSegment]],
 ) -> np.ndarray:
     """Return the boolean mask for a single segment definition."""
     return extract_segment_mask_by_value(
         segmentation=segmentation,
-        header=header,
-        label_value=segment.label_value,
-        layer=segment.layer,
+        header=header if isinstance(header, list) else [header],
+        label_value=[segment.label_value] if isinstance(segment, NrrdSegment) else [
+            s.label_value for s in segment],
+        layer=[segment.layer] if isinstance(segment, NrrdSegment) else [
+            s.layer for s in segment]
     )
 
 
 def extract_segment_mask_by_value(
     segmentation: np.ndarray,
-    header: dict[str, Any],
-    label_value: int,
-    layer: int,
+    header: list[dict[str, Any]],
+    label_value: list[int],
+    layer: list[int],
 ) -> np.ndarray:
     """Return the boolean mask for one segment label/layer pair."""
     segmentation = np.asarray(segmentation)
     if segmentation.ndim == 3:
-        return segmentation == label_value
+        return np.isin(segmentation, label_value)
     if segmentation.ndim != 4:
         raise ValueError(
             f"Expected lesion segmentation to be 3D or 4D, got shape {segmentation.shape}"
         )
 
-    kinds = [str(kind).lower() for kind in header.get("kinds", [])]
-    list_axis = 0 if kinds[:1] == ["list"] or segmentation.shape[0] <= segmentation.shape[-1] else segmentation.ndim - 1
+    kinds = [[str(kind).lower() for kind in h.get("kinds", [])]
+             for h in header]
+    if any(kinds[0][:1] != k[:1] for k in kinds):
+        raise ValueError(
+            "All headers must have the same 'kinds' for 4D segmentations.")
+    list_axis = 0 if kinds[0][:1] == [
+        "list"] or segmentation.shape[0] <= segmentation.shape[-1] else segmentation.ndim - 1
 
     if list_axis == 0:
-        return segmentation[layer] == label_value
-    return segmentation[..., layer] == label_value
+        return np.isin(segmentation[layer[0]], label_value)
+    return np.isin(segmentation[..., layer[0]], label_value)
 
 
 def merge_segment_masks(
@@ -127,23 +138,23 @@ def merge_segment_masks(
     segments: Sequence[NrrdSegment],
 ) -> np.ndarray:
     """Combine multiple segment masks into a single 3D boolean mask."""
-    segmentation = np.asarray(segmentation)
+    if not segments:
+        segmentation = np.asarray(segmentation)
+        if segmentation.ndim == 3:
+            return np.zeros(segmentation.shape, dtype=bool)
+        elif segmentation.ndim == 4:
+            kinds = [str(kind).lower() for kind in header.get("kinds", [])]
+            list_axis = 0 if kinds[:1] == [
+                "list"] or segmentation.shape[0] <= segmentation.shape[-1] else segmentation.ndim - 1
+            mask_shape = segmentation.shape[1:] if list_axis == 0 else segmentation.shape[:-1]
+            return np.zeros(mask_shape, dtype=bool)
+        else:
+            raise ValueError(
+                f"Expected segmentation to be 3D or 4D, got shape {segmentation.shape}")
 
-    if segmentation.ndim == 3:
-        merged = np.zeros(segmentation.shape, dtype=bool)
-    elif segmentation.ndim == 4:
-        kinds = [str(kind).lower() for kind in header.get("kinds", [])]
-        list_axis = 0 if kinds[:1] == ["list"] or segmentation.shape[0] <= segmentation.shape[-1] else segmentation.ndim - 1
-        merged_shape = segmentation.shape[1:] if list_axis == 0 else segmentation.shape[:-1]
-        merged = np.zeros(merged_shape, dtype=bool)
-    else:
-        raise ValueError(
-            f"Expected lesion segmentation to be 3D or 4D, got shape {segmentation.shape}"
-        )
-
-    for segment in segments:
-        merged |= extract_segment_mask(segmentation, header, segment)
-    return merged
+    masks = [extract_segment_mask(segmentation, header, seg)
+             for seg in segments]
+    return np.logical_or.reduce(masks)
 
 
 def load_segmentation_nrrd_mask(
@@ -172,10 +183,12 @@ def load_segmentation_nrrd_mask(
 
     affine = nrrd_affine_to_ras(header)
     if affine is None:
-        raise ValueError(f"Could not infer affine for segmentation NRRD: {path}")
+        raise ValueError(
+            f"Could not infer affine for segmentation NRRD: {path}")
 
     if target_axcodes is not None:
-        mask, affine = reorient_array(mask.astype(np.uint8), affine, target_axcodes)
+        mask, affine = reorient_array(
+            mask.astype(np.uint8), affine, target_axcodes)
 
     return mask.astype(np.uint8), affine
 
@@ -191,7 +204,8 @@ def collapse_segmentation_to_mask(segmentation: np.ndarray, header: dict[str, An
         )
 
     kinds = [str(kind).lower() for kind in header.get("kinds", [])]
-    list_axis = 0 if kinds[:1] == ["list"] or segmentation.shape[0] <= segmentation.shape[-1] else segmentation.ndim - 1
+    list_axis = 0 if kinds[:1] == [
+        "list"] or segmentation.shape[0] <= segmentation.shape[-1] else segmentation.ndim - 1
     if list_axis == 0:
         return np.any(segmentation > 0, axis=0)
     return np.any(segmentation > 0, axis=-1)
@@ -208,7 +222,8 @@ def reorient_array(
     target_ornt = nib.orientations.axcodes2ornt(target_axcodes)
     transform = nib.orientations.ornt_transform(current_ornt, target_ornt)
     reoriented_array = nib.orientations.apply_orientation(array, transform)
-    reoriented_affine = affine @ nib.orientations.inv_ornt_aff(transform, array.shape)
+    reoriented_affine = affine @ nib.orientations.inv_ornt_aff(
+        transform, array.shape)
     return reoriented_array, reoriented_affine
 
 

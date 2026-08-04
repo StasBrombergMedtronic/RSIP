@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from rsip.src.constants import NetType
-from rsip.src.data import IMG, TRUE_SEG_INDICES
+from rsip.src.data import IMG, CONTEXT_IMG, TRUE_SEG_INDICES
 from rsip.src.models import module as model_module
 from rsip.src.models.module import AdditionalInputProcessor, SegmentationModule
 
@@ -294,3 +294,55 @@ def test_smooth_gt_for_loss_keeps_original_values_and_skips_non_5d_inputs():
     assert smoothed.shape == y_true.shape
     assert torch.all(smoothed >= y_true)
     assert smoothed[0, 0, 0, 0, 0].item() == pytest.approx(0.25)
+
+
+def test_forward_appends_normalized_context_patch_before_additional_channels(monkeypatch):
+    captured = {}
+
+    class CaptureNet(torch.nn.Module):
+        def forward(self, tensor):
+            captured["tensor"] = tensor.detach().clone()
+            return tensor[:, :1]
+
+    monkeypatch.setattr(SegmentationModule, "_build_network", lambda self, net_type, net_kwargs: CaptureNet())
+    monkeypatch.setattr(model_module, "normalize_ct_intensities", lambda tensor: tensor + 10)
+
+    module = SegmentationModule(
+        lr=0.1,
+        num_output_channels=2,
+        net_type=NetType.UNEXT_SMALL,
+        ignore_empty_channels=False,
+        deep_supervision_weight_mode=None,
+        using_context_patch_input=True,
+        additional_input_channels=[_AdditionalCfg(channels=1)],
+    )
+
+    batch = {
+        IMG: torch.zeros(1, 1, 2, 2, 2),
+        CONTEXT_IMG: torch.ones(1, 1, 2, 2, 2),
+        TRUE_SEG_INDICES: torch.zeros(1, 1, 2, 2, 2, dtype=torch.long),
+    }
+
+    module(batch)
+
+    tensor = captured["tensor"]
+    assert tensor.shape == (1, 3, 2, 2, 2)
+    assert torch.equal(tensor[:, 0], torch.full((1, 2, 2, 2), 10.0))
+    assert torch.equal(tensor[:, 1], torch.full((1, 2, 2, 2), 11.0))
+    assert torch.equal(tensor[:, 2], torch.ones(1, 2, 2, 2))
+
+
+def test_forward_requires_context_patch_when_configured(monkeypatch):
+    monkeypatch.setattr(SegmentationModule, "_build_network", lambda self, net_type, net_kwargs: _TinyNet())
+
+    module = SegmentationModule(
+        lr=0.1,
+        num_output_channels=2,
+        net_type=NetType.UNEXT_SMALL,
+        ignore_empty_channels=False,
+        deep_supervision_weight_mode=None,
+        using_context_patch_input=True,
+    )
+
+    with pytest.raises(ValueError, match="missing 'context-image'"):
+        module({IMG: torch.zeros(1, 1, 2, 2, 2)})

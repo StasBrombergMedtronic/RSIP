@@ -11,7 +11,7 @@ logic while improving readability and maintainability.
 """
 
 from pathlib import Path
-from typing import List, Optional, Tuple, Union
+from typing import List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -28,6 +28,7 @@ from rsip.src.utils.volumes.mask_ops import create_filled_lung_mask
 from useful_types import StrPath
 
 AdditionalModelSpec = Tuple[StrPath, Union[StrPath, Config], str]
+INFERENCE_VALIDATION_CONTEXT = {'validate_prepared_training_data': False}
 
 
 def predict_from_ctvolume_and_model_path(
@@ -39,7 +40,7 @@ def predict_from_ctvolume_and_model_path(
     split_lesions_to_ccs: bool = False,
     additional_models: Optional[List[AdditionalModelSpec]] = None,
     perform_postprocessing: bool = True,
-    background_down_weight_factor: Optional[float] = 5.0,
+    segmentation_weights: Optional[Sequence[float]] = None,
 ) -> Union[Tuple[VolumeTree, np.ndarray], np.ndarray]:
     """Run vessel segmentation on a single CT volume.
 
@@ -53,8 +54,10 @@ def predict_from_ctvolume_and_model_path(
         additional_models: Optional list of model specs in the form
             (model_path, config_path_or_cfg, model_name).
         perform_postprocessing: Whether to run model postprocessing.
-        background_down_weight_factor: Optional override for inference background
-            class down-weighting.
+        segmentation_weights: Optional per-channel segmentation probability
+            multipliers, including background. For a 5-channel model
+            `(background, lung, vessels, airways, lesions)`, `[0.2, 1, 1, 1, 1]`
+            matches the old background factor `5.0`.
 
     Returns:
         If `compute_centerlines` is True:
@@ -63,12 +66,16 @@ def predict_from_ctvolume_and_model_path(
             Medtronic composite label map.
     """
     # Resolve configuration from either an already-loaded Config object or a path.
-    main_cfg = main_config_path if isinstance(main_config_path, Config) else Config.from_path(main_config_path)
+    main_cfg = main_config_path if isinstance(
+        main_config_path, Config) else Config.from_path(
+            main_config_path,
+            validation_context=INFERENCE_VALIDATION_CONTEXT,
+    )
 
     # Build optional runtime overrides passed to each model in the pipeline.
     config_overrides = {}
-    if background_down_weight_factor is not None:
-        config_overrides['infer.background_down_weight_factor'] = background_down_weight_factor
+    if segmentation_weights is not None:
+        config_overrides['infer.segmentation_weights'] = segmentation_weights
 
     # Initialize the main segmentation pipeline and register the main model.
     prediction_pipeline = SegmentationPipeline(
@@ -84,7 +91,11 @@ def predict_from_ctvolume_and_model_path(
 
     # Optionally attach additional models (e.g., lesion-focused model heads).
     for model_path, config_path, model_name in additional_models or []:
-        cfg = config_path if isinstance(config_path, Config) else Config.from_path(config_path)
+        cfg = config_path if isinstance(
+            config_path, Config) else Config.from_path(
+                config_path,
+                validation_context=INFERENCE_VALIDATION_CONTEXT,
+        )
         prediction_pipeline.add_model(
             cfg,
             model_path,
@@ -100,11 +111,13 @@ def predict_from_ctvolume_and_model_path(
     prediction_pipeline(sample)
     volume_tree = getattr(sample, 'vessel_volume_trees', None)
     pred_array = sample.volumes[PRED_SEG_INDICES].squeeze(0).cpu().numpy()
-    segmentation_fnames = tuple(sample.segmentation_fnames or main_cfg.data.segmentation_fnames)
+    segmentation_fnames = tuple(
+        sample.segmentation_fnames or main_cfg.data.segmentation_fnames)
 
     # Build a cleaned lung mask used by downstream processing / debugging outputs.
     with log_duration('Filling lungs'):
-        lung_label = get_label_index_from_fnames(segmentation_fnames, ('lung', 'pleura'))
+        lung_label = get_label_index_from_fnames(
+            segmentation_fnames, ('lung', 'pleura'))
         if lung_label is None:
             filled_lungmask = np.zeros_like(pred_array, dtype=np.uint8)
         else:
@@ -114,7 +127,8 @@ def predict_from_ctvolume_and_model_path(
                 preserved_labels=tuple(range(1, len(segmentation_fnames) + 1)),
             )
 
-    composite_labelmap = build_medtronic_labelmap(pred_array, filled_lungmask, segmentation_fnames)
+    composite_labelmap = build_medtronic_labelmap(
+        pred_array, filled_lungmask, segmentation_fnames)
 
     # Return centerline trees only when explicitly requested.
     if compute_centerlines:
@@ -123,44 +137,48 @@ def predict_from_ctvolume_and_model_path(
         return composite_labelmap
 
 
-
-
 if __name__ == '__main__':
-   # Example CT volume and model setup.
-   # ctvolume_root = Path('/NAS/Medical/Lungs/Medtronic/lung_seg/medtronic_compare_6vids/1.2.826.0.1.3680043.8.498.62256600686264424207794721375785699241')
-    #ctvolume_root = Path('C:/Users/Arie/Desktop/mdt_lungs/mdt_metrics_test/scans')
-    ctvolume_root = Path('C:/Users/Arie/Downloads/913slices DICOM/')
+    from rsip.scripts.models.metrics.evaluate import (
+        CONFIG_PATH,
+        BenchmarkConfig,
+        read_json_file,
+        resolve_model_artifacts,
+    )
 
+    # Example CT volume and model setup.
+    ctvolume_root = Path(
+        'C:/Users/Arie/Downloads/ver_AUG_2 lung segmentation delivery-20260803T093522Z-1-001/ver_AUG_2 lung segmentation delivery/data/arik_case/')
 
     # Load the serialized CT volume bundle from disk.
     ctvolume = CTVolumeDataLoader().load(ctvolume_root / 'ctvolume')
     gpu_id = 0
 
-    # Define model checkpoints/configs used for the main and optional auxiliary models.
-    model_root = Path('C:/Users/Arie/Desktop/mdt_lungs/mdt_lungs_src/rsip/models')
-    model_name = 'vessels_pleura_no_edt_weighting_v2'
-    lesion_model_name = 'unet_lesions_augs_dice+focal'
-    additional_models: List[AdditionalModelSpec] = [
-        (
-            model_root / f'{lesion_model_name}.ckpt',
-            model_root / f'{lesion_model_name}.json',
-            lesion_model_name,
-        )
-    ]
+    # Resolve the default and cpm_seg_lesion_only models from metrics_config.json.
+    main_model_path = Path(r'C:/Users/Arie/Desktop/mdt_lungs/mdt_lungs_src/rsip/models/annotation_fixed_vessels_pleura_no_edt_weighting_v2.ckpt')
+    main_config_path = Path(r'C:/Users/Arie/Desktop/mdt_lungs/mdt_lungs_src/rsip/models/annotation_fixed_vessels_pleura_no_edt_weighting_v2.json')
+
+    additional_model_name = 'cpm_seg_lesion_only'
+    additional_model_path = Path(r'C:/Users/Arie/Desktop/mdt_lungs/mdt_lungs_src/rsip/models/cpm_seg_lesion_only_config.ckpt')
+    additional_model_config_path = Path(r'C:/Users/Arie/Desktop/mdt_lungs/mdt_lungs_src/rsip/models/cpm_seg_lesion_only_config.json')
+
+    additional_models = [
+            (additional_model_path, 
+            additional_model_config_path, 
+            additional_model_name,)
+        ]
+
     perform_postprocessing = True
-    background_down_weight_factor = 5.0
     compute_centerlines = False
 
     # Run one prediction call and branch only when unpacking outputs.
     prediction_result = predict_from_ctvolume_and_model_path(
         gpu=gpu_id,
         ctvolume=ctvolume,
-        main_model_path=model_root / f'{model_name}.ckpt',
-        main_config_path=model_root / f'{model_name}.json',
+        main_model_path=main_model_path,
+        main_config_path=main_config_path,
         additional_models=additional_models,
         compute_centerlines=compute_centerlines,
         perform_postprocessing=perform_postprocessing,
-        background_down_weight_factor=background_down_weight_factor,
     )
 
     # Persist skeleton graphs only when centerline computation is enabled.
@@ -184,4 +202,5 @@ if __name__ == '__main__':
 
     # Write original CT, predicted segmentation, and derived lung mask to disk.
     save_nifti_np(vol, affine, None, ctvolume_root / 'ctvolume.nii.gz')
-    save_nifti_np(composite_labelmap, affine, None, ctvolume_root / 'pred_seg.nii.gz')
+    save_nifti_np(composite_labelmap, affine, None,
+                  ctvolume_root / 'pred_seg.nii.gz')

@@ -13,10 +13,13 @@ import torch
 from rsip.src.data import IMG, PRED_SEG_INDICES, PRED_SEG_PROBS, FILENAME
 from rsip.src.utils.label_utils import get_label_index_from_fnames
 from rsip.src.utils.volumes.lesion_filtering import LesionComponentMeasurement, keep_lesion_component
-from rsip.src.utils.volumes.mask_ops import spacing_from_affine
+from rsip.src.utils.volumes.mask_ops import create_filled_lung_mask, spacing_from_affine
 
 from .postprocessing_vessels import VesselCCReconnectConfig, reduce_and_reconnect_vessel_mask
 from .typings import PipelineSample
+
+
+_LUNG_FILL_CLOSING_RADIUS = 8
 
 
 class SegmentationPostProcessor:
@@ -81,7 +84,12 @@ class SegmentationPostProcessor:
             self.num_labels = 1
         else:
             self.has_background = True
-            self.num_labels = int(cp.max(self.pred).get()) + 1
+            # A detector can legitimately emit an all-background labelmap. Its
+            # observed maximum is then zero, but labels 1..N must still exist so
+            # channel 0 remains background during final assembly.
+            configured_labels = len(self.segmentation_fnames) + 1
+            observed_labels = int(cp.max(self.pred).get()) + 1
+            self.num_labels = max(configured_labels, observed_labels)
         self.processed_one_hot = cp.zeros(
             (self.num_labels, *self.pred.shape), dtype=cp.uint8)
 
@@ -105,10 +113,10 @@ class SegmentationPostProcessor:
             The same sample with refined PRED_SEG_INDICES and probabilities.
         """
         # Step 1: Extract and refine the lung mask used for anatomical filtering.
-        dilated_lung_mask = self._extract_lung_mask()
+        filled_lung_mask = self._extract_lung_mask()
 
-        # Step 2: Process each anatomical structure using the dilated lung mask as reference.
-        lesion_ccs = self._process_anatomical_structures(dilated_lung_mask)
+        # Step 2: Process each anatomical structure using the filled lung mask as reference.
+        lesion_ccs = self._process_anatomical_structures(filled_lung_mask)
 
         # Step 6: Final vessel CC reduction/reconnection.
         self._apply_final_vessel_cc_reconnection()
@@ -119,10 +127,10 @@ class SegmentationPostProcessor:
         return self.sample
 
     def _extract_lung_mask(self) -> cp.ndarray:
-        """Extract refined lung mask and dilate it.
+        """Extract refined lung mask and fill it.
 
         Returns:
-            Binary CuPy mask of dilated lung for filtering other structures.
+            Binary CuPy mask of filled lung for filtering other structures.
         """
         if self.lungs_label is not None:
             if self.precomputed_lung_mask is not None:
@@ -135,8 +143,27 @@ class SegmentationPostProcessor:
                 cp.uint8)
             self.vessel_reconnect_lung_mask = refined_lung_mask.astype(bool)
 
-            # Dilate the lung mask for filtering other structures.
-            return _dilate_lung_mask(refined_lung_mask)
+            segmentation_for_fill = self.pred.copy()
+            segmentation_for_fill[segmentation_for_fill ==
+                                  self.lungs_label] = 0
+            segmentation_for_fill[refined_lung_mask.astype(
+                bool)] = self.lungs_label
+            preserved_labels = tuple(
+                int(label)
+                for label in (
+                    self.lungs_label,
+                    self.vessels_label,
+                    self.airways_label,
+                    self.lesions_label,
+                )
+                if label is not None
+            )
+            return cp.asarray(create_filled_lung_mask(
+                segmentation_for_fill,
+                lung_label=int(self.lungs_label),
+                preserved_labels=preserved_labels,
+                closing_radius=_LUNG_FILL_CLOSING_RADIUS,
+            )).astype(bool)
         else:
             # Fallback: try to load a lung segmentation mask from nifti file.
             return self._load_fallback_lung_mask()
@@ -149,7 +176,7 @@ class SegmentationPostProcessor:
         """Load lung segmentation from nifti file if available.
 
         Returns:
-            Binary CuPy mask of dilated lung, or full volume if unavailable.
+            Binary CuPy mask of filled lung, or full volume if unavailable.
         """
         ct_path = self.sample.volumes.get(
             FILENAME) or self.sample.volumes.get('filename')
@@ -161,8 +188,14 @@ class SegmentationPostProcessor:
                     lung_seg_np = np.asanyarray(
                         lung_seg_nib.dataobj, dtype=bool)
                     lung_seg_cp = cp.asarray(lung_seg_np)
+                    lung_seg_cp = cp.asarray(create_filled_lung_mask(
+                        lung_seg_cp.astype(cp.uint8),
+                        lung_label=1,
+                        preserved_labels=(1,),
+                        closing_radius=_LUNG_FILL_CLOSING_RADIUS,
+                    ))
                     self.vessel_reconnect_lung_mask = lung_seg_cp.astype(bool)
-                    return _dilate_lung_mask(lung_seg_cp)
+                    return lung_seg_cp.astype(bool)
                 except Exception:
                     pass
 
@@ -280,17 +313,6 @@ class SegmentationPostProcessor:
         ct_img = _sample_ct_numpy(self.sample)
         affine = _affine_to_numpy(self.sample.affine)
 
-        lung_and_vessel_overlap = cp.logical_and(vessel_mask, lung_mask)
-        conn = cndi.generate_binary_structure(rank=3, connectivity=3)
-        filled_lung_and_vessel_overlap = cndi.binary_fill_holes(
-            lung_and_vessel_overlap.astype(bool), structure=conn)
-
-        new_vessels = cndi.binary_dilation(vessel_mask.astype(
-            bool), iterations=10, structure=conn, mask=((~lung_mask) & filled_lung_and_vessel_overlap), brute_force=True)
-
-        # Update the vessel mask with the new dilated vessels before CC reconnection.
-        self.processed_one_hot[self.vessels_label] = new_vessels.astype(
-            cp.uint8)
         try:
             result = reduce_and_reconnect_vessel_mask(
                 vessel_mask=cp.asnumpy(vessel_mask),
@@ -419,7 +441,7 @@ class SegmentationPostProcessor:
         Returns:
             Binary CuPy mask containing only the selected lung component(s).
         """
-        structure = cndi.generate_binary_structure(3, 1)
+        structure = cndi.generate_binary_structure(3, 3)
         labeled, num_features = cndi.label(
             mask.astype(bool), structure=structure)
 
@@ -614,7 +636,7 @@ def extract_processed_lung_mask(
 def _filter_ccs_by_overlap(
         mask: cp.ndarray,
         reference_mask: cp.ndarray,
-        connectivity: int = 1) -> cp.ndarray:
+        connectivity: int = 3) -> cp.ndarray:
     """Keep only connected components that have any overlap with a reference mask.
 
     Uses GPU-based labeling to avoid CPU transfers where possible.
@@ -649,7 +671,7 @@ def _filter_ccs_by_overlap(
 def _filter_lesion_components(
         mask: cp.ndarray,
         spacing: tuple[float, float, float] = (1.0, 1.0, 1.0),
-        connectivity: int = 1) -> cp.ndarray:
+        connectivity: int = 3) -> cp.ndarray:
     """Apply the shared lesion size rule without copying the full mask to NumPy.
 
     CuPy does not expose ``find_objects``, so this helper keeps labeling on the
@@ -695,19 +717,10 @@ def _filter_lesion_components(
 def _dilate_lung_mask(
         mask: cp.ndarray,
         iterations: int = 3) -> cp.ndarray:
-    """Dilate lung mask using binary dilation.
-
-    Args:
-        mask: Binary CuPy mask of the lung.
-        iterations: Number of dilation iterations (default: 5).
-
-    Returns:
-        Binary CuPy mask of the dilated lung.
-    """
+    """Dilate a lung mask using 3D 6-connected binary dilation."""
     structure = cndi.generate_binary_structure(3, 1)
     dilated = mask.astype(bool)
-    # cupyx binary_dilation only supports brute_force for iterations>1.
-    for _ in range(max(iterations, 0)):
+    for _ in range(max(int(iterations), 0)):
         dilated = cndi.binary_dilation(
             dilated, structure=structure, iterations=1)
     return dilated.astype(bool)

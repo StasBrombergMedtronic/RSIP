@@ -12,7 +12,7 @@ from lightning.pytorch.callbacks import Callback
 from rsip.src.config import Config
 from rsip.src.typings import TensorDict
 from rsip.src.utils.experiment_manager import Experiment
-from rsip.src.utils.label_utils import get_label_index_from_fnames
+from rsip.src.utils.label_utils import get_label_index_from_fnames, remap_segmentation_labels
 from rsip.src.utils.volumes import draw_segmentation
 from rsip.src.utils.io import write_nifti, read_scans, read_nifti
 from rsip.src.utils.pytorch.metrics import compute_dice, compute_foreground_metrics, compute_masked_dice, REDUCTION_MEAN, REDUCTION_NONE
@@ -40,6 +40,7 @@ METRIC_PATCH_RECALL = 'patch recall/sensitivity'
 METRIC_PATCH_F2 = 'patch F2'
 METRIC_PATCH_PRED_FG_RATIO = 'patch predicted foreground voxel ratio'
 METRIC_LOSS = 'loss'
+METRIC_SEGMENTATION_LOSS = 'segmentation loss'
 METRIC_FULL_SCAN_CLASS_DICE = 'full scan {class_name} dice'
 METRIC_FINE_STRUCTURE_PATCH_DICE = 'fine structure {class_name} patch dice'
 METRIC_FULL_SCAN_FINE_STRUCTURE_DICE = 'full scan {mask_function} {class_name} dice'
@@ -55,19 +56,35 @@ class SegmentationCallback(Callback):
                  full_scan_filenames: Optional[Mapping[str, Mapping[str, StrPath]]] = None,
                  full_scan_predictor: Optional[Callable[[TensorDict], None]] = None,
                  num_debug_samples: int = 50,
-                 binary_mode: bool = False):
+                 binary_mode: bool = False,
+                 checkpoint_start_epoch: Optional[int] = None,
+                 checkpoint_every_n_epochs: Optional[int] = None):
         self._experiment = experiment
         self._training_cases = training_cases
         self._validation_cases = validation_cases
         self._test_cases = test_cases
         self._num_debug_samples = num_debug_samples
-        self._class_names = [_get_class_name(fname) for fname in cfg.data.segmentation_fnames]
+        self._full_segmentation_fnames = tuple(cfg.data.segmentation_fnames)
+        self._target_segmentation_fnames = tuple(cfg.target_segmentation_fnames)
+        self._target_segmentation_label_indices = tuple(cfg.target_segmentation_label_indices)
+        self._class_names = [_get_class_name(fname) for fname in self._target_segmentation_fnames]
+        self._target_label_by_fname = {
+            fname: idx for idx, fname in enumerate(self._target_segmentation_fnames, start=1)
+        }
         # For binary mode: no background channel. For softmax: +1 for background
         self._num_classes = len(self._class_names) if binary_mode else len(self._class_names) + 1
-        self._segmentation_fnames = cfg.data.segmentation_fnames
+        self._segmentation_fnames = self._full_segmentation_fnames
         self._binary_mode = binary_mode
 
         self._loss = {TRAIN_KEY: 0.0, VAL_KEY: 0.0}
+        self._detection_loss_components = {
+            TRAIN_KEY: {name: 0.0 for name in ('classification', 'shape', 'offset', 'iou')},
+            VAL_KEY: {name: 0.0 for name in ('classification', 'shape', 'offset', 'iou')},
+        }
+        self._has_detection_loss_components = {TRAIN_KEY: False, VAL_KEY: False}
+        self._segmentation_loss = {TRAIN_KEY: 0.0, VAL_KEY: 0.0}
+        self._has_segmentation_loss = {TRAIN_KEY: False, VAL_KEY: False}
+        self._diagnostic_metric_sums = {TRAIN_KEY: {}, VAL_KEY: {}}
         self._dice_metric = {TRAIN_KEY: 0.0, VAL_KEY: 0.0}
         self._foreground_metric_sums = {
             TRAIN_KEY: self._new_foreground_metric_sums(),
@@ -76,6 +93,10 @@ class SegmentationCallback(Callback):
         # For binary: all channels are foreground. For softmax: subtract 1 for background
         num_foreground_classes = self._num_classes if binary_mode else (self._num_classes - 1)
         self._dice_metrics_classes = {TRAIN_KEY: [0.0] * num_foreground_classes, VAL_KEY: [0.0] * num_foreground_classes}
+        self._class_foreground_metric_sums = {
+            TRAIN_KEY: [self._new_foreground_metric_sums() for _ in range(num_foreground_classes)],
+            VAL_KEY: [self._new_foreground_metric_sums() for _ in range(num_foreground_classes)],
+        }
         self._patch_directory = None  # Will be set in on_fit_start from datamodule
 
         # Per-class fine structure dice tracking: {key: {class_name: value}}
@@ -84,6 +105,10 @@ class SegmentationCallback(Callback):
         self._fine_structure_masks = cfg.data.fine_structure_masks  # Store config for masks
         self._num_elements = {TRAIN_KEY: 0, VAL_KEY: 0}
         self._best_patch_dice_metric = {TRAIN_KEY: float('-inf'), VAL_KEY: float('-inf')}
+        self._best_validation_loss = float('inf')
+        self._best_checkpoint_patch_dice = float('-inf')
+        self._checkpoint_start_epoch = checkpoint_start_epoch
+        self._checkpoint_every_n_epochs = checkpoint_every_n_epochs
         self._best_full_scan_dice_metric = {TRAIN_KEY: float('-inf'), VAL_KEY: float('-inf')}
         self._num_debug_samples_reported: Dict[str, int] = {TRAIN_KEY: 0, VAL_KEY: 0}
         self._full_scan_predictor = full_scan_predictor
@@ -101,6 +126,12 @@ class SegmentationCallback(Callback):
         # Keep all full scans from the test set
         if self._full_scan_filenames:
             self._full_scan_filenames = {case_id: self._full_scan_filenames[case_id] for case_id in self._test_cases}
+
+    def _remap_true_seg(self, true_seg: torch.Tensor) -> torch.Tensor:
+        if not self._target_segmentation_label_indices:
+            return true_seg
+        return remap_segmentation_labels(true_seg, self._target_segmentation_label_indices)
+
 
     def _get_full_scan_fine_mask_path(self, img_filename: StrPath, case_id: str) -> Path:
         subset = Path(img_filename).parent.parent.name
@@ -146,10 +177,14 @@ class SegmentationCallback(Callback):
 
     def on_validation_epoch_end(self, trainer: Trainer, pl_module: LightningModule) -> None:
         epoch = pl_module.current_epoch
-        update_model = self._report_scalars(VAL_KEY, epoch, pl_module)
+        update_model, validation_loss, validation_patch_dice = self._report_scalars(
+            VAL_KEY, epoch, pl_module)
         self._clear_scalars(VAL_KEY)
 
-        if update_model:
+        if self._checkpoint_start_epoch is not None and self._checkpoint_every_n_epochs is not None:
+            self._report_detector_checkpoints(
+                epoch, validation_loss, validation_patch_dice, pl_module)
+        elif update_model:
             self._report_model(epoch, pl_module)
 
     def _update_scalars(self, key: str, trainer: Trainer, batch: TensorDict, outputs: TensorDict) -> None:
@@ -161,15 +196,31 @@ class SegmentationCallback(Callback):
         num_elements = batch[IMG].shape[0]
         self._num_elements[key] += num_elements
 
-        # We multiply by num_elements to get a weighted average of the mean losses
-        # We multiply by the training loss by trainer.accumulate_grad_batches because lightning automatically divides it by this number (it is 1 by default, but not in our case)
+        # Lightning scales the returned total loss for gradient accumulation. Auxiliary values
+        # in the output mapping are not scaled and must remain directly comparable to validation.
         acc_grad_batches = (trainer.accumulate_grad_batches if key == TRAIN_KEY else 1)
         self._loss[key] += (outputs[LOSS].item() * num_elements * acc_grad_batches)
+        for component in self._detection_loss_components[key]:
+            output_key = f'{component}-loss'
+            if output_key in outputs:
+                self._has_detection_loss_components[key] = True
+                self._detection_loss_components[key][component] += (
+                    outputs[output_key].item() * num_elements)
+        if 'segmentation-loss' in outputs:
+            self._has_segmentation_loss[key] = True
+            self._segmentation_loss[key] += (
+                outputs['segmentation-loss'].item() * num_elements)
+        for metric_name, metric_value in outputs.items():
+            if metric_name.startswith('diagnostic/'):
+                self._diagnostic_metric_sums[key][metric_name] = (
+                    self._diagnostic_metric_sums[key].get(metric_name, 0.0)
+                    + metric_value.item() * num_elements)
 
-        dice_value = self._compute_dice(outputs[PRED_SEG_INDICES], batch[TRUE_SEG_INDICES], reduction=REDUCTION_NONE)    
+        true_seg = self._remap_true_seg(batch[TRUE_SEG_INDICES])
+        dice_value = self._compute_dice(outputs[PRED_SEG_INDICES], true_seg, reduction=REDUCTION_NONE)
 
         self._dice_metric[key] += (dice_value.mean().item() * num_elements)  # Again, we multiply by num_elements to get a weighted average of the mean dice scores
-        foreground_metrics = compute_foreground_metrics(outputs[PRED_SEG_INDICES], batch[TRUE_SEG_INDICES])
+        foreground_metrics = compute_foreground_metrics(outputs[PRED_SEG_INDICES], true_seg)
         for metric_name, metric_value in foreground_metrics.items():
             self._foreground_metric_sums[key][metric_name] += metric_value.item() * num_elements
 
@@ -188,6 +239,14 @@ class SegmentationCallback(Callback):
         self._dice_metrics_classes[key] = [
             old + new * num_elements for old, new in zip(self._dice_metrics_classes[key], batch_dice_sum)
         ]
+        for class_offset in range(len(self._dice_metrics_classes[key])):
+            class_label = class_offset + 1
+            class_metrics = compute_foreground_metrics(
+                outputs[PRED_SEG_INDICES] == class_label,
+                batch[TRUE_SEG_INDICES] == class_label,
+            )
+            for metric_name, metric_value in class_metrics.items():
+                self._class_foreground_metric_sums[key][class_offset][metric_name] += metric_value.item() * num_elements
 
         # Compute fine structure dice for each class using label map
         # Mask is a label map [B, 1, H, W, D] where value = class index
@@ -197,15 +256,12 @@ class SegmentationCallback(Callback):
 
             # Only iterate over classes with configured fine structure targets
             for seg_fname in self._fine_structure_masks.target_fnames():
-                try:
-                    seg_index = self._segmentation_fnames.index(seg_fname)
-                    class_index = seg_index + 1  # +1 for background
-                    class_name = self._class_names[seg_index]
-                except (ValueError, IndexError) as exc:
-                    logging.warning('Failed mapping fine structure mask for %s: %s', seg_fname, exc)
+                class_index = self._target_label_by_fname.get(seg_fname)
+                if class_index is None:
                     continue
+                class_name = _get_class_name(seg_fname)
 
-                class_gt = (batch[TRUE_SEG_INDICES] == class_index).float()
+                class_gt = (true_seg == class_index).float()
                 class_pred = (outputs[PRED_SEG_INDICES] == class_index).float()
 
                 for b in range(num_elements):
@@ -218,8 +274,8 @@ class SegmentationCallback(Callback):
                     self._fine_structure_dice[key][class_name] += fine_dice.item()
                     self._fine_structure_count[key][class_name] += 1
 
-
-    def _report_scalars(self, key: str, epoch: int, pl_module: LightningModule) -> bool:
+    def _report_scalars(self, key: str, epoch: int,
+                        pl_module: LightningModule) -> Tuple[bool, float, float]:
         # Compute and report full scan dice (on test set only)
         if (key == VAL_KEY) and (self._full_scan_predictor is not None):
             full_scan_dices = []
@@ -243,9 +299,9 @@ class SegmentationCallback(Callback):
 
                     true_seg = filter_vessels_outside_pleura(
                         inp.pop(TRUE_SEG_INDICES),
-                        self._segmentation_fnames,
+                        self._full_segmentation_fnames,
                     )
-                    lesion_label = get_label_index_from_fnames(self._segmentation_fnames, 'lesion', background_offset=1)
+                    lesion_label = get_label_index_from_fnames(self._full_segmentation_fnames, 'lesion', background_offset=1)
                     if lesion_label is not None:
                         filtered_lesion_mask = filter_lesion_mask(
                             (true_seg == lesion_label).detach().cpu().numpy(),
@@ -258,26 +314,31 @@ class SegmentationCallback(Callback):
                         true_seg[true_seg == lesion_label] = 0
                         true_seg[filtered_lesion_tensor] = lesion_label
 
+                    eval_true_seg = self._remap_true_seg(true_seg)
+                    inp['_source_image_filename'] = filenames[IMG]
                     self._full_scan_predictor(inp)
 
                     # Compute dice
-                    full_scan_dice_perclass = self._compute_dice(inp[PRED_SEG_INDICES].unsqueeze(0), true_seg.to(torch.long).unsqueeze(0),
-                                                        reduction=REDUCTION_NONE)  # Segmentations must be batched for the dice computation
-                    full_scan_dice=full_scan_dice_perclass.mean().item()
+                    full_scan_dice_perclass = self._compute_dice(
+                        inp[PRED_SEG_INDICES].unsqueeze(0),
+                        eval_true_seg.to(torch.long).unsqueeze(0),
+                        reduction=REDUCTION_NONE,
+                    )  # Segmentations must be batched for the dice computation
+                    full_scan_dice = full_scan_dice_perclass.mean().item()
                     full_scan_dices.append(full_scan_dice)
                     full_scan_foreground_metrics.append(
                         compute_foreground_metrics(
                             inp[PRED_SEG_INDICES].unsqueeze(0),
-                            true_seg.to(torch.long).unsqueeze(0),
+                            eval_true_seg.to(torch.long).unsqueeze(0),
                         )
                     )
-                    
+
                     # For binary mode: no background channel to skip. For softmax: skip background (channel 0)
                     if self._binary_mode:
                         full_scan_dices_perclass_nobg.append(full_scan_dice_perclass.cpu().numpy()[0])
                     else:
                         full_scan_dices_perclass_nobg.append(full_scan_dice_perclass[:, 1:].cpu().numpy()[0])
-                    
+
                     # Compute fine structure dice for each configured class
                     if self._fine_structure_masks is not None and self._fine_structure_masks.has_any_masks():
                         fine_mask_labels = self._load_or_create_full_scan_fine_mask(
@@ -289,15 +350,12 @@ class SegmentationCallback(Callback):
 
                         channel_mask = (fine_mask_labels > 0).float()
                         for seg_fname in self._fine_structure_masks.target_fnames():
-                            try:
-                                seg_index = self._segmentation_fnames.index(seg_fname)
-                                class_index = seg_index + 1  # +1 for background
-                                class_name = self._class_names[seg_index]
-                            except (ValueError, IndexError) as exc:
-                                logging.warning('Failed mapping fine structure mask for %s: %s', seg_fname, exc)
+                            class_index = self._target_label_by_fname.get(seg_fname)
+                            if class_index is None:
                                 continue
+                            class_name = _get_class_name(seg_fname)
 
-                            class_gt = (true_seg == class_index).float()
+                            class_gt = (eval_true_seg == class_index).float()
                             class_pred = (inp[PRED_SEG_INDICES] == class_index).float()
 
                             if class_gt.sum() == 0:
@@ -310,7 +368,7 @@ class SegmentationCallback(Callback):
                                     channel_mask.unsqueeze(0),
                                 )
                                 full_scan_fine_structure_dices.setdefault(class_name, []).append(fine_dice.item())
-    
+
                     # Save predicted segmentation volume to file
                     pred_seg_filename = os.path.join(temp_dir, f'{case_id}.nii.gz')
                     write_nifti(pred_seg_filename, inp[PRED_SEG_INDICES], inp[AFFINE])
@@ -353,12 +411,10 @@ class SegmentationCallback(Callback):
                 if self._fine_structure_masks is not None:
                     mask_function_label = self._fine_structure_masks.mask_function_label()
                     for seg_fname in self._fine_structure_masks.target_fnames():
-                        try:
-                            seg_index = self._segmentation_fnames.index(seg_fname)
-                            class_name = self._class_names[seg_index]
-                        except (ValueError, IndexError) as exc:
-                            logging.warning('Failed mapping fine structure mask for %s: %s', seg_fname, exc)
+                        class_index = self._target_label_by_fname.get(seg_fname)
+                        if class_index is None:
                             continue
+                        class_name = _get_class_name(seg_fname)
 
                         if class_name in full_scan_fine_structure_dices:
                             dices = full_scan_fine_structure_dices[class_name]
@@ -389,13 +445,30 @@ class SegmentationCallback(Callback):
         num_foreground_classes = self._num_classes if self._binary_mode else (self._num_classes - 1)
         for class_index in range(0, num_foreground_classes):
             self._experiment.set_scalar(f'{self._class_names[class_index]} patch dice', key, epoch, patch_dice_classes[class_index])
+            for metric_name in ('precision', 'recall', 'f2', 'pred_foreground_ratio'):
+                value = self._class_foreground_metric_sums[key][class_index][metric_name] / self._num_elements[key]
+                self._experiment.set_scalar(
+                    f'{self._class_names[class_index]} patch {metric_name}', key, epoch, value)
         self._experiment.set_scalar(METRIC_PATCH_DICE, key, epoch, patch_dice)
         self._experiment.set_scalar(METRIC_PATCH_PRECISION, key, epoch, foreground_metrics['precision'])
         self._experiment.set_scalar(METRIC_PATCH_RECALL, key, epoch, foreground_metrics['recall'])
         self._experiment.set_scalar(METRIC_PATCH_F2, key, epoch, foreground_metrics['f2'])
         self._experiment.set_scalar(METRIC_PATCH_PRED_FG_RATIO, key, epoch, foreground_metrics['pred_foreground_ratio'])
         self._experiment.set_scalar(METRIC_LOSS, key, epoch, loss)
-        
+        for metric_name, value in self._diagnostic_metric_sums[key].items():
+            self._experiment.set_scalar(
+                metric_name.removeprefix('diagnostic/'), key, epoch,
+                value / self._num_elements[key])
+        if self._has_segmentation_loss[key]:
+            self._experiment.set_scalar(
+                METRIC_SEGMENTATION_LOSS, key, epoch,
+                self._segmentation_loss[key] / self._num_elements[key],
+            )
+        if self._has_detection_loss_components[key]:
+            for component, value in self._detection_loss_components[key].items():
+                self._experiment.set_scalar(
+                    f'{component} loss', key, epoch, value / self._num_elements[key])
+
         # Report fine structure dice for patches (per class)
         if self._fine_structure_masks is not None:
             for class_name, count in self._fine_structure_count[key].items():
@@ -403,17 +476,25 @@ class SegmentationCallback(Callback):
                     fine_dice = self._fine_structure_dice[key][class_name] / count
                     metric_name = METRIC_FINE_STRUCTURE_PATCH_DICE.format(class_name=class_name)
                     self._experiment.set_scalar(metric_name, key, epoch, fine_dice)
-        
+
         self._best_patch_dice_metric[key], new_best_patch_dice = _choose_better(self._best_patch_dice_metric[key], patch_dice, mode='max')
 
-        return new_best_patch_dice
+        return new_best_patch_dice, loss, patch_dice
 
     def _clear_scalars(self, key: str) -> None:
         self._loss[key] = 0.0
+        self._detection_loss_components[key] = {
+            name: 0.0 for name in ('classification', 'shape', 'offset', 'iou')}
+        self._has_detection_loss_components[key] = False
+        self._segmentation_loss[key] = 0.0
+        self._has_segmentation_loss[key] = False
+        self._diagnostic_metric_sums[key] = {}
         self._dice_metric[key] = 0.0
         self._foreground_metric_sums[key] = self._new_foreground_metric_sums()
         num_foreground_classes = self._num_classes if self._binary_mode else (self._num_classes - 1)
         self._dice_metrics_classes[key] = [0.0] * num_foreground_classes
+        self._class_foreground_metric_sums[key] = [
+            self._new_foreground_metric_sums() for _ in range(num_foreground_classes)]
         self._fine_structure_dice[key] = {}
         self._fine_structure_count[key] = {}
         self._num_elements[key] = 0
@@ -435,14 +516,22 @@ class SegmentationCallback(Callback):
 
         # Take first (img, pred_seg, true_seg) triplet in the batch
         image, pred_seg, true_seg = [tensor[0] for tensor in (batch[IMG], outputs[PRED_SEG_INDICES], batch[TRUE_SEG_INDICES])]
+        true_seg = self._remap_true_seg(true_seg)
         index = self._num_debug_samples_reported[key]
         sample_name = str(index).zfill(3)
         filename = Path(mkdtemp()).joinpath(sample_name).with_suffix('.webp')
-        patch_path = batch['filename'][0] if 'filename' in batch else sample_name
-        
-        dataset_name = (Path(patch_path).parent.parent.parent.parent).name
-        case_name = (Path(patch_path).parent.parent.parent).name
-        patch_name = Path(patch_path).parent.name
+        filename_value = batch.get('filename', sample_name)
+        patch_path = filename_value[0] if isinstance(filename_value, (list, tuple)) else filename_value
+        path = Path(patch_path)
+        if path.name == 'img.npy':
+            # CPM uses a case-level NPY cache and creates patches online.
+            dataset_name = path.parent.parent.name
+            case_name = path.parent.name
+            patch_name = 'CPM online crop'
+        else:
+            dataset_name = path.parent.parent.parent.parent.name
+            case_name = path.parent.parent.parent.name
+            patch_name = path.parent.name
         title = dataset_name + '\n' + case_name + '\n' + patch_name
 
         # Validation check: for binary mode, allow 0 or 1; for multi-class, check against num_classes
@@ -466,6 +555,57 @@ class SegmentationCallback(Callback):
             self._experiment.set_model(filename, epoch, name='lightning.ckpt')
             # report the epoch at which the model was saved
             self._experiment.set_scalar('Saved model epoch', 'saved_epoch', epoch, epoch)
+
+    def _report_detector_checkpoints(self, epoch: int, validation_loss: float,
+                                     validation_patch_dice: float,
+                                     model: LightningModule) -> None:
+        """Upload scheduled snapshots and keep best joint loss and final-mask Dice models."""
+        assert self._checkpoint_start_epoch is not None and self._checkpoint_every_n_epochs is not None
+        completed_epoch = epoch + 1
+        if completed_epoch < self._checkpoint_start_epoch:
+            return
+
+        is_best = validation_loss < self._best_validation_loss
+        if is_best:
+            self._best_validation_loss = validation_loss
+            self._save_detector_checkpoint(
+                model, completed_epoch, 'best-validation-loss.ckpt',
+                artifact_name='checkpoint-best-validation-loss.ckpt',
+                output_model_name='best-validation-loss.ckpt',
+            )
+            self._experiment.set_scalar('Best validation loss epoch', 'best_epoch', epoch, completed_epoch)
+
+        has_segmentation_head = bool(
+            getattr(getattr(model, '_net', None), 'has_segmentation_head', False))
+        is_best_mask = (
+            has_segmentation_head
+            and validation_patch_dice > self._best_checkpoint_patch_dice
+        )
+        if is_best_mask:
+            self._best_checkpoint_patch_dice = validation_patch_dice
+            self._save_detector_checkpoint(
+                model, completed_epoch, 'best-validation-mask-dice.ckpt',
+                artifact_name='checkpoint-best-validation-mask-dice.ckpt',
+                output_model_name='best-validation-mask-dice.ckpt',
+            )
+            self._experiment.set_scalar(
+                'Best validation mask Dice epoch', 'best_epoch', epoch, completed_epoch)
+
+        if completed_epoch % self._checkpoint_every_n_epochs == 0:
+            self._save_detector_checkpoint(
+                model, completed_epoch, f'checkpoint-epoch-{completed_epoch:04d}.ckpt',
+                artifact_name=f'checkpoint-epoch-{completed_epoch:04d}.ckpt',
+            )
+
+    def _save_detector_checkpoint(self, model: LightningModule, epoch: int, filename: str, *,
+                                  artifact_name: str,
+                                  output_model_name: Optional[str] = None) -> None:
+        with TemporaryDirectory() as temp_dir:
+            path = os.path.join(temp_dir, filename)
+            model.trainer.save_checkpoint(path)
+            self._experiment.set_file(artifact_name, path, epoch=epoch)
+            if output_model_name is not None:
+                self._experiment.set_model(path, epoch, name=output_model_name)
 
     def _compute_dice(self, y_pred: torch.Tensor, y_true: torch.Tensor, reduction: str=REDUCTION_MEAN) -> float:
         if self._num_classes is None:

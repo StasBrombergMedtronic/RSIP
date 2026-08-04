@@ -166,7 +166,8 @@ class EndpointMapFactory:
         having only one neighbor.
         '''
         seg_bool = seg > 0
-        skeleton = skeletonize(seg_bool).astype(np.uint8)
+        skeleton = skeletonize(seg_bool.astype(
+            bool), method='lee').astype(np.uint8)
 
         kernel = np.ones((3, 3, 3), dtype=np.int8)
         kernel[1, 1, 1] = 0
@@ -294,7 +295,7 @@ class VelocityMapFactory:
             velocity[seg_bool] = 10.0*hu_at_seg
         elif self.velocity_in_seg == VelocityInSeg.DIST_FROM_BOUNDARY:
             dist_from_boundary = fast_distance_transform_edt(seg_bool)
-            seg_skel = skeletonize(seg_bool)
+            seg_skel = skeletonize(seg_bool.astype(bool), method='lee')
             velocity[seg_bool] = 0.1 + np.exp(dist_from_boundary[seg_bool])
             velocity[seg_skel] = np.max(velocity)*5
             # add small random noise to avoid flat regions
@@ -328,7 +329,9 @@ class VelocityMapFactory:
                     velocity[target_map_neighborhood],
                     self.target_map_neighborhood_velocity
                 )
-        velocity = velocity + skeletonize(seg) * 1000  # prioritize skeleton
+        # prioritize skeleton
+        velocity = velocity + \
+            skeletonize(seg.astype(bool), method='lee') * 1000
 
         # Clean boundaries
         velocity[[0, -1], :, :] = 0

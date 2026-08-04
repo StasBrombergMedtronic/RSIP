@@ -41,8 +41,3 @@ def test_filter_vessels_outside_pleura_zeroes_vessels_outside_lung():
     expected = seg.clone()
     expected[0, 0, 0] = 0
     assert torch.equal(result, expected)
-
-
-if __name__ == '__main__':
-    test_filter_vessels_outside_pleura_keeps_vessels_inside_lung()
-    test_filter_vessels_outside_pleura_zeroes_vessels_outside_lung()

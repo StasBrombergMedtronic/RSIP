@@ -15,7 +15,7 @@ from typer import Option
 from scipy.ndimage import binary_dilation
 
 from useful_types import StrPath
-from deprecated.metrics_eytan.evaluate import evaluate_using_paths
+from deprecated.scripts.evaluate import evaluate_using_paths
 from rsip.src.utils.io import load_nifti_np, save_nifti_np
 from rsip.src.centerlines.centerlines import LungPathsFinder
 from rsip.src.centerlines.enums_and_configs import (

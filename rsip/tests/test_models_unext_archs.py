@@ -54,7 +54,3 @@ def test_unext_helper_weight_init_and_embed_validation():
 
     with pytest.raises(ValueError, match="embed_dim must be provided"):
         OverlapPatchEmbed()
-
-if __name__ == '__main__':
-    test_unext_s_overfit()
-    test_unext_overfit()

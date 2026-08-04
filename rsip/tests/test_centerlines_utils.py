@@ -10,9 +10,6 @@ from rsip.src.centerlines.utils import (
     circularity_score_area,
     circle_fit_on_slice,
     farthest_point_from_boundary,
-    fast_binary_closing_gpu,
-    fast_distance_transform_edt,
-    fast_gray_dilation,
     fill_small_holes_multilabel,
     find_circle_in_image,
     fit_circle_geometric,
@@ -298,19 +295,6 @@ def test_keep_large_connected_component_binary_discards_smaller_components():
     expected = np.zeros_like(segmentation)
     expected[2:4, 2:4, 2:4] = 1
     assert np.array_equal(result, expected)
-
-
-def test_fast_wrapper_functions_return_arrays_with_expected_shapes():
-    volume = np.zeros((5, 5, 5), dtype=np.uint8)
-    volume[2, 2, 2] = 1
-
-    closed = fast_binary_closing_gpu(volume, size=1)
-    dilated = fast_gray_dilation(volume.astype(np.float32), size=3)
-    dist = fast_distance_transform_edt(volume)
-
-    assert closed.shape == volume.shape
-    assert dilated.shape == volume.shape
-    assert dist.shape == volume.shape
 
 
 def test_keep_large_connected_component_for_label_matches_current_binary_closed_behavior():

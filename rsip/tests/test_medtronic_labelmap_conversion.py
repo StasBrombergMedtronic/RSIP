@@ -83,7 +83,3 @@ def test_build_medtronic_labelmap_raises_when_lesion_components_exceed_capacity(
 def test_decode_medtronic_labelmap_rejects_non_3d_input():
     with pytest.raises(ValueError, match="Expected a 3D Medtronic labelmap"):
         decode_medtronic_labelmap(np.zeros((2, 2), dtype=np.uint8))
-
-
-if __name__ == "__main__":
-    test_build_medtronic_labelmap_uses_current_payload_conventions()

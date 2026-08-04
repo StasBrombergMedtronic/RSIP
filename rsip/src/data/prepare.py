@@ -1,4 +1,5 @@
-from typing import Dict, Mapping, Tuple, Optional, Callable, Hashable, List, Any, Sequence, Literal
+from __future__ import annotations
+from typing import TYPE_CHECKING, Dict, Mapping, Tuple, Optional, Callable, Hashable, List, Any, Sequence, Literal
 import logging
 from itertools import repeat
 from copy import deepcopy
@@ -13,7 +14,7 @@ from monai.utils.enums import MetaKeys, SpaceKeys
 from monai.data import MetaTensor
 from monai.transforms.utils import allow_missing_keys_mode
 from monai.transforms import Compose, Orientationd, Spacingd, SpatialCropd, InvertibleTransform, SpatialPadd, Identityd
-from skimage.morphology import skeletonize_3d
+from skimage.morphology import skeletonize
 
 from rsip.src.typings import TensorDict
 from rsip.src.utils.io import read_scans, write_nifties, read_nifti, write_nifti
@@ -24,10 +25,12 @@ from rsip.src.utils.volumes.label_filtering import filter_vessels_outside_pleura
 from rsip.src.utils.volumes.lesion_filtering import filter_lesion_mask
 from rsip.src.utils.volumes.mask_ops import spacing_from_affine, distance_transform_edt_gpu
 from rsip.src.utils.config_base import DynamicFunction
-from rsip.src.config import FineStructureMasksConfig
+from rsip.src.data.keys import IMG, CONTEXT_IMG, TRUE_SEG_INDICES, AFFINE, FINE_STRUCTURE_MASK, PLEURA_EDGE_DISTANCE_MAP, PLEURA_SIGNED_EDT_DISTANCE_MAP, AIRWAY_SIGNED_EDT_DISTANCE_MAP, VESSEL_SIGNED_EDT_DISTANCE_MAP
+from rsip.src.utils.volumes.context import crop_and_downsample_context_patch
+from rsip.src.data.patterns import AUG, CENTER
 
-from .keys import IMG, TRUE_SEG_INDICES, AFFINE, FINE_STRUCTURE_MASK, PLEURA_EDGE_DISTANCE_MAP, AIRWAY_SIGNED_EDT_DISTANCE_MAP, VESSEL_SIGNED_EDT_DISTANCE_MAP
-from .patterns import AUG, CENTER
+if TYPE_CHECKING:
+    from rsip.src.config import FineStructureMasksConfig
 
 
 # MONAI's Identityd is not invertible, even though it is trivial to invert
@@ -38,11 +41,11 @@ class Identityd(Identityd, InvertibleTransform):
 
 DISCRETE_SEGS = [TRUE_SEG_INDICES, FINE_STRUCTURE_MASK]
 CONTINUOUS_SEGS = [PLEURA_EDGE_DISTANCE_MAP,
-                   AIRWAY_SIGNED_EDT_DISTANCE_MAP, VESSEL_SIGNED_EDT_DISTANCE_MAP]
+                   PLEURA_SIGNED_EDT_DISTANCE_MAP, AIRWAY_SIGNED_EDT_DISTANCE_MAP, VESSEL_SIGNED_EDT_DISTANCE_MAP]
 SEGS = [*DISCRETE_SEGS, *CONTINUOUS_SEGS]
 IMG_AND_SEGS = [IMG, *SEGS]
 IMG_AND_SEGS_SPACING_MODES = ['bilinear', 'nearest',
-                              'nearest', 'bilinear', 'bilinear', 'bilinear']
+                              'nearest', 'bilinear', 'bilinear', 'bilinear', 'bilinear']
 _OVERLAP_SEG_NRRD_NAME = 'lesions_overlap.seg.nrrd'
 _OVERLAP_EXCLUDED_NAME_FRAGMENTS = (
     'maybe', "not a nodule", "not nodule", "nor a nodule", "not  a nodule")
@@ -318,7 +321,7 @@ def normalize_orientation(sample: TensorDict, orientation: str) -> Tuple[TensorD
     # Orientationd requires float input
     sample['image'] = sample['image'].to(torch.float32)
     sample = transform(sample)
-    inverter = _make_inverter(transform, sample[IMG])
+    inverter = _make_keyed_inverter(transform, sample)
     sample = _metatensors_to_volumes_and_affine(sample, affine_key=AFFINE)
 
     return sample, inverter
@@ -335,7 +338,7 @@ def normalize_spacing(sample: TensorDict, spacing: Optional[Tuple[float, float, 
         transform = Identityd(IMG_AND_SEGS, allow_missing_keys=True)
 
     sample = transform(sample)
-    inverter = _make_inverter(transform, sample[IMG])
+    inverter = _make_keyed_inverter(transform, sample)
     sample = _metatensors_to_volumes_and_affine(sample, affine_key=AFFINE)
 
     return sample, inverter
@@ -385,7 +388,8 @@ def _skeletonize_sampling_segmentation(true_seg: torch.Tensor) -> torch.Tensor:
         if not label_mask.any():
             continue
 
-        label_skeleton = skeletonize_3d(label_mask).astype(np.bool_)
+        label_skeleton = skeletonize(label_mask.astype(
+            np.bool_), method='lee').astype(np.bool_)
         label_skeleton = torch.from_numpy(label_skeleton).to(
             device=seg.device, dtype=torch.bool)
         skeleton_seg[label_skeleton] = label
@@ -417,8 +421,11 @@ def prepare_case(sample: Mapping[str, StrPath],
                  num_patches_per_label: Optional[Mapping[int, int]],
                  num_bg_patches: Optional[int],
                  num_offline_augs: int,
+                 context_patch_scale: Optional[Tuple[float, float, float]] = None,
                  fine_structure_masks: Optional[FineStructureMasksConfig] = None,
                  pleura_edge_distance_map: bool = False,
+                 pleura_signed_edt_distance_map: bool = False,
+                 pleura_signed_edt_lower_cap: float = -20.0,
                  airway_signed_edt_distance_map: bool = False,
                  airway_signed_edt_lower_cap: float = -20.0,
                  vessel_signed_edt_distance_map: bool = False,
@@ -432,9 +439,9 @@ def prepare_case(sample: Mapping[str, StrPath],
     ON_SEGMENTATION = 'on-segmentation'
     ON_BG = 'on-bg'
 
-    if len(dst_templates) not in {2, 3, 4, 5, 6}:
+    if len(dst_templates) not in {2, 3, 4, 5, 6, 7, 8}:
         raise ValueError(
-            f'dst_templates should be of length 2 through 6. Got {dst_templates} instead.')
+            f'dst_templates should be of length 2 through 8. Got {dst_templates} instead.')
 
     # Load and preprocess raw image and segmentation volumes
     ct_filename = sample[IMG]
@@ -483,18 +490,12 @@ def prepare_case(sample: Mapping[str, StrPath],
         sample[PLEURA_EDGE_DISTANCE_MAP] = compute_pleura_edge_distance_map(
             sample[TRUE_SEG_INDICES])
 
-    if airway_signed_edt_distance_map:
-        sample[AIRWAY_SIGNED_EDT_DISTANCE_MAP] = compute_airway_signed_edt_distance_map(
+    if pleura_signed_edt_distance_map:
+        sample[PLEURA_SIGNED_EDT_DISTANCE_MAP] = compute_pleura_signed_edt_distance_map(
             sample[TRUE_SEG_INDICES],
             segmentation_fnames,
-            lower_cap=airway_signed_edt_lower_cap,
-        )
-
-    if vessel_signed_edt_distance_map:
-        sample[VESSEL_SIGNED_EDT_DISTANCE_MAP] = compute_vessel_signed_edt_distance_map(
-            sample[TRUE_SEG_INDICES],
-            segmentation_fnames,
-            lower_cap=vessel_signed_edt_lower_cap,
+            lower_cap=pleura_signed_edt_lower_cap,
+            affine=sample[AFFINE],
         )
 
     if airway_signed_edt_distance_map:
@@ -502,6 +503,7 @@ def prepare_case(sample: Mapping[str, StrPath],
             sample[TRUE_SEG_INDICES],
             segmentation_fnames,
             lower_cap=airway_signed_edt_lower_cap,
+            affine=sample[AFFINE],
         )
 
     if vessel_signed_edt_distance_map:
@@ -509,6 +511,7 @@ def prepare_case(sample: Mapping[str, StrPath],
             sample[TRUE_SEG_INDICES],
             segmentation_fnames,
             lower_cap=vessel_signed_edt_lower_cap,
+            affine=sample[AFFINE],
         )
 
     # TODO remove this after label mapper has been created
@@ -552,8 +555,10 @@ def prepare_case(sample: Mapping[str, StrPath],
                 augmented_sample,
                 center,
                 patch_size,
+                pleura_signed_edt_pad_value=pleura_signed_edt_lower_cap,
                 airway_signed_edt_pad_value=airway_signed_edt_lower_cap,
                 vessel_signed_edt_pad_value=vessel_signed_edt_lower_cap,
+                context_patch_scale=context_patch_scale,
             )
 
             # Form destination filenames and save patches as NIFTI
@@ -567,21 +572,37 @@ def prepare_case(sample: Mapping[str, StrPath],
 def _crop_full_scan(sample: TensorDict,
                     center: Tuple[int, int, int],
                     patch_size: Tuple[int, int, int],
+                    pleura_signed_edt_pad_value: float = 0.0,
                     airway_signed_edt_pad_value: float = 0.0,
-                    vessel_signed_edt_pad_value: float = 0.0) -> TensorDict:
+                    vessel_signed_edt_pad_value: float = 0.0,
+                    context_patch_scale: Optional[Tuple[float, float, float]] = None) -> TensorDict:
     """Extract a patch centered at ``center`` with spatial size ``patch_size`` from ``sample``."""
+    context_img = None
+    if context_patch_scale is not None:
+        context_img = crop_and_downsample_context_patch(
+            sample[IMG],
+            center,
+            patch_size,
+            context_patch_scale,
+            pad_value=-1000.0,
+        )
+
     transform = Compose([SpatialCropd(IMG_AND_SEGS, roi_center=center, roi_size=patch_size, allow_missing_keys=True),
                          SpatialPadd(IMG, patch_size, value=-1000),
                          SpatialPadd(DISCRETE_SEGS, patch_size,
                                      value=0, allow_missing_keys=True),
                          SpatialPadd([PLEURA_EDGE_DISTANCE_MAP],
                                      patch_size, value=0, allow_missing_keys=True),
+                         SpatialPadd([PLEURA_SIGNED_EDT_DISTANCE_MAP], patch_size,
+                                     value=pleura_signed_edt_pad_value, allow_missing_keys=True),
                          SpatialPadd([AIRWAY_SIGNED_EDT_DISTANCE_MAP], patch_size,
                                      value=airway_signed_edt_pad_value, allow_missing_keys=True),
                          SpatialPadd([VESSEL_SIGNED_EDT_DISTANCE_MAP], patch_size, value=vessel_signed_edt_pad_value, allow_missing_keys=True)])
     sample = _volumes_and_affine_to_metatensors(sample, affine_key=AFFINE)
     sample = transform(sample)
     sample = _metatensors_to_volumes_and_affine(sample, affine_key=AFFINE)
+    if context_img is not None:
+        sample[CONTEXT_IMG] = context_img
 
     return sample
 
@@ -614,7 +635,8 @@ def compute_pleura_edge_distance_map(true_seg: torch.Tensor, pleura_label: int =
 def compute_signed_edt_distance_map(true_seg: torch.Tensor,
                                     segmentation_fnames: Sequence[str],
                                     target_keywords: Sequence[str] | str,
-                                    lower_cap: float = -20.0) -> torch.Tensor:
+                                    lower_cap: float = -20.0,
+                                    affine: Optional[torch.Tensor] = None) -> torch.Tensor:
     """Compute signed EDT with positive target voxels and capped negative background."""
     if lower_cap > 0:
         raise ValueError(f'lower_cap must be non-positive, got {lower_cap}')
@@ -633,10 +655,11 @@ def compute_signed_edt_distance_map(true_seg: torch.Tensor,
         if not target_mask.any():
             signed = np.full(signed_shape, float(lower_cap), dtype=np.float32)
         else:
+            sampling = spacing_from_affine(affine)
             inside = np.asarray(distance_transform_edt_gpu(
-                target_mask), dtype=np.float32)
+                target_mask, sampling=sampling), dtype=np.float32)
             outside = np.asarray(distance_transform_edt_gpu(
-                ~target_mask), dtype=np.float32)
+                ~target_mask, sampling=sampling), dtype=np.float32)
             signed = inside - outside
             signed = np.clip(signed, a_min=np.float32(lower_cap), a_max=None)
 
@@ -645,18 +668,34 @@ def compute_signed_edt_distance_map(true_seg: torch.Tensor,
     return result.unsqueeze(0) if squeeze_channel else result
 
 
+def compute_pleura_signed_edt_distance_map(true_seg: torch.Tensor,
+                                           segmentation_fnames: Sequence[str],
+                                           lower_cap: float = -20.0,
+                                           affine: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """Compute signed pleura/lung EDT with positive pleura and capped negative background."""
+    return compute_signed_edt_distance_map(
+        true_seg,
+        segmentation_fnames,
+        ('pleura', 'lung'),
+        lower_cap=lower_cap,
+        affine=affine,
+    )
+
+
 def compute_airway_signed_edt_distance_map(true_seg: torch.Tensor,
                                            segmentation_fnames: Sequence[str],
-                                           lower_cap: float = -20.0) -> torch.Tensor:
+                                           lower_cap: float = -20.0,
+                                           affine: Optional[torch.Tensor] = None) -> torch.Tensor:
     """Compute signed airway EDT with positive airway and capped negative background."""
-    return compute_signed_edt_distance_map(true_seg, segmentation_fnames, 'airway', lower_cap=lower_cap)
+    return compute_signed_edt_distance_map(true_seg, segmentation_fnames, 'airway', lower_cap=lower_cap, affine=affine)
 
 
 def compute_vessel_signed_edt_distance_map(true_seg: torch.Tensor,
                                            segmentation_fnames: Sequence[str],
-                                           lower_cap: float = -20.0) -> torch.Tensor:
+                                           lower_cap: float = -20.0,
+                                           affine: Optional[torch.Tensor] = None) -> torch.Tensor:
     """Compute signed vessel EDT with positive vessel and capped negative background."""
-    return compute_signed_edt_distance_map(true_seg, segmentation_fnames, 'vessel', lower_cap=lower_cap)
+    return compute_signed_edt_distance_map(true_seg, segmentation_fnames, 'vessel', lower_cap=lower_cap, affine=affine)
 
 
 def compute_fine_structure_mask(true_seg: torch.Tensor,
@@ -705,26 +744,64 @@ def compute_fine_structure_mask(true_seg: torch.Tensor,
     return combined_mask.to(torch.int16).unsqueeze(0)
 
 
-def _make_inverter(transform: InvertibleTransform, transformed: MetaTensor) -> Callable[[torch.Tensor], torch.Tensor]:
-    """Return a callable that inverts ``transform`` using the metadata stored in ``transformed``."""
+def _make_keyed_inverter(transform: InvertibleTransform, transformed: TensorDict) -> Callable[..., torch.Tensor]:
+    """Invert tensors using metadata and interpolation mode for their source key."""
+    inverters = {
+        key: _make_inverter(transform, value)
+        for key, value in transformed.items()
+        if key != AFFINE and isinstance(value, MetaTensor)
+    }
+    default = inverters[IMG]
+
+    def inverter(tensor: torch.Tensor, *, key: str = IMG) -> torch.Tensor:
+        return inverters.get(key, default)(tensor, key=key)
+
+    return inverter
+
+
+def _make_inverter(transform: InvertibleTransform, transformed: MetaTensor) -> Callable[..., torch.Tensor]:
+    """Return an inverter using the interpolation mode configured for ``key``."""
     # Could not get monai.transforms.Invertd to work, not sure if it was adapted to monai 1.x
     # Instead, it is based on this: https://github.com/Project-MONAI/tutorials/blob/main/modules/inverse_transforms_and_test_time_augmentations.ipynb
     applied_operations = transformed.applied_operations
     affine = transformed.affine.clone()
 
-    def inverter(tensor: torch.Tensor) -> torch.Tensor:
+    def inverter(tensor: torch.Tensor, *, key: str = IMG) -> torch.Tensor:
         with allow_missing_keys_mode(transform):
             metadata = {MetaKeys.ORIGINAL_CHANNEL_DIM: 0,
                         MetaKeys.SPACE: SpaceKeys.RAS}
+            tensor_device = tensor.device if isinstance(
+                tensor, torch.Tensor) else None
+            affine_for_tensor = _move_tensors_to_device(affine, tensor_device)
             # Without the deepcopy, the inverter can only be called once because transform.inverse() removes items from applied_operations
+            applied_operations_for_tensor = _move_tensors_to_device(
+                deepcopy(applied_operations), tensor_device)
             metatensor = MetaTensor(
-                tensor, affine, metadata, deepcopy(applied_operations))
-            inverted = transform.inverse({IMG: metatensor})
-            image = torch.as_tensor(inverted[IMG])
+                tensor, affine_for_tensor, metadata, applied_operations_for_tensor)
+            inverted = transform.inverse({key: metatensor})
+            image = torch.as_tensor(inverted[key])
 
             return image
 
     return inverter
+
+
+def _move_tensors_to_device(value: Any, device: Optional[torch.device]) -> Any:
+    if device is None:
+        return value
+    if isinstance(value, torch.Tensor):
+        return value.to(device=device, non_blocking=True)
+    if isinstance(value, dict):
+        for key, item in value.items():
+            value[key] = _move_tensors_to_device(item, device)
+        return value
+    if isinstance(value, list):
+        for index, item in enumerate(value):
+            value[index] = _move_tensors_to_device(item, device)
+        return value
+    if isinstance(value, tuple):
+        return tuple(_move_tensors_to_device(item, device) for item in value)
+    return value
 
 
 def _validate_metatensors_affine(metatensors: Mapping[str, MetaTensor]) -> torch.Tensor:

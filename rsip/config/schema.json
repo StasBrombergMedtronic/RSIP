@@ -11,6 +11,7 @@
           "type": "string"
         },
         "builder_kwargs": {
+          "additionalProperties": true,
           "title": "Builder Kwargs",
           "type": "object"
         },
@@ -30,11 +31,37 @@
     "DataConfig": {
       "properties": {
         "segmentation_fnames": {
+          "description": "Segmentation label files available in prepared data. When target_segmentation_fnames is not set, these labels are also the model output labels, preserving the legacy behavior.",
           "items": {
             "type": "string"
           },
           "title": "Segmentation Fnames",
           "type": "array"
+        },
+        "target_segmentation_fnames": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional subset of segmentation_fnames to use as model output labels. Leave null to output all segmentation_fnames.",
+          "title": "Target Segmentation Fnames"
+        },
+        "pipeline_kind": {
+          "default": "segmentation",
+          "enum": [
+            "segmentation",
+            "detection-based"
+          ],
+          "title": "Pipeline Kind",
+          "type": "string"
         },
         "include_datasets_for_training": {
           "default": [],
@@ -55,30 +82,8 @@
           ],
           "default": null
         },
-        "pleura_edge_distance_map": {
-          "default": false,
-          "title": "Pleura Edge Distance Map",
-          "type": "boolean"
-        },
-        "airway_signed_edt_distance_map": {
-          "default": false,
-          "title": "Airway Signed Edt Distance Map",
-          "type": "boolean"
-        },
-        "airway_signed_edt_lower_cap": {
-          "default": -20.0,
-          "title": "Airway Signed Edt Lower Cap",
-          "type": "number"
-        },
-        "vessel_signed_edt_distance_map": {
-          "default": false,
-          "title": "Vessel Signed Edt Distance Map",
-          "type": "boolean"
-        },
-        "vessel_signed_edt_lower_cap": {
-          "default": -20.0,
-          "title": "Vessel Signed Edt Lower Cap",
-          "type": "number"
+        "edt_maps": {
+          "$ref": "#/$defs/EdtMapsConfig"
         },
         "sampling_center_source": {
           "default": "segmentation",
@@ -171,6 +176,7 @@
               "type": "null"
             }
           ],
+          "default": null,
           "title": "Num Patches Per Label"
         },
         "num_bg_patches": {
@@ -182,9 +188,11 @@
               "type": "null"
             }
           ],
+          "default": null,
           "title": "Num Bg Patches"
         },
         "num_offline_augs": {
+          "default": 0,
           "title": "Num Offline Augs",
           "type": "integer"
         },
@@ -214,18 +222,173 @@
           "default": 0.1,
           "title": "Sample Min Weight",
           "type": "number"
+        },
+        "context_patch_scale": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Context Patch Scale"
+        },
+        "instance_annotations": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InstanceAnnotationsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "preprocessor": {
+          "anyOf": [
+            {
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "object"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Preprocessor"
         }
       },
       "required": [
         "segmentation_fnames",
         "orientation",
         "patch_size",
-        "spacing",
-        "num_patches_per_label",
-        "num_bg_patches",
-        "num_offline_augs"
+        "spacing"
       ],
       "title": "DataConfig",
+      "type": "object"
+    },
+    "DetectionInferenceConfig": {
+      "properties": {
+        "candidate_score_threshold": {
+          "title": "Candidate Score Threshold",
+          "type": "number"
+        },
+        "candidate_top_k": {
+          "title": "Candidate Top K",
+          "type": "integer"
+        },
+        "candidate_nms_iou_threshold": {
+          "title": "Candidate Nms Iou Threshold",
+          "type": "number"
+        },
+        "candidate_keep_per_class": {
+          "title": "Candidate Keep Per Class",
+          "type": "integer"
+        },
+        "final_score_threshold": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "items": {
+                "type": "number"
+              },
+              "type": "array"
+            }
+          ],
+          "title": "Final Score Threshold"
+        },
+        "final_nms_iou_threshold": {
+          "title": "Final Nms Iou Threshold",
+          "type": "number"
+        },
+        "final_top_k_per_class": {
+          "title": "Final Top K Per Class",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "candidate_score_threshold",
+        "candidate_top_k",
+        "candidate_nms_iou_threshold",
+        "candidate_keep_per_class",
+        "final_score_threshold",
+        "final_nms_iou_threshold",
+        "final_top_k_per_class"
+      ],
+      "title": "DetectionInferenceConfig",
+      "type": "object"
+    },
+    "EdtMapsConfig": {
+      "properties": {
+        "pleura_edge_distance_map": {
+          "default": false,
+          "title": "Pleura Edge Distance Map",
+          "type": "boolean"
+        },
+        "pleura_signed_edt_distance_map": {
+          "default": false,
+          "title": "Pleura Signed Edt Distance Map",
+          "type": "boolean"
+        },
+        "pleura_signed_edt_lower_cap": {
+          "default": -20.0,
+          "title": "Pleura Signed Edt Lower Cap",
+          "type": "number"
+        },
+        "airway_signed_edt_distance_map": {
+          "default": false,
+          "title": "Airway Signed Edt Distance Map",
+          "type": "boolean"
+        },
+        "airway_signed_edt_lower_cap": {
+          "default": -20.0,
+          "title": "Airway Signed Edt Lower Cap",
+          "type": "number"
+        },
+        "vessel_signed_edt_distance_map": {
+          "default": false,
+          "title": "Vessel Signed Edt Distance Map",
+          "type": "boolean"
+        },
+        "vessel_signed_edt_lower_cap": {
+          "default": -20.0,
+          "title": "Vessel Signed Edt Lower Cap",
+          "type": "number"
+        }
+      },
+      "title": "EdtMapsConfig",
       "type": "object"
     },
     "FineStructureMaskGroup": {
@@ -247,6 +410,7 @@
           "type": "string"
         },
         "mask_kwargs": {
+          "additionalProperties": true,
           "title": "Mask Kwargs",
           "type": "object"
         }
@@ -274,7 +438,7 @@
       "type": "object"
     },
     "InferenceConfig": {
-      "description": "Inference options for the always-on sliding-window prediction path.",
+      "description": "Inference options for the always-on sliding-window prediction path.\n\n`segmentation_weights` is an optional vector of per-channel multipliers\napplied to segmentation probabilities before argmax. Its length must match\nthe number of segmentation prediction channels, including background.\nFor example, `[1, 0.1, 10]` keeps background unchanged, reduces pleura, and\nboosts vessels for a 3-channel `(background, pleura, vessels)` model.\n\nThe old `background_down_weight_factor` field is intentionally rejected.\nConvert a legacy scalar `x` to `segmentation_weights: [1 / x, 1, ...]`,\nwith one entry for each segmentation channel. Convert a legacy vector by\nrenaming the field and keeping the values unchanged.",
       "properties": {
         "min_blob_size_mmc": {
           "anyOf": [
@@ -288,18 +452,165 @@
           "default": null,
           "title": "Min Blob Size Mmc"
         },
-        "background_down_weight_factor": {
-          "default": 1.0,
-          "title": "Background Down Weight Factor",
-          "type": "number"
+        "minimum_inference_spacing": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional prediction-time voxel spacing floor. When data.spacing is null and an input scan has any spacing value below this floor, the scan is resampled only on those axes before inference and outputs are restored to the original grid after postprocessing. A scalar value applies to the third spacing coordinate only.",
+          "title": "Minimum Inference Spacing"
+        },
+        "segmentation_weights": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "number"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional per-channel segmentation probability multipliers. Provide one value per segmentation output channel, including background. For example, [1, 0.1, 10] keeps background unchanged, lowers pleura, and boosts vessels for a 3-channel model.",
+          "title": "Segmentation Weights"
         },
         "perform_postprocessing_clearml_metrics": {
           "default": true,
           "title": "Perform Postprocessing Clearml Metrics",
           "type": "boolean"
+        },
+        "sliding_window": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SlidingWindowConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "detection": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DetectionInferenceConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "mask_refinement": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MaskRefinementConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "title": "InferenceConfig",
+      "type": "object"
+    },
+    "InstanceAnnotationsConfig": {
+      "properties": {
+        "source": {
+          "maxItems": 3,
+          "minItems": 3,
+          "prefixItems": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "object"
+            }
+          ],
+          "title": "Source",
+          "type": "array"
+        },
+        "classifier": {
+          "maxItems": 3,
+          "minItems": 3,
+          "prefixItems": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "object"
+            }
+          ],
+          "title": "Classifier",
+          "type": "array"
+        },
+        "box_target": {
+          "maxItems": 3,
+          "minItems": 3,
+          "prefixItems": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "object"
+            }
+          ],
+          "title": "Box Target",
+          "type": "array"
+        }
+      },
+      "required": [
+        "source",
+        "classifier",
+        "box_target"
+      ],
+      "title": "InstanceAnnotationsConfig",
+      "type": "object"
+    },
+    "MaskRefinementConfig": {
+      "description": "Proposal-gated semantic segmentation settings.",
+      "properties": {
+        "box_expansion_factor": {
+          "default": 1.25,
+          "title": "Box Expansion Factor",
+          "type": "number"
+        }
+      },
+      "title": "MaskRefinementConfig",
       "type": "object"
     },
     "NetConfig": {
@@ -309,12 +620,14 @@
             "DynUNet",
             "MedNeXt",
             "UNeXt",
-            "UNeXt_S"
+            "UNeXt_S",
+            "CPMNetV2"
           ],
           "title": "Net Type",
           "type": "string"
         },
         "net_kwargs": {
+          "additionalProperties": true,
           "title": "Net Kwargs",
           "type": "object"
         },
@@ -339,6 +652,55 @@
       "title": "NetConfig",
       "type": "object"
     },
+    "PeriodicCheckpointsConfig": {
+      "properties": {
+        "start_epoch": {
+          "title": "Start Epoch",
+          "type": "integer"
+        },
+        "every_n_epochs": {
+          "title": "Every N Epochs",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "start_epoch",
+        "every_n_epochs"
+      ],
+      "title": "PeriodicCheckpointsConfig",
+      "type": "object"
+    },
+    "SlidingWindowConfig": {
+      "properties": {
+        "overlap_size": {
+          "maxItems": 3,
+          "minItems": 3,
+          "prefixItems": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "integer"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "Overlap Size",
+          "type": "array"
+        },
+        "batch_size": {
+          "title": "Batch Size",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "overlap_size",
+        "batch_size"
+      ],
+      "title": "SlidingWindowConfig",
+      "type": "object"
+    },
     "TrainConfig": {
       "properties": {
         "max_num_train_cases": {
@@ -350,7 +712,21 @@
               "type": "null"
             }
           ],
+          "default": null,
           "title": "Max Num Train Cases"
+        },
+        "max_num_clearml_test_cases": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Num Clearml Test Cases"
         },
         "max_epochs": {
           "title": "Max Epochs",
@@ -374,10 +750,12 @@
           "type": "integer"
         },
         "use_offline_augs": {
+          "default": false,
           "title": "Use Offline Augs",
           "type": "boolean"
         },
         "ignore_empty_channels": {
+          "default": false,
           "title": "Ignore Empty Channels",
           "type": "boolean"
         },
@@ -410,6 +788,7 @@
               "type": "null"
             }
           ],
+          "default": null,
           "title": "Deep Supervision Weight Mode"
         },
         "pretrained_experiment_name": {
@@ -423,6 +802,11 @@
           ],
           "default": null,
           "title": "Pretrained Experiment Name"
+        },
+        "freeze_detection": {
+          "default": false,
+          "title": "Freeze Detection",
+          "type": "boolean"
         },
         "augmentations": {
           "items": {
@@ -460,10 +844,17 @@
             "minItems": 2,
             "prefixItems": [
               {
-                "items": {
-                  "type": "number"
-                },
-                "type": "array"
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "items": {
+                      "type": "number"
+                    },
+                    "type": "array"
+                  }
+                ]
               },
               {
                 "maxItems": 3,
@@ -494,22 +885,119 @@
         },
         "binary_mode": {
           "default": false,
-          "description": "Enable sigmoid-based binary segmentation. Requires exactly one segmentation class (no background channel).",
+          "description": "Enable sigmoid-based binary segmentation. Requires exactly one model output segmentation label (no background channel).",
           "title": "Binary Mode",
           "type": "boolean"
+        },
+        "stage_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Stage Name"
+        },
+        "stage_loss_multipliers": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "items": {
+                  "type": "number"
+                },
+                "type": "array"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Stage Loss Multipliers"
+        },
+        "instance_sampling": {
+          "anyOf": [
+            {
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "object"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Instance Sampling"
+        },
+        "num_workers": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Num Workers"
+        },
+        "scheduler": {
+          "anyOf": [
+            {
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "object"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Scheduler"
+        },
+        "periodic_checkpoints": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PeriodicCheckpointsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
-        "max_num_train_cases",
         "max_epochs",
         "train_ratio",
         "lr",
-        "batch_size",
-        "use_offline_augs",
-        "ignore_empty_channels",
-        "deep_supervision_weight_mode",
-        "augmentations",
-        "losses"
+        "batch_size"
       ],
       "title": "TrainConfig",
       "type": "object"

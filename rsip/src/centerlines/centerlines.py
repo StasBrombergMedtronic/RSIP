@@ -73,7 +73,8 @@ class LungPathsFinder:
 
     def _calc_geodesics(self, target_map: np.ndarray, tube_seg: np.ndarray, affine: np.ndarray, velocity: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         if not np.any(target_map):
-            raise ValueError("Target map is empty; unable to compute geodesics.")
+            raise ValueError(
+                "Target map is empty; unable to compute geodesics.")
 
         phi = np.where(target_map, -1.0, 1.0)
         travel_time = skfmm.travel_time(phi, speed=velocity)
@@ -149,7 +150,7 @@ class LungPathsFinder:
         }
 
 
-def main(): # pragma: no cover
+def main():  # pragma: no cover
     # centerline_type = 'airways'
     centerline_type = 'vessels'
 
@@ -214,7 +215,7 @@ def main(): # pragma: no cover
 
     save_nifti_np(results['seg_reachable'].astype(
         np.uint8), affine, None, root_folder / "seg_reachable.nii.gz")
-    save_nifti_np(skeletonize(tube_seg > 0).astype(np.uint8),
+    save_nifti_np(skeletonize((tube_seg > 0).astype(bool), method='lee').astype(np.uint8),
                   affine, None, root_folder / "seg_skel.nii.gz")
 
     volume_trees = results['volume_tree']
@@ -227,5 +228,5 @@ def main(): # pragma: no cover
         print("Difference from reference paths:", diff)
 
 
-if __name__ == "__main__": # pragma: no cover
+if __name__ == "__main__":  # pragma: no cover
     main()

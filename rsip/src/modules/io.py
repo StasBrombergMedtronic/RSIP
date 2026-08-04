@@ -1,5 +1,6 @@
 import vtk
 import numpy as np
+from dataclasses import asdict
 
 from typing import Mapping, Optional, Tuple
 from multiprocessing import Process
@@ -9,7 +10,7 @@ from pathlib import Path
 from useful_types import StrPath
 
 from rsip.src.utils.colors import int_to_color
-from rsip.src.utils.io import read_scans, write_nifties, write_np_arrays, save_nifti_np, convert_ctvolume_to_volume_and_affine
+from rsip.src.utils.io import read_scans, write_nifties, write_np_arrays, save_nifti_np, convert_ctvolume_to_volume_and_affine, write_json
 from rsip.src.utils.vtk_visualizer import Visualizer
 from rsip.src.data import AFFINE, IMG, FILENAME, PRED_SEG_INDICES, RAW_CENTERLINES, SMOOTH_CENTERLINES, PRED_SEG_PROBS, LUNGS_SEG_INDICES
 from evo.skeleton_graph.volume_tree import VolumeTree
@@ -43,6 +44,9 @@ class ReadVolumes:
 class ConvertCtVolumeToSample:
     def __call__(self, ctvolume: CTVolumeDataLoader) -> PipelineSample:
         volume, affine = convert_ctvolume_to_volume_and_affine(ctvolume)
+        if volume.dtype == torch.uint16:
+            # Benchmark CTVolumes encode the nominal -1023 HU floor as unsigned zero.
+            volume = volume.to(torch.float32) - 1023.0
         volumes = {IMG: volume}
         return PipelineSample(volumes=volumes, affine=affine)
 
@@ -95,6 +99,21 @@ class WriteResults:
                 filenames_nifti[key] = path.parent / (base_name + '.nii.gz')
             write_nifties(filenames_nifti, volumes, affine_key=AFFINE, dtypes={
                           PRED_SEG_PROBS: torch.float32})
+
+        if sample.detections is not None and PRED_SEG_INDICES in filenames:
+            prediction_path = Path(filenames[PRED_SEG_INDICES])
+            name = prediction_path.name
+            stem = name[:-7] if name.endswith('.nii.gz') else prediction_path.stem
+            write_json(
+                prediction_path.with_name(f'{stem}_boxes.json'),
+                {
+                    'coordinate_conventions': {
+                        'original_voxel': 'continuous input NIfTI voxel coordinates in affine axis order',
+                        'ras_mm': 'axis-aligned bounds in RAS millimetres',
+                    },
+                    'detections': [asdict(record) for record in sample.detections],
+                },
+            )
 
 
 class SampleToVolumeTreeAndArray:

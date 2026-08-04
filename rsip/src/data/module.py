@@ -16,15 +16,16 @@ from rsip.src.utils.data_manager import DataManager
 from rsip.src.utils.io import read_scans
 from rsip.src.utils.case_lists import normalize_case_id
 
-from .patterns import CASE_ID, AUG, SERIES, TRAIN_FINE_MASK_PATTERN, TRAIN_PLEURA_EDGE_DISTANCE_MAP_PATTERN, TRAIN_AIRWAY_SIGNED_EDT_DISTANCE_MAP_PATTERN, TRAIN_VESSEL_SIGNED_EDT_DISTANCE_MAP_PATTERN
-from .keys import IMG, TRUE_SEG_INDICES, AFFINE, SAMPLE_LABEL_WEIGHTS, FINE_STRUCTURE_MASK, PLEURA_EDGE_DISTANCE_MAP, AIRWAY_SIGNED_EDT_DISTANCE_MAP, VESSEL_SIGNED_EDT_DISTANCE_MAP
+from .patterns import CASE_ID, AUG, SERIES, TRAIN_CONTEXT_IMG_PATTERN, TRAIN_FINE_MASK_PATTERN, TRAIN_PLEURA_EDGE_DISTANCE_MAP_PATTERN, TRAIN_PLEURA_SIGNED_EDT_DISTANCE_MAP_PATTERN, TRAIN_AIRWAY_SIGNED_EDT_DISTANCE_MAP_PATTERN, TRAIN_VESSEL_SIGNED_EDT_DISTANCE_MAP_PATTERN
+from .keys import IMG, CONTEXT_IMG, TRUE_SEG_INDICES, AFFINE, SAMPLE_LABEL_WEIGHTS, FINE_STRUCTURE_MASK, PLEURA_EDGE_DISTANCE_MAP, PLEURA_SIGNED_EDT_DISTANCE_MAP, AIRWAY_SIGNED_EDT_DISTANCE_MAP, VESSEL_SIGNED_EDT_DISTANCE_MAP
+from .prepared_cache import require_prepared_cache_kind
 
 
 class SegmentationDataModule(LightningDataModule):
     def __init__(self, src_directory: StrPath, src_parameters: Mapping[str, Any], src_patterns: Tuple[str, ...],
                  *, train_ratio: Optional[float] = None, use_offline_augs: bool = False, max_num_train_cases: Optional[int] = None,
                  training_cases: Optional[Set[str]] = None, validation_cases: Optional[Set[str]] = None,
-                 forbidden_case_ids: Optional[Set[str]] = None):
+                 forbidden_case_ids: Optional[Set[str]] = None, num_workers: Optional[int] = None):
         super().__init__()
 
         for name, cases in {'training_cases': training_cases, 'validation_cases': validation_cases}.items():
@@ -39,11 +40,15 @@ class SegmentationDataModule(LightningDataModule):
         self._training_cases = (set() if training_cases is None else training_cases)
         self._validation_cases = (set() if validation_cases is None else validation_cases)
         self._forbidden_case_ids = {normalize_case_id(case_id) for case_id in forbidden_case_ids} if forbidden_case_ids else set()
-        self._num_output_channels = len(src_parameters.get('segmentation_fnames', [])) + 1
+        self._num_workers = num_workers
+        target_segmentation_fnames = src_parameters.get('target_segmentation_fnames') or src_parameters.get('segmentation_fnames', [])
+        self._num_output_channels = len(target_segmentation_fnames) + 1
         self._case_weight_mapping = self._load_case_weight_mapping(src_parameters)
 
     def setup(self, stage: str):
         assert stage in {'fit', 'predict'}, f'{stage = }'
+        require_prepared_cache_kind(
+            self._manager.src_directories[0], 'segmentation', allow_legacy_segmentation=True)
 
         records = self._manager.discover_src_paths()
 
@@ -80,10 +85,14 @@ class SegmentationDataModule(LightningDataModule):
                 for opt_file, pattern in zip(optional_files, optional_patterns):
                     if opt_file is None:
                         continue
-                    if pattern == TRAIN_FINE_MASK_PATTERN:
+                    if pattern == TRAIN_CONTEXT_IMG_PATTERN:
+                        sample[CONTEXT_IMG] = opt_file
+                    elif pattern == TRAIN_FINE_MASK_PATTERN:
                         sample[FINE_STRUCTURE_MASK] = opt_file
                     elif pattern == TRAIN_PLEURA_EDGE_DISTANCE_MAP_PATTERN:
                         sample[PLEURA_EDGE_DISTANCE_MAP] = opt_file
+                    elif pattern == TRAIN_PLEURA_SIGNED_EDT_DISTANCE_MAP_PATTERN:
+                        sample[PLEURA_SIGNED_EDT_DISTANCE_MAP] = opt_file
                     elif pattern == TRAIN_AIRWAY_SIGNED_EDT_DISTANCE_MAP_PATTERN:
                         sample[AIRWAY_SIGNED_EDT_DISTANCE_MAP] = opt_file
                     elif pattern == TRAIN_VESSEL_SIGNED_EDT_DISTANCE_MAP_PATTERN:
@@ -124,7 +133,7 @@ class SegmentationDataModule(LightningDataModule):
 
     def _create_dataloader(self, data, **kwargs) -> DataLoader:
         dataset = MapDataset(data, transform=partial(self._read_scans_with_metadata, affine_key=AFFINE))
-        num_workers = (multiprocessing.cpu_count() - 1)
+        num_workers = (multiprocessing.cpu_count() - 1) if self._num_workers is None else self._num_workers
         return DataLoader(dataset, batch_size=1, num_workers=num_workers, **kwargs)
 
     def _read_scans_with_metadata(self, sample, *, affine_key: str):

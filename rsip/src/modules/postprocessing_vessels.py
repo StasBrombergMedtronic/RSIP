@@ -104,6 +104,8 @@ def reduce_and_reconnect_vessel_mask(
             "Shape mismatch: "
             f"vessel_mask {vessel_mask_3d.shape}, lung_mask {lung_mask_3d.shape}"
         )
+    if not np.any(lung_mask_3d):
+        raise ValueError("Vessel reconnection requires a non-empty lung mask.")
 
     if not cfg.enabled:
         final = vessel_mask_3d.copy()

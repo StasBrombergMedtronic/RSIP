@@ -2,14 +2,11 @@ import pytest
 import torch
 from monai.losses import TverskyLoss
 
-from rsip.src.data.keys import AIRWAY_SIGNED_EDT_DISTANCE_MAP, PLEURA_EDGE_DISTANCE_MAP
+from rsip.src.data.keys import AIRWAY_SIGNED_EDT_DISTANCE_MAP, PLEURA_EDGE_DISTANCE_MAP, PLEURA_SIGNED_EDT_DISTANCE_MAP
 from rsip.src.utils.pytorch.losses import (
     AirwaySignedEDTSmoothL1Loss,
     EdgeWeightedFNLoss,
-    FbetaPlusFocalLoss,
     FocalTverskyLoss,
-    SensitivitySpecificityPlusFocalLoss,
-    TverskyPlusFocalLoss,
     WeightedLossWrapper,
 )
 
@@ -18,8 +15,10 @@ def test_focal_tversky_loss_uses_monai_softmax_activation():
     logits = torch.tensor([[[[[3.0, -3.0]]], [[[-3.0, 3.0]]]]])
     y_true = torch.tensor([[[[[1.0, 0.0]]], [[[0.0, 1.0]]]]])
 
-    loss = FocalTverskyLoss(include_background=True, softmax=True, focal_gamma=1.75, epsilon=1e-6)
-    expected_base = TverskyLoss(include_background=True, reduction='none', softmax=True, alpha=0.3, beta=0.7)(logits, y_true)
+    loss = FocalTverskyLoss(include_background=True,
+                            softmax=True, focal_gamma=1.75, epsilon=1e-6)
+    expected_base = TverskyLoss(include_background=True, reduction='none',
+                                softmax=True, alpha=0.3, beta=0.7)(logits, y_true)
     expected = torch.pow(expected_base.view(1, 2, 1, 1, 1) + 1e-6, 1.75)
 
     result = loss(logits, y_true)
@@ -31,8 +30,10 @@ def test_focal_tversky_loss_uses_monai_sigmoid_activation():
     logits = torch.tensor([[[[[3.0, -3.0, 0.0]]]]])
     y_true = torch.tensor([[[[[1.0, 0.0, 1.0]]]]])
 
-    loss = FocalTverskyLoss(include_background=True, sigmoid=True, focal_gamma=1.75, epsilon=1e-6)
-    expected_base = TverskyLoss(include_background=True, reduction='none', sigmoid=True, alpha=0.3, beta=0.7)(logits, y_true)
+    loss = FocalTverskyLoss(include_background=True,
+                            sigmoid=True, focal_gamma=1.75, epsilon=1e-6)
+    expected_base = TverskyLoss(include_background=True, reduction='none',
+                                sigmoid=True, alpha=0.3, beta=0.7)(logits, y_true)
     expected = torch.pow(expected_base.view(1, 1, 1, 1, 1) + 1e-6, 1.75)
 
     result = loss(logits, y_true)
@@ -132,8 +133,8 @@ def test_edge_weighted_fn_loss_requires_precomputed_distance_map():
     except ValueError as exc:
         assert PLEURA_EDGE_DISTANCE_MAP in str(exc)
     else:
-        raise AssertionError('Expected missing distance map to raise ValueError.')
-
+        raise AssertionError(
+            'Expected missing distance map to raise ValueError.')
 
 
 def _make_airway_signed_edt_batch() -> dict[str, torch.Tensor]:
@@ -154,7 +155,8 @@ def test_airway_signed_edt_smooth_l1_loss_requires_precomputed_distance_map():
 def test_airway_signed_edt_smooth_l1_loss_regresses_signed_map_with_weights():
     y_pred = torch.zeros(1, 1, 5, 5, 5)
     y_true = torch.zeros_like(y_pred)
-    loss = AirwaySignedEDTSmoothL1Loss(target_channels=[0], distance_weight=2.0, sigma=1.0)
+    loss = AirwaySignedEDTSmoothL1Loss(
+        target_channels=[0], distance_weight=2.0, sigma=1.0)
 
     result = loss(y_pred, y_true, batch=_make_airway_signed_edt_batch())
 
@@ -206,6 +208,24 @@ def test_weighted_loss_wrapper_keeps_auxiliary_channels_for_signed_edt_loss():
     assert result > 0
 
 
+def test_weighted_loss_wrapper_accepts_mixed_length_class_weight_vectors():
+    y_pred = torch.zeros(1, 3, 5, 5, 5)
+    y_true = torch.zeros(1, 2, 5, 5, 5)
+    segmentation_loss = _ChannelCheckingLoss(expected_channels=2)
+    aux_loss = AirwaySignedEDTSmoothL1Loss(target_channels=[2])
+    wrapper = WeightedLossWrapper(
+        [([1.0, 1.0], segmentation_loss), ([0.0, 0.0, 1.0], aux_loss)],
+        segmentation_channel_count=2,
+    )
+    wrapper.set_batch(_make_airway_signed_edt_batch())
+
+    result = wrapper(y_pred, y_true)
+
+    assert result.dim() == 0
+    assert torch.isfinite(result)
+    assert result > 0
+
+
 def _soft_dice_loss_from_logits(logits: torch.Tensor, target: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     probs = torch.sigmoid(logits)
     dims = tuple(range(2, logits.dim()))
@@ -213,100 +233,3 @@ def _soft_dice_loss_from_logits(logits: torch.Tensor, target: torch.Tensor, eps:
     fp = (probs * (1.0 - target)).sum(dim=dims)
     fn = ((1.0 - probs) * target).sum(dim=dims)
     return 1.0 - (2.0 * tp) / (2.0 * tp + fp + fn + eps)
-
-
-@pytest.mark.parametrize(
-    'loss',
-    [
-        FbetaPlusFocalLoss(beta=1.5),
-        TverskyPlusFocalLoss(fp_weight=0.3, fn_weight=0.7),
-        SensitivitySpecificityPlusFocalLoss(fp_weight=0.25, fn_weight=0.75),
-    ],
-)
-def test_asymmetric_binary_losses_are_finite_and_backpropagate_for_3d(loss):
-    logits = torch.randn(2, 1, 4, 5, 6, requires_grad=True)
-    target = (torch.rand(2, 1, 4, 5, 6) > 0.85).to(logits.dtype)
-
-    result = loss(logits, target)
-    result.backward()
-
-    assert result.dim() == 0
-    assert torch.isfinite(result)
-    assert logits.grad is not None
-    assert torch.isfinite(logits.grad).all()
-
-
-@pytest.mark.parametrize(
-    'loss',
-    [
-        FbetaPlusFocalLoss(beta=2.0, empty_target_fp_penalty_weight=0.1),
-        TverskyPlusFocalLoss(fp_weight=0.25, fn_weight=0.75, empty_target_fp_penalty_weight=0.1),
-        SensitivitySpecificityPlusFocalLoss(fp_weight=0.25, fn_weight=0.75, empty_target_fp_penalty_weight=0.1),
-    ],
-)
-def test_asymmetric_binary_losses_empty_target_is_finite(loss):
-    logits = torch.randn(2, 1, 4, 5, 6, requires_grad=True)
-    target = torch.zeros_like(logits)
-
-    result = loss(logits, target)
-    result.backward()
-
-    assert torch.isfinite(result)
-    assert logits.grad is not None
-    assert torch.isfinite(logits.grad).all()
-
-
-def test_asymmetric_binary_losses_accept_2d_spatial_tensors():
-    logits = torch.randn(2, 1, 5, 6, requires_grad=True)
-    target = (torch.rand(2, 1, 5, 6) > 0.75).to(logits.dtype)
-    loss = FbetaPlusFocalLoss(beta=2.0)
-
-    result = loss(logits, target)
-    result.backward()
-
-    assert torch.isfinite(result)
-    assert logits.grad is not None
-    assert torch.isfinite(logits.grad).all()
-
-
-def test_fbeta_beta_one_matches_soft_dice_loss():
-    logits = torch.tensor([[[[0.5, -1.0, 2.0], [1.0, -0.25, 0.0]]]])
-    target = torch.tensor([[[[1.0, 0.0, 1.0], [0.0, 1.0, 0.0]]]])
-    loss = FbetaPlusFocalLoss(beta=1.0, base_weight=1.0, focal_weight=0.0, reduction='none')
-
-    result = loss(logits, target)
-    expected = _soft_dice_loss_from_logits(logits, target)
-
-    assert torch.allclose(result, expected, atol=1e-6)
-
-
-def test_tversky_half_weights_matches_soft_dice_loss():
-    logits = torch.tensor([[[[0.5, -1.0, 2.0], [1.0, -0.25, 0.0]]]])
-    target = torch.tensor([[[[1.0, 0.0, 1.0], [0.0, 1.0, 0.0]]]])
-    loss = TverskyPlusFocalLoss(
-        fp_weight=0.5,
-        fn_weight=0.5,
-        base_weight=1.0,
-        focal_weight=0.0,
-        reduction='none',
-    )
-
-    result = loss(logits, target)
-    expected = _soft_dice_loss_from_logits(logits, target)
-
-    assert torch.allclose(result, expected, atol=1e-6)
-
-
-def test_asymmetric_binary_loss_is_compatible_with_weighted_loss_wrapper():
-    logits = torch.randn(2, 1, 4, 5, 6, requires_grad=True)
-    target = (torch.rand(2, 1, 4, 5, 6) > 0.85).to(logits.dtype)
-    loss = FbetaPlusFocalLoss(beta=1.5, reduction='none')
-    wrapper = WeightedLossWrapper([([1.0], loss)], binary_mode=True)
-
-    result = wrapper(logits, target)
-    result.backward()
-
-    assert result.dim() == 0
-    assert torch.isfinite(result)
-    assert logits.grad is not None
-    assert torch.isfinite(logits.grad).all()

@@ -1,6 +1,6 @@
 {
     "data": {
-    "segmentation_fnames": [
+        "segmentation_fnames": [
             "vessels_seg.nii.gz",
             "airways_seg.nii.gz",
             "lesions_seg.nii.gz"
@@ -35,7 +35,15 @@
                 ]
             ]
         ],
-        "pleura_edge_distance_map": false,
+        "edt_maps": {
+            "pleura_edge_distance_map": false,
+            "airway_signed_edt_distance_map": false,
+            "airway_signed_edt_lower_cap": -20.0,
+            "vessel_signed_edt_distance_map": false,
+            "vessel_signed_edt_lower_cap": -20.0,
+            "pleura_signed_edt_distance_map": false,
+            "pleura_signed_edt_lower_cap": -20.0
+        },
         "lesions_rule": [
             "rsip.src.data.prepare",
             "write_majority_consensus",
@@ -63,11 +71,9 @@
         "sample_weights_fname": "custom-class-weights.json",
         "sample_weight_source": "case",
         "sample_min_weight": 0.15,
-        "airway_signed_edt_distance_map": false,
-        "airway_signed_edt_lower_cap": -20.0,
-        "vessel_signed_edt_distance_map": false,
-        "vessel_signed_edt_lower_cap": -20.0,
-        "sampling_center_source": "segmentation"
+        "context_patch_scale": null,
+        "sampling_center_source": "segmentation",
+        "target_segmentation_fnames": null
     },
     "net": {
         "net_type": "DynUNet",
@@ -185,11 +191,19 @@
             ]
         ],
         "smooth_gt_masks": true,
-        "binary_mode": false
+        "binary_mode": false,
+        "stage_name": null,
+        "stage_loss_multipliers": null
     },
     "infer": {
         "min_blob_size_mmc": 12.5,
-        "background_down_weight_factor": 0.75,
+        "minimum_inference_spacing": null,
+        "segmentation_weights": [
+            1.3333333333333333,
+            1.0,
+            1.0,
+            1.0
+        ],
         "perform_postprocessing_clearml_metrics": false
     }
 }

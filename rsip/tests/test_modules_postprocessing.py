@@ -9,7 +9,6 @@ from rsip.src.modules.postprocessing import extract_processed_lung_mask, post_pr
 from rsip.src.data import IMG, PRED_SEG_INDICES, PRED_SEG_PROBS
 from rsip.src.modules.postprocessing import (
     SegmentationPostProcessor,
-    _dilate_lung_mask,
     _filter_ccs_by_overlap,
     _filter_lesion_components,
     _filter_tubular_branchy_ccs,
@@ -178,6 +177,31 @@ def test_post_process_segmentation_binary_mode_uses_precomputed_lung_mask_and_pr
     )
 
     assert processed.volumes[PRED_SEG_INDICES].shape == pred_indices.shape
+    assert torch.equal(processed.volumes[PRED_SEG_PROBS], pred_probs)
+
+
+def test_post_process_segmentation_keeps_empty_detector_output_as_background():
+    """A two-class detector with no boxes must not become foreground class 1."""
+    pred_indices = torch.zeros((1, 5, 5, 5), dtype=torch.uint8)
+    pred_probs = torch.zeros((3, 5, 5, 5), dtype=torch.float32)
+    pred_probs[0] = 1.0
+    sample = PipelineSample(
+        volumes={
+            IMG: torch.zeros((1, 5, 5, 5), dtype=torch.float32),
+            PRED_SEG_INDICES: pred_indices,
+            PRED_SEG_PROBS: pred_probs,
+        },
+        affine=torch.eye(4),
+    )
+
+    processed = post_process_segmentation(
+        sample,
+        ['nodule_seg.nii.gz', 'not_nodule_seg.nii.gz'],
+        split_lesions_to_ccs=False,
+        device=None,
+    )
+
+    assert torch.equal(processed.volumes[PRED_SEG_INDICES], pred_indices)
     assert torch.equal(processed.volumes[PRED_SEG_PROBS], pred_probs)
 
 
@@ -427,15 +451,6 @@ def test_cuda_postprocessing_device_and_conversion_paths():
     assert lung_mask is not None
 
 
-def test_dilate_lung_mask_accepts_zero_iterations():
-    mask = cp.zeros((3, 3, 3), dtype=cp.bool_)
-    mask[1, 1, 1] = True
-
-    dilated = _dilate_lung_mask(mask, iterations=0)
-
-    assert int(cp.asnumpy(dilated).sum()) == 1
-
-
 def test_postprocessing_defensive_empty_coordinate_branches(monkeypatch):
     processor = object.__new__(SegmentationPostProcessor)
     mask = np.zeros((5, 5, 5), dtype=bool)
@@ -523,25 +538,14 @@ def test_reduce_and_reconnect_vessel_mask_blocks_when_ct_gate_is_empty():
     assert not result.final_mask[16, 16, 13:18].any()
 
 
-def test_reduce_and_reconnect_vessel_mask_rejects_empty_lung_mask():
-    shape = (8, 8, 8)
-    vessel = np.zeros(shape, dtype=bool)
-    vessel[4, 4, 4] = True
-    lung = np.zeros(shape, dtype=bool)
-    ct = np.zeros(shape, dtype=np.float32)
-
-    with pytest.raises(ValueError, match="non-empty lung mask"):
-        reduce_and_reconnect_vessel_mask(
-            vessel,
-            lung,
-            ct,
-            np.eye(4),
-            _test_reconnect_config(),
-        )
-
-
-def test_post_process_segmentation_runs_final_vessel_reconnection_step():
+def test_post_process_segmentation_runs_final_vessel_reconnection_step(monkeypatch):
     sample = _make_vessel_sample()
+
+    def fail_unused_dilation(*_args, **_kwargs):
+        raise AssertionError('pre-reconnect vessel dilation should not run')
+
+    monkeypatch.setattr(
+        postprocessing_module.cndi, "binary_dilation", fail_unused_dilation)
 
     processed = post_process_segmentation(
         sample,

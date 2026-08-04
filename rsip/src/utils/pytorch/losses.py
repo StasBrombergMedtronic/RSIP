@@ -1,6 +1,6 @@
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from typing import Iterable, Tuple, Optional, Dict, Any, List
+from typing import Iterable, Tuple, Optional, Dict, Any, List, Literal, Union
 import warnings
 
 import torch
@@ -21,21 +21,25 @@ class AuxiliaryOutputLoss(BatchAwareLoss):
 
 class WeightedLossWrapper(torch.nn.Module):
     def __init__(self,
-                 weights_and_losses: Iterable[Tuple[float, torch.nn.Module]],
+                 weights_and_losses: Iterable[Tuple[Union[float, Iterable[float], torch.Tensor], torch.nn.Module]],
                  ignore_empty_channels: bool = False,
                  binary_mode: bool = False,
                  segmentation_channel_count: Optional[int] = None):
         super().__init__()
 
         self._losses = torch.nn.ModuleList()
-        weights = []
+        weights: List[torch.Tensor] = []
 
         for weight, loss in weights_and_losses:
-            weights.append(weight)
+            weight_tensor = torch.as_tensor(weight, dtype=torch.float32).reshape(-1)
+            if weight_tensor.numel() == 0:
+                raise ValueError('Loss class weight vectors must not be empty.')
+            weights.append(weight_tensor)
             self._losses.append(loss)
 
-        self._weights = torch.as_tensor(weights)
+        self._weights = weights
         # self._weights.div_(self._weights.sum())
+        self._loss_scales: Optional[torch.Tensor] = None
 
         self.ignore_empty_channels = ignore_empty_channels
         self._binary_mode = binary_mode
@@ -61,6 +65,18 @@ class WeightedLossWrapper(torch.nn.Module):
                 f'Sample label weights must have 1 or 2 dimensions, got shape {tuple(weights.shape)}')
 
         self._sample_label_weights = weights
+
+    def set_loss_scales(self, scales: Optional[Iterable[float]]) -> None:
+        """Attach per-loss stage multipliers that are applied on top of static loss weights."""
+        if scales is None:
+            self._loss_scales = None
+            return
+
+        scales_tensor = torch.as_tensor(list(scales), dtype=torch.float32)
+        if scales_tensor.numel() != len(self._losses):
+            raise ValueError(
+                f'Expected {len(self._losses)} loss scales, got {scales_tensor.numel()}')
+        self._loss_scales = scales_tensor
 
     def forward_single(self, class_weights: torch.Tensor, loss: torch.nn.Module, y_pred: torch.Tensor, y_true: torch.Tensor) -> torch.Tensor:
         class_weights = class_weights.to(
@@ -138,8 +154,15 @@ class WeightedLossWrapper(torch.nn.Module):
         return y_pred, y_true, class_weights
 
     def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        return sum(self.forward_single(weight, loss, pred, target)
-                   for weight, loss in zip(self._weights.to(pred), self._losses))
+        losses = []
+        scales = self._loss_scales.to(pred) if self._loss_scales is not None else None
+        for idx, (weight, loss) in enumerate(zip(self._weights, self._losses)):
+            loss_val = self.forward_single(weight.to(pred), loss, pred, target)
+            if scales is not None:
+                loss_val = loss_val * scales[idx]
+            losses.append(loss_val)
+
+        return sum(losses)
 
     def _compute_sample_weights(self, reference_tensor: torch.Tensor) -> Optional[torch.Tensor]:
         """Return a tensor shaped ``[batch, channels]`` with the current sample weights."""
@@ -155,10 +178,15 @@ class WeightedLossWrapper(torch.nn.Module):
                     'Got a single sample weight vector but batch size is larger than one.')
             weights = weights.unsqueeze(0)
 
-        # For binary mode, sample weights may have background channel that we need to strip
-        if self._binary_mode and weights.shape[1] == reference_tensor.shape[1] + 1:
-            # Remove background weight (first channel)
-            weights = weights[:, 1:]
+        # For binary mode, sample weights may include a background channel that we need to strip.
+        if self._binary_mode:
+            should_strip_background = False
+            if self._segmentation_channel_count is not None:
+                should_strip_background = weights.shape[1] == self._segmentation_channel_count + 1
+            should_strip_background = should_strip_background or weights.shape[1] == reference_tensor.shape[1] + 1
+            if should_strip_background:
+                # Remove background weight (first channel)
+                weights = weights[:, 1:]
 
         if weights.shape[1] != reference_tensor.shape[1]:
             if (self._segmentation_channel_count is not None
@@ -256,6 +284,56 @@ def _distance_map_from_batch(batch: Dict[str, Any], distance_map_key: str, refer
     return distance_map.to(device=reference.device, dtype=reference.dtype)
 
 
+def _compute_signed_edt_channel_loss(
+    y_pred: torch.Tensor,
+    batch: Dict[str, Any],
+    *,
+    target_channels: Iterable[int],
+    distance_map_key: str,
+    voxel_loss_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    distance_weight: float,
+    sigma: float,
+    weight_foreground_only: bool,
+    normalize_by_weights: bool,
+    loss_name: str,
+) -> torch.Tensor:
+    if batch is None or distance_map_key not in batch:
+        raise ValueError(f'{loss_name} requires {distance_map_key} in the batch.')
+
+    batch_size = y_pred.shape[0]
+    num_channels = y_pred.shape[1]
+    loss_output = torch.zeros(
+        batch_size, num_channels, 1, 1, 1, device=y_pred.device, dtype=y_pred.dtype)
+    target = _distance_map_from_batch(batch, distance_map_key, y_pred)
+
+    if distance_weight == 0:
+        weights = torch.ones_like(target)
+    else:
+        distance = target.clamp_min(0.0) if weight_foreground_only else target.abs()
+        weights = 1.0 + distance_weight * torch.exp(-distance / sigma)
+
+    for channel in target_channels:
+        if channel < 0 or channel >= num_channels:
+            warnings.warn(
+                f'{loss_name} target channel {channel} is outside prediction channels [0, {num_channels - 1}] and will be ignored.',
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            continue
+
+        pred = y_pred[:, channel:channel + 1]
+        voxel_loss = voxel_loss_fn(pred, target)
+        weighted_loss = voxel_loss * weights
+        if normalize_by_weights:
+            denom = weights.sum(dim=(2, 3, 4)).clamp_min(1.0)
+            per_sample_loss = weighted_loss.sum(dim=(2, 3, 4)) / denom
+        else:
+            per_sample_loss = weighted_loss.mean(dim=(2, 3, 4))
+        loss_output[:, channel, 0, 0, 0] = per_sample_loss.squeeze(1)
+
+    return loss_output
+
+
 class SignedEDTSmoothL1Loss(AuxiliaryOutputLoss):
     """SmoothL1 regression from selected output channel(s) to a prepared signed EDT."""
 
@@ -277,8 +355,9 @@ class SignedEDTSmoothL1Loss(AuxiliaryOutputLoss):
         if sigma <= 0:
             raise ValueError(f'sigma must be positive, got {sigma}')
 
-        self._target_channels = target_channels if target_channels is not None else [
-            0]
+        self.target_channels = tuple(target_channels if target_channels is not None else [0])
+        self._target_channels = list(self.target_channels)
+        self.distance_map_key = distance_map_key
         self._distance_map_key = distance_map_key
         self._beta = float(beta)
         self._distance_weight = float(distance_weight)
@@ -286,52 +365,73 @@ class SignedEDTSmoothL1Loss(AuxiliaryOutputLoss):
         self._weight_foreground_only = bool(weight_foreground_only)
         self._normalize_by_weights = bool(normalize_by_weights)
 
-    def _voxel_weights(self, signed_edt: torch.Tensor) -> torch.Tensor:
-        if self._distance_weight == 0:
-            return torch.ones_like(signed_edt)
+    def forward(self,
+                y_pred: torch.Tensor,
+                y_true: torch.Tensor,
+                batch: Optional[Dict[str, Any]] = None) -> torch.Tensor:
+        return _compute_signed_edt_channel_loss(
+            y_pred,
+            batch if batch is not None else {},
+            target_channels=self._target_channels,
+            distance_map_key=self._distance_map_key,
+            voxel_loss_fn=lambda pred, target: torch.nn.functional.smooth_l1_loss(
+                pred, target, reduction='none', beta=self._beta),
+            distance_weight=self._distance_weight,
+            sigma=self._sigma,
+            weight_foreground_only=self._weight_foreground_only,
+            normalize_by_weights=self._normalize_by_weights,
+            loss_name=self.__class__.__name__,
+        )
 
-        distance = signed_edt.clamp_min(
-            0.0) if self._weight_foreground_only else signed_edt.abs()
-        return 1.0 + self._distance_weight * torch.exp(-distance / self._sigma)
+
+class SignedEDTSmoothL2Loss(AuxiliaryOutputLoss):
+    """MSE regression from selected output channel(s) to a prepared signed EDT."""
+
+    def __init__(self,
+                 target_channels: Optional[List[int]] = None,
+                 distance_map_key: str = 'airway-signed-edt-distance-map',
+                 beta: float = 1.0,
+                 distance_weight: float = 0.0,
+                 sigma: float = 3.0,
+                 weight_foreground_only: bool = True,
+                 normalize_by_weights: bool = True):
+        super().__init__()
+
+        if beta <= 0:
+            raise ValueError(f'beta must be positive, got {beta}')
+        if distance_weight < 0:
+            raise ValueError(
+                f'distance_weight must be non-negative, got {distance_weight}')
+        if sigma <= 0:
+            raise ValueError(f'sigma must be positive, got {sigma}')
+
+        self.target_channels = tuple(target_channels if target_channels is not None else [0])
+        self._target_channels = list(self.target_channels)
+        self.distance_map_key = distance_map_key
+        self._distance_map_key = distance_map_key
+        self._beta = float(beta)
+        self._distance_weight = float(distance_weight)
+        self._sigma = float(sigma)
+        self._weight_foreground_only = bool(weight_foreground_only)
+        self._normalize_by_weights = bool(normalize_by_weights)
 
     def forward(self,
                 y_pred: torch.Tensor,
                 y_true: torch.Tensor,
                 batch: Optional[Dict[str, Any]] = None) -> torch.Tensor:
-        if batch is None or self._distance_map_key not in batch:
-            raise ValueError(
-                f'SignedEDTSmoothL1Loss requires {self._distance_map_key} in the batch.')
-
-        batch_size = y_pred.shape[0]
-        num_channels = y_pred.shape[1]
-        loss_output = torch.zeros(
-            batch_size, num_channels, 1, 1, 1, device=y_pred.device, dtype=y_pred.dtype)
-        target = _distance_map_from_batch(
-            batch, self._distance_map_key, y_pred)
-        weights = self._voxel_weights(target)
-
-        for channel in self._target_channels:
-            if channel < 0 or channel >= num_channels:
-                warnings.warn(
-                    'SignedEDTSmoothL1Loss target channel '
-                    f'{channel} is outside prediction channels [0, {num_channels - 1}] and will be ignored.',
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
-                continue
-
-            pred = y_pred[:, channel:channel + 1]
-            voxel_loss = torch.nn.functional.smooth_l1_loss(
-                pred, target, reduction='none', beta=self._beta)
-            weighted_loss = voxel_loss * weights
-            if self._normalize_by_weights:
-                denom = weights.sum(dim=(2, 3, 4)).clamp_min(1.0)
-                per_sample_loss = weighted_loss.sum(dim=(2, 3, 4)) / denom
-            else:
-                per_sample_loss = weighted_loss.mean(dim=(2, 3, 4))
-            loss_output[:, channel, 0, 0, 0] = per_sample_loss.squeeze(1)
-
-        return loss_output
+        return _compute_signed_edt_channel_loss(
+            y_pred,
+            batch if batch is not None else {},
+            target_channels=self._target_channels,
+            distance_map_key=self._distance_map_key,
+            voxel_loss_fn=lambda pred, target: torch.nn.functional.mse_loss(
+                pred, target, reduction='none'),
+            distance_weight=self._distance_weight,
+            sigma=self._sigma,
+            weight_foreground_only=self._weight_foreground_only,
+            normalize_by_weights=self._normalize_by_weights,
+            loss_name=self.__class__.__name__,
+        )
 
 
 class AirwaySignedEDTSmoothL1Loss(SignedEDTSmoothL1Loss):
@@ -339,6 +439,82 @@ class AirwaySignedEDTSmoothL1Loss(SignedEDTSmoothL1Loss):
         kwargs.setdefault('distance_map_key', 'airway-signed-edt-distance-map')
         super().__init__(*args, **kwargs)
 
+
+class SignedEDTDiceLoss(AuxiliaryOutputLoss):
+    """Dice loss on a regression EDT head after converting EDT to a soft foreground mask."""
+
+    def __init__(self,
+                 target_channels: Optional[List[int]] = None,
+                 distance_map_key: str = 'airway-signed-edt-distance-map',
+                 prediction_mode: Literal['threshold', 'normalized'] = 'threshold',
+                 focal_gamma: float = 0.0,
+                 smooth: float = 1e-5,
+                 epsilon: float = 1e-6):
+        super().__init__()
+
+        if focal_gamma < 0:
+            raise ValueError(f'focal_gamma must be non-negative, got {focal_gamma}')
+        if smooth <= 0:
+            raise ValueError(f'smooth must be positive, got {smooth}')
+        if epsilon <= 0:
+            raise ValueError(f'epsilon must be positive, got {epsilon}')
+        if prediction_mode not in {'threshold', 'normalized'}:
+            raise ValueError(f'prediction_mode must be "threshold" or "normalized", got {prediction_mode}')
+
+        self.target_channels = tuple(target_channels if target_channels is not None else [0])
+        self._target_channels = list(self.target_channels)
+        self.distance_map_key = distance_map_key
+        self._distance_map_key = distance_map_key
+        self._prediction_mode = prediction_mode
+        self._focal_gamma = float(focal_gamma)
+        self._smooth = float(smooth)
+        self._epsilon = float(epsilon)
+
+    def _edt_to_segmentation(self, prediction: torch.Tensor, target_distance_map: torch.Tensor) -> torch.Tensor:
+        if self._prediction_mode == 'threshold':
+            hard = (prediction > 0).to(prediction.dtype)
+            return prediction + (hard - prediction).detach()
+
+        clipped_prediction = prediction.clamp_min(0.0)
+        clipped_target = target_distance_map.clamp_min(0.0).clamp_min(self._epsilon)
+        return (clipped_prediction / clipped_target).clamp(0.0, 1.0)
+
+    def forward(self,
+                y_pred: torch.Tensor,
+                y_true: torch.Tensor,
+                batch: Optional[Dict[str, Any]] = None) -> torch.Tensor:
+        if batch is None or self._distance_map_key not in batch:
+            raise ValueError(f'{self.__class__.__name__} requires {self._distance_map_key} in the batch.')
+
+        batch_size = y_pred.shape[0]
+        num_channels = y_pred.shape[1]
+        loss_output = torch.zeros(
+            batch_size, num_channels, 1, 1, 1, device=y_pred.device, dtype=y_pred.dtype)
+        target_distance_map = _distance_map_from_batch(batch, self._distance_map_key, y_pred)
+        target_segmentation = (target_distance_map > 0).to(dtype=y_pred.dtype)
+
+        for channel in self._target_channels:
+            if channel < 0 or channel >= num_channels:
+                warnings.warn(
+                    f'{self.__class__.__name__} target channel {channel} is outside prediction channels [0, {num_channels - 1}] and will be ignored.',
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                continue
+
+            pred = y_pred[:, channel:channel + 1]
+            pred_segmentation = self._edt_to_segmentation(pred, target_distance_map)
+            intersection = (pred_segmentation * target_segmentation).sum(dim=(2, 3, 4))
+            pred_sum = pred_segmentation.sum(dim=(2, 3, 4))
+            target_sum = target_segmentation.sum(dim=(2, 3, 4))
+            dice = (2.0 * intersection + self._smooth) / (pred_sum + target_sum + self._smooth)
+            dice = dice.clamp(0.0, 1.0)
+            loss = 1.0 - dice
+            if self._focal_gamma > 0:
+                loss = torch.pow(loss, self._focal_gamma)
+            loss_output[:, channel, 0, 0, 0] = loss.squeeze(1)
+
+        return loss_output
 
 def _expand_to_reference_dims(loss_val: torch.Tensor, reference: torch.Tensor) -> torch.Tensor:
     """Broadcast a lower-rank loss tensor so WeightedLossWrapper can reduce spatial dims."""
@@ -390,6 +566,165 @@ class FocalTverskyLoss(torch.nn.Module):
         tv_loss = _expand_to_reference_dims(tv_loss, y_pred)
         tv_loss = torch.clamp(tv_loss, min=0.0) + self._epsilon
         return torch.pow(tv_loss, self._gamma)
+
+
+class _AsymmetricBinaryLoss(torch.nn.Module, ABC):
+    """Shared reduction and empty-target handling for sigmoid binary losses."""
+
+    def __init__(self,
+                 base_weight: float = 1.0,
+                 focal_weight: float = 1.0,
+                 focal_gamma: float = 2.0,
+                 empty_target_fp_penalty_weight: float = 0.0,
+                 reduction: Literal['mean', 'sum', 'none'] = 'mean',
+                 eps: float = 1e-6):
+        super().__init__()
+
+        if base_weight < 0:
+            raise ValueError(f'base_weight must be non-negative, got {base_weight}')
+        if focal_weight < 0:
+            raise ValueError(f'focal_weight must be non-negative, got {focal_weight}')
+        if focal_gamma < 0:
+            raise ValueError(f'focal_gamma must be non-negative, got {focal_gamma}')
+        if empty_target_fp_penalty_weight < 0:
+            raise ValueError(
+                f'empty_target_fp_penalty_weight must be non-negative, got {empty_target_fp_penalty_weight}')
+        if reduction not in {'mean', 'sum', 'none'}:
+            raise ValueError(f'reduction must be "mean", "sum", or "none", got {reduction}')
+        if eps <= 0:
+            raise ValueError(f'eps must be positive, got {eps}')
+
+        self._base_weight = float(base_weight)
+        self._focal_weight = float(focal_weight)
+        self._focal_gamma = float(focal_gamma)
+        self._empty_target_fp_penalty_weight = float(empty_target_fp_penalty_weight)
+        self._reduction = reduction
+        self._eps = float(eps)
+
+    @abstractmethod
+    def _metric_loss(self, tp: torch.Tensor, fp: torch.Tensor, fn: torch.Tensor, tn: torch.Tensor) -> torch.Tensor:
+        raise NotImplementedError
+
+    def _empty_target_loss(self, fp: torch.Tensor, tn: torch.Tensor) -> torch.Tensor:
+        if self._empty_target_fp_penalty_weight == 0:
+            return torch.zeros_like(fp)
+        foreground_fraction = fp / (fp + tn + self._eps)
+        return self._empty_target_fp_penalty_weight * foreground_fraction
+
+    def forward(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        target = _coerce_binary_target_shape(logits, target)
+        dims = _spatial_dims(logits)
+        tp, fp, fn, tn = compute_soft_confusion(logits, target, dims=dims, eps=self._eps)
+
+        target_sum = _sum_over_dims(target, dims)
+        base_loss = self._metric_loss(tp, fp, fn, tn)
+        empty_loss = self._empty_target_loss(fp, tn)
+        base_loss = torch.where(target_sum > 0, base_loss, empty_loss)
+        base_loss = base_loss.clamp_min(0.0)
+
+        loss = self._base_weight * base_loss
+        if self._focal_weight > 0:
+            loss = loss + self._focal_weight * torch.pow(base_loss, self._focal_gamma)
+
+        if self._reduction == 'none':
+            return loss
+        if self._reduction == 'sum':
+            return loss.sum()
+        return loss.mean()
+
+
+class FbetaPlusFocalLoss(_AsymmetricBinaryLoss):
+    """Sigmoid F-beta loss plus a focal term for sparse binary targets."""
+
+    def __init__(self,
+                 beta: float = 1.0,
+                 base_weight: float = 1.0,
+                 focal_weight: float = 1.0,
+                 focal_gamma: float = 2.0,
+                 empty_target_fp_penalty_weight: float = 0.0,
+                 reduction: Literal['mean', 'sum', 'none'] = 'mean',
+                 eps: float = 1e-6):
+        if beta <= 0:
+            raise ValueError(f'beta must be positive, got {beta}')
+        self._beta = float(beta)
+        super().__init__(base_weight=base_weight,
+                         focal_weight=focal_weight,
+                         focal_gamma=focal_gamma,
+                         empty_target_fp_penalty_weight=empty_target_fp_penalty_weight,
+                         reduction=reduction,
+                         eps=eps)
+
+    def _metric_loss(self, tp: torch.Tensor, fp: torch.Tensor, fn: torch.Tensor, tn: torch.Tensor) -> torch.Tensor:
+        beta_sq = self._beta * self._beta
+        score = (1.0 + beta_sq) * tp / ((1.0 + beta_sq) * tp + beta_sq * fn + fp + self._eps)
+        return 1.0 - score
+
+
+class TverskyPlusFocalLoss(_AsymmetricBinaryLoss):
+    """Sigmoid Tversky loss plus a focal term for FP/FN asymmetric training."""
+
+    def __init__(self,
+                 fp_weight: float = 0.5,
+                 fn_weight: float = 0.5,
+                 base_weight: float = 1.0,
+                 focal_weight: float = 1.0,
+                 focal_gamma: float = 2.0,
+                 empty_target_fp_penalty_weight: float = 0.0,
+                 reduction: Literal['mean', 'sum', 'none'] = 'mean',
+                 eps: float = 1e-6):
+        if fp_weight < 0:
+            raise ValueError(f'fp_weight must be non-negative, got {fp_weight}')
+        if fn_weight < 0:
+            raise ValueError(f'fn_weight must be non-negative, got {fn_weight}')
+        if fp_weight == 0 and fn_weight == 0:
+            raise ValueError('At least one of fp_weight or fn_weight must be positive.')
+        self._fp_weight = float(fp_weight)
+        self._fn_weight = float(fn_weight)
+        super().__init__(base_weight=base_weight,
+                         focal_weight=focal_weight,
+                         focal_gamma=focal_gamma,
+                         empty_target_fp_penalty_weight=empty_target_fp_penalty_weight,
+                         reduction=reduction,
+                         eps=eps)
+
+    def _metric_loss(self, tp: torch.Tensor, fp: torch.Tensor, fn: torch.Tensor, tn: torch.Tensor) -> torch.Tensor:
+        # Scale eps by 0.5 so fp_weight=fn_weight=0.5 is exactly the soft Dice loss.
+        score = tp / (tp + self._fp_weight * fp + self._fn_weight * fn + 0.5 * self._eps)
+        return 1.0 - score
+
+
+class SensitivitySpecificityPlusFocalLoss(_AsymmetricBinaryLoss):
+    """Weighted sensitivity/specificity loss plus a focal term."""
+
+    def __init__(self,
+                 fp_weight: float = 0.5,
+                 fn_weight: float = 0.5,
+                 base_weight: float = 1.0,
+                 focal_weight: float = 1.0,
+                 focal_gamma: float = 2.0,
+                 empty_target_fp_penalty_weight: float = 0.0,
+                 reduction: Literal['mean', 'sum', 'none'] = 'mean',
+                 eps: float = 1e-6):
+        if fp_weight < 0:
+            raise ValueError(f'fp_weight must be non-negative, got {fp_weight}')
+        if fn_weight < 0:
+            raise ValueError(f'fn_weight must be non-negative, got {fn_weight}')
+        if fp_weight == 0 and fn_weight == 0:
+            raise ValueError('At least one of fp_weight or fn_weight must be positive.')
+        self._fp_weight = float(fp_weight)
+        self._fn_weight = float(fn_weight)
+        super().__init__(base_weight=base_weight,
+                         focal_weight=focal_weight,
+                         focal_gamma=focal_gamma,
+                         empty_target_fp_penalty_weight=empty_target_fp_penalty_weight,
+                         reduction=reduction,
+                         eps=eps)
+
+    def _metric_loss(self, tp: torch.Tensor, fp: torch.Tensor, fn: torch.Tensor, tn: torch.Tensor) -> torch.Tensor:
+        sensitivity_loss = fn / (tp + fn + self._eps)
+        specificity_loss = fp / (tn + fp + self._eps)
+        weight_sum = self._fp_weight + self._fn_weight
+        return (self._fn_weight * sensitivity_loss + self._fp_weight * specificity_loss) / weight_sum
 
 
 class MaskedDiceLoss(BatchAwareLoss):
@@ -519,8 +854,10 @@ class EdgeWeightedFNLoss(BatchAwareLoss):
         if epsilon <= 0:
             raise ValueError(f'epsilon must be positive, got {epsilon}')
 
-        self._target_channels = target_channels if target_channels is not None else [
-            1]
+        self.target_channels = tuple(target_channels if target_channels is not None else [1])
+        self._target_channels = list(self.target_channels)
+        self.distance_map_key = 'pleura-edge-distance-map'
+        self._distance_map_key = self.distance_map_key
         self._sigma = float(sigma)
         self._edge_weight = float(edge_weight)
         self._focal_gamma = float(focal_gamma)

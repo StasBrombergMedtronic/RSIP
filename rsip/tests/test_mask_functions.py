@@ -1,7 +1,3 @@
-import builtins
-import importlib
-import sys
-
 import torch
 import pytest
 import numpy as np
@@ -23,27 +19,6 @@ def test_keep_small_structures_requires_positive_radius():
 def test_keep_all_but_large_structures_requires_positive_radius():
     with pytest.raises(ValueError, match="radius must be positive"):
         keep_all_but_large_structures(torch.ones(3, 3, 3), radius=0)
-
-
-def test_mask_functions_importerror_branch_sets_cupy_symbols_to_none(monkeypatch):
-    original_import = builtins.__import__
-
-    def fake_import(name, globals=None, locals=None, fromlist=(), level=0):
-        if name == "cupy" or name.startswith("cupyx"):
-            raise ImportError("forced for test")
-        return original_import(name, globals, locals, fromlist, level)
-
-    monkeypatch.setattr(builtins, "__import__", fake_import)
-    sys.modules.pop("rsip.src.data.mask_functions", None)
-    reloaded = importlib.import_module("rsip.src.data.mask_functions")
-
-    assert reloaded.HAS_CUPY is False
-    assert reloaded.cp is None
-    assert reloaded.cndi is None
-
-    monkeypatch.setattr(builtins, "__import__", original_import)
-    sys.modules["rsip.src.data.mask_functions"] = mask_functions
-    importlib.reload(mask_functions)
 
 
 def test_create_spherical_structuring_element_np_returns_expected_ball():

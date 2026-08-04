@@ -1,6 +1,6 @@
 from rsip.src.modules import ReadVolumes, WriteResults, SegmentationPipeline, PipelineSample, Module
 
-from typing import Annotated, Optional, List, Union, Tuple
+from typing import Annotated, Optional, List, Sequence, Union, Tuple
 from tempfile import TemporaryDirectory
 import os
 from warnings import warn
@@ -12,13 +12,28 @@ from loop import loop_over
 from rsip.src.typings import FileCache
 from rsip.src.utils.loggers import set_logger
 from rsip.src.utils.data_manager import DataManager
-from rsip.src.data import IMG, RAW_IMG_PATTERN, PRED_SEG_INDICES, PRED_SEG_PROBS
+from rsip.src.data import (
+    IMG,
+    RAW_IMG_PATTERN,
+    PRED_SEG_INDICES,
+    PRED_SEG_PROBS,
+    PRED_PLEURA_SIGNED_EDT_DISTANCE_MAP,
+    PRED_AIRWAY_SIGNED_EDT_DISTANCE_MAP,
+    PRED_VESSEL_SIGNED_EDT_DISTANCE_MAP,
+)
 from rsip.src.config import Config
 from rsip.scripts.models.download_model import download_model
 from rsip.src.utils.multi_model_utils import parse_experiment_name_csv
 
 
 app = typer.Typer(no_args_is_help=True)
+
+
+def _add_suffix_to_filename_pattern(pattern: str, suffix: str) -> str:
+    if pattern.endswith('.nii.gz'):
+        return pattern[:-7] + suffix + '.nii.gz'
+    root, ext = os.path.splitext(pattern)
+    return root + suffix + ext
 
 
 def predict_many_by_experiment_name(gpu: int,
@@ -32,7 +47,8 @@ def predict_many_by_experiment_name(gpu: int,
                                     split_lesions_to_ccs: bool = False,
                                     perform_postprocessing: bool = True,
                                     save_probs: bool = False,
-                                    background_down_weight_factor: Optional[float] = None) -> None:
+                                    save_edt: bool = False,
+                                    segmentation_weights: Optional[Sequence[float]] = None) -> None:
     """"This function performs vessel segmentation on all CT image files matching the given image file pattern using the given experiment name(s).
 
     Args:
@@ -43,7 +59,9 @@ def predict_many_by_experiment_name(gpu: int,
         dst_directory: Directory inside which output files will be saved.
         dst_file_pattern: File pattern to use when forming the output file names.
         save_probs: If True, save probability maps alongside predicted labels.
-        background_down_weight_factor: Optional scalar that overrides ``cfg.infer.background_down_weight_factor``.
+        segmentation_weights: Optional per-channel segmentation probability
+            multipliers, including background. For old scalar background factor
+            `x`, use `[1 / x, 1.0, ...]` with one value per segmentation channel.
     """
     with TemporaryDirectory() as temp_dir:
         main_dir = os.path.join(temp_dir, 'main')
@@ -67,7 +85,8 @@ def predict_many_by_experiment_name(gpu: int,
                                    split_lesions_to_ccs=split_lesions_to_ccs,
                                    perform_postprocessing=perform_postprocessing,
                                    save_probs=save_probs,
-                                   background_down_weight_factor=background_down_weight_factor)
+                                   save_edt=save_edt,
+                                   segmentation_weights=segmentation_weights)
 
 
 def predict_many_by_model_path(gpu: int,
@@ -75,14 +94,16 @@ def predict_many_by_model_path(gpu: int,
                                main_config_path: Optional[Union[StrPath, Config]],
                                src_directory: StrPath, src_file_pattern: str,
                                dst_directory: StrPath, dst_file_pattern: str,
-                               additional_models: Optional[List[Tuple[StrPath, StrPath, str]]] = None,
+                               additional_models: Optional[List[Tuple[StrPath,
+                                                                      StrPath, str]]] = None,
                                cache: Optional[FileCache] = None,
                                purge_cache: bool = False,
                                compute_centerlines: bool = True,
                                split_lesions_to_ccs: bool = False,
                                perform_postprocessing: bool = True,
                                save_probs: bool = False,
-                               background_down_weight_factor: Optional[float] = None) -> None:
+                               save_edt: bool = False,
+                               segmentation_weights: Optional[Sequence[float]] = None) -> None:
     """This function performs vessel segmentation on all CT image files matching the given image file pattern using the given model path(s).
 
     Args:
@@ -96,7 +117,9 @@ def predict_many_by_model_path(gpu: int,
         cache: Optional cache object (conforming to the FileCache protocol) using which previosly computed segmentation files will be downloaded to save time (and newly created segmentation files will be uploaded to, to be used in the future).
         purge_cache: If True, will not download from cache (even on cache hit), but will upload to cache.
         save_probs: If True, save probability maps alongside predicted labels.
-        background_down_weight_factor: Optional scalar that overrides ``cfg.infer.background_down_weight_factor``.
+        segmentation_weights: Optional per-channel segmentation probability
+            multipliers, including background. For old scalar background factor
+            `x`, use `[1 / x, 1.0, ...]` with one value per segmentation channel.
     """
     # Load data
     data_manager = DataManager().add_src(src_directory, src_file_pattern)
@@ -112,13 +135,22 @@ def predict_many_by_model_path(gpu: int,
 
     # Allow CLI overrides to patch nested inference fields without mutating source JSON
     main_config_overrides = {}
-    if background_down_weight_factor is not None:
-        main_config_overrides['infer.background_down_weight_factor'] = background_down_weight_factor
+    if segmentation_weights is not None:
+        main_config_overrides['infer.segmentation_weights'] = segmentation_weights
 
-    volume_templates = {PRED_SEG_INDICES: os.path.join(dst_directory, dst_file_pattern)}
+    volume_templates = {PRED_SEG_INDICES: os.path.join(
+        dst_directory, dst_file_pattern)}
     if save_probs:
-        volume_templates[PRED_SEG_PROBS] = os.path.join(dst_directory, dst_file_pattern.replace(".nii.gz", "_probmat.nii.gz"))
-    
+        volume_templates[PRED_SEG_PROBS] = os.path.join(
+            dst_directory, _add_suffix_to_filename_pattern(dst_file_pattern, "_probmat"))
+    if save_edt:
+        volume_templates[PRED_PLEURA_SIGNED_EDT_DISTANCE_MAP] = os.path.join(
+            dst_directory, _add_suffix_to_filename_pattern(dst_file_pattern, "_pleura_signed_edt"))
+        volume_templates[PRED_VESSEL_SIGNED_EDT_DISTANCE_MAP] = os.path.join(
+            dst_directory, _add_suffix_to_filename_pattern(dst_file_pattern, "_vessel_signed_edt"))
+        volume_templates[PRED_AIRWAY_SIGNED_EDT_DISTANCE_MAP] = os.path.join(
+            dst_directory, _add_suffix_to_filename_pattern(dst_file_pattern, "_airway_signed_edt"))
+
     segmentation_pipeline = SegmentationPipeline(gpu, cache, purge_cache,
                                                  compute_centerlines=compute_centerlines,
                                                  split_lesions_to_ccs=split_lesions_to_ccs,
@@ -140,7 +172,9 @@ def predict_many_by_model_path(gpu: int,
 
     for attributes, [img_filename] in records:
         sample = PipelineSample(
-            volumes={IMG: img_filename}, attributes=attributes)
+            volumes={IMG: img_filename},
+            attributes={**attributes, '_source_image_filename': img_filename},
+        )
 
         for module in pipeline:
             module(sample)
@@ -179,9 +213,13 @@ def many_using_experiment_name(gpu: Annotated[int, Option(prompt=True, min=0)],
                                    prompt=True)] = True,
                                save_probs: Annotated[bool, Option(
                                    prompt=True)] = False,
-                               additional_experiments: Annotated[str, Option(help='Comma-separated experiment names. Existing labels are overwritten and new labels are appended.')] = '',
-                               background_down_weight_factor: Annotated[Optional[float], Option(help='Override inference background down-weight factor.')] = None) -> None:
-    additional_experiment_names = parse_experiment_name_csv(additional_experiments)
+                               save_edt: Annotated[bool, Option(
+                                   prompt=True)] = False,
+                               additional_experiments: Annotated[str, Option(
+                                   help='Comma-separated experiment names. Existing labels are overwritten and new labels are appended.')] = '',
+                               segmentation_weights: Annotated[Optional[List[float]], Option(help='Per-channel segmentation weights, including background. Repeat the option once per channel, e.g. --segmentation-weights 0.2 --segmentation-weights 1 --segmentation-weights 1.')] = None) -> None:
+    additional_experiment_names = parse_experiment_name_csv(
+        additional_experiments)
     return predict_many_by_experiment_name(gpu,
                                            main_experiment_name or None,
                                            src_directory, src_file_pattern,
@@ -191,7 +229,8 @@ def many_using_experiment_name(gpu: Annotated[int, Option(prompt=True, min=0)],
                                            split_lesions_to_ccs=split_lesions_to_ccs,
                                            perform_postprocessing=perform_postprocessing,
                                            save_probs=save_probs,
-                                           background_down_weight_factor=background_down_weight_factor)
+                                           save_edt=save_edt,
+                                           segmentation_weights=segmentation_weights)
 
 
 @app.command()
@@ -200,11 +239,13 @@ def one_using_experiment_name(gpu: Annotated[int, Option(prompt=True, min=0)] = 
                                   prompt=True)] = 'w_bg',
                               src_filename: Annotated[str, Option(
                                   prompt=True)] = '/workspace/debug/debug_full_scan/CT.nii.gz',
-                              dst_filename: Annotated[str, Option(prompt=True)] = '/workspace/debug/debug_full_scan/pred.nii.gz') -> None:
+                              dst_filename: Annotated[str, Option(
+                                  prompt=True)] = '/workspace/debug/debug_full_scan/pred.nii.gz',
+                              save_edt: Annotated[bool, Option(prompt=True)] = False) -> None:
     set_logger()
     src_directory, src_file_pattern = os.path.split(src_filename)
     dst_directory, dst_file_pattern = os.path.split(dst_filename)
-    return predict_many_by_experiment_name(gpu, main_experiment_name or None, src_directory, src_file_pattern, dst_directory, dst_file_pattern)
+    return predict_many_by_experiment_name(gpu, main_experiment_name or None, src_directory, src_file_pattern, dst_directory, dst_file_pattern, save_edt=save_edt)
 
 
 @app.command()
@@ -219,10 +260,15 @@ def many_using_model_path(gpu: Annotated[str, Option(prompt=True, min=0)],
                               prompt=True)] = RAW_IMG_PATTERN,
                           dst_directory: Annotated[str, Option(
                               prompt=True)] = '/workspace/preds',
-                          dst_file_pattern: Annotated[str, Option(prompt=True)] = '{case_id}.nii.gz',
-                          additional_experiments: Annotated[str, Option(help='Comma-separated experiment names for additional models. Existing labels are overwritten and new labels are appended.')] = '',
-                          save_probs: Annotated[bool, Option(prompt=True)] = False):
-    additional_experiment_names = parse_experiment_name_csv(additional_experiments)
+                          dst_file_pattern: Annotated[str, Option(
+                              prompt=True)] = '{case_id}.nii.gz',
+                          additional_experiments: Annotated[str, Option(
+                              help='Comma-separated experiment names for additional models. Existing labels are overwritten and new labels are appended.')] = '',
+                          save_probs: Annotated[bool,
+                                                Option(prompt=True)] = False,
+                          save_edt: Annotated[bool, Option(prompt=True)] = False):
+    additional_experiment_names = parse_experiment_name_csv(
+        additional_experiments)
 
     with TemporaryDirectory() as temp_dir:
         additional_models = _download_additional_models_by_experiment_name(
@@ -237,7 +283,8 @@ def many_using_model_path(gpu: Annotated[str, Option(prompt=True, min=0)],
                                           dst_directory,
                                           dst_file_pattern,
                                           additional_models=additional_models,
-                                          save_probs=save_probs)
+                                          save_probs=save_probs,
+                                          save_edt=save_edt)
 
 
 @app.command()
@@ -248,12 +295,15 @@ def one_using_model_path(gpu: Annotated[int, Option(prompt=True, min=0)] = 0,
                              prompt=True)] = 'C:/Users/Arie/Desktop/mdt_lungs/mdt_lungs_src/models/w_fullscan_dc.json',
                          src_filename: Annotated[str, Option(
                              prompt=True)] = 'C:/git/gfxEngine/medGfxEngine/volumes/shared/4/ctvolume',
-                         dst_filename: Annotated[str, Option(prompt=True)] = 'C:/git/gfxEngine/medGfxEngine/volumes/shared/4/out.npy',
-                         save_probs: Annotated[bool, Option(prompt=True)] = False) -> None:
+                         dst_filename: Annotated[str, Option(
+                             prompt=True)] = 'C:/git/gfxEngine/medGfxEngine/volumes/shared/4/out.npy',
+                         save_probs: Annotated[bool,
+                                               Option(prompt=True)] = False,
+                         save_edt: Annotated[bool, Option(prompt=True)] = False) -> None:
     set_logger()
     src_directory, src_file_pattern = os.path.split(src_filename)
     dst_directory, dst_file_pattern = os.path.split(dst_filename)
-    return predict_many_by_model_path(gpu, main_model_path or None, main_config_path or None, src_directory, src_file_pattern, dst_directory, dst_file_pattern, save_probs=save_probs)
+    return predict_many_by_model_path(gpu, main_model_path or None, main_config_path or None, src_directory, src_file_pattern, dst_directory, dst_file_pattern, save_probs=save_probs, save_edt=save_edt)
 
 
 if __name__ == '__main__':

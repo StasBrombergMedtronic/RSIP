@@ -1,4 +1,4 @@
-from typing import Optional, Tuple
+from typing import Optional, Sequence, Tuple, Union
 from functools import partial
 
 import torch
@@ -9,7 +9,10 @@ from rsip.src.typings import TensorDict
 from rsip.src.utils.loggers import log_duration
 from rsip.src.utils.pytorch import evaluating
 from rsip.src.utils.volumes.inference import infer_patchwise
-from rsip.src.data import AFFINE, IMG
+from rsip.src.data import AFFINE, IMG, CONTEXT_IMG
+
+SegmentationWeights = Optional[Sequence[float]]
+"""Optional per-channel segmentation probability multipliers."""
 
 
 @torch.no_grad()
@@ -19,42 +22,76 @@ def predict_on_preprocessed_sample(module: torch.nn.Module,
                                    device: str,
                                    patch_size: Tuple[int, int, int],
                                    min_blob_size_mmc: Optional[float],
-                                   background_down_weight_factor: float,
+                                   segmentation_weights: SegmentationWeights,
                                    binary_mode: bool = False,
-                                   num_segmentation_channels: Optional[int] = None) -> Tuple[torch.Tensor, torch.Tensor]:
+                                   num_segmentation_channels: Optional[int] = None,
+                                   return_auxiliary_outputs: bool = False,
+                                   context_patch_scale: Optional[Tuple[float,
+                                                                       float, float]] = None,
+                                   context_source: Optional[torch.Tensor] = None,
+                                   context_location_offset: Tuple[int, int, int] = (0, 0, 0)) -> Union[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+
+    if not binary_mode:
+        _validate_segmentation_weights(
+            segmentation_weights, num_segmentation_channels)
 
     infer_keys = [IMG]
 
     with log_duration('Predicting'), evaluating(module):
         sample_for_infer = {key: sample_for_preprocess[key].unsqueeze(
             0).to(device) for key in infer_keys}
+        context_source_for_infer = None
+        if context_patch_scale is not None:
+            context_source_for_infer = sample_for_preprocess[
+                IMG] if context_source is None else context_source
+            if context_source_for_infer.ndim == 4:
+                context_source_for_infer = context_source_for_infer.unsqueeze(
+                    0)
+            context_source_for_infer = context_source_for_infer.to(device)
+
         module = partial(forward_and_discard_deep_supervision_heads, module)
         pred_logits = infer_patchwise(
-            infer_keys, module, sample_for_infer, patch_size)
+            infer_keys,
+            module,
+            sample_for_infer,
+            patch_size,
+            context_patch_scale=context_patch_scale,
+            context_source=context_source_for_infer,
+            context_location_offset=context_location_offset,
+            context_key=CONTEXT_IMG,
+        )
         del sample_for_infer
         pred_logits = pred_logits.squeeze(0)
+        auxiliary_outputs = None
+        segmentation_logits = pred_logits
         if num_segmentation_channels is not None:
             if num_segmentation_channels <= 0 or num_segmentation_channels > pred_logits.shape[0]:
                 raise ValueError(
                     'num_segmentation_channels must be in [1, output_channels], '
                     f'got {num_segmentation_channels} for logits shape {tuple(pred_logits.shape)}')
-            pred_logits = pred_logits[:num_segmentation_channels]
+            segmentation_logits = pred_logits[:num_segmentation_channels]
+            if return_auxiliary_outputs:
+                auxiliary_outputs = pred_logits[num_segmentation_channels:]
+        elif return_auxiliary_outputs:
+            auxiliary_outputs = pred_logits[:0]
 
         if binary_mode:
-            pred_probs = torch.sigmoid(pred_logits)
+            pred_probs = torch.sigmoid(segmentation_logits)
         else:
-            pred_probs = torch.nn.functional.softmax(pred_logits, dim=0)
+            pred_probs = torch.nn.functional.softmax(
+                segmentation_logits, dim=0)
             empty = pred_probs.eq(0.0).all(dim=0)
             pred_probs[0, empty] = 1.0
         del pred_logits
+        del segmentation_logits
 
     with log_duration('Calculating prediction indices'):
         if binary_mode:
             prob_thresh = 0.5
             pred_indices = (pred_probs > prob_thresh).to(torch.uint8)
         else:
-            weights = torch.ones(pred_probs.size(0), 1, 1, 1).to(pred_probs)
-            weights[0, ...] = 1.0 / background_down_weight_factor
+            weights = _channel_prediction_weights(
+                pred_probs, segmentation_weights)
             down_weighted_pred_probs = pred_probs * weights
             pred_indices = torch.argmax(
                 down_weighted_pred_probs, dim=0, keepdim=True).to(torch.uint8)
@@ -65,7 +102,48 @@ def predict_on_preprocessed_sample(module: torch.nn.Module,
             pred_indices = remove_small_objects(
                 pred_indices, min_blob_size_mmc, by_measure=True, pixdim=spacing)
 
+    if return_auxiliary_outputs:
+        if auxiliary_outputs is None:
+            auxiliary_outputs = pred_probs.new_empty(
+                (0,) + tuple(pred_probs.shape[1:]))
+        return pred_indices.to('cpu'), pred_probs.to('cpu'), auxiliary_outputs.to('cpu')
+
     return pred_indices.to('cpu'), pred_probs.to('cpu')
+
+
+def _validate_segmentation_weights(segmentation_weights: SegmentationWeights,
+                                   num_segmentation_channels: Optional[int]) -> None:
+    """Validate segmentation_weights eagerly, before running (costly) inference."""
+    if segmentation_weights is None:
+        return
+
+    if isinstance(segmentation_weights, (int, float)):
+        raise TypeError(
+            'segmentation_weights must be a vector with one value per '
+            'segmentation channel. Scalar background_down_weight_factor values '
+            'are no longer supported. Convert old scalar x to [1 / x, 1.0, ...].'
+        )
+
+    num_weights = len(segmentation_weights)
+    if num_segmentation_channels is not None and num_weights != num_segmentation_channels:
+        raise ValueError(
+            'segmentation_weights vector length must match prediction channels, '
+            f'got {num_weights} weights for {num_segmentation_channels} channels')
+
+
+def _channel_prediction_weights(pred_probs: torch.Tensor,
+                                segmentation_weights: SegmentationWeights) -> torch.Tensor:
+    if segmentation_weights is None:
+        return torch.ones(pred_probs.size(0), 1, 1, 1).to(pred_probs)
+
+    weights = torch.as_tensor(
+        segmentation_weights, dtype=pred_probs.dtype, device=pred_probs.device)
+    if weights.numel() != pred_probs.size(0):
+        raise ValueError(
+            'segmentation_weights vector length must match prediction channels, '
+            f'got {weights.numel()} weights for {pred_probs.size(0)} channels')
+
+    return weights.reshape(-1, 1, 1, 1)
 
 
 def forward_and_discard_deep_supervision_heads(module: torch.nn.Module, x: TensorDict) -> torch.Tensor:

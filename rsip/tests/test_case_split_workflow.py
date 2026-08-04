@@ -5,8 +5,8 @@ import pytest
 from rsip.scripts.models import prepare
 from rsip.scripts.models.prepare import _filter_records_by_included_datasets, _split_trainable_records
 from rsip.scripts.models.train import _validate_metrics_case_ids
-from rsip.src.data import AUG, CASE_ID, CENTER, FINE_STRUCTURE_MASK, IMG, PLEURA_EDGE_DISTANCE_MAP, SAMPLE_LABEL_WEIGHTS, SERIES, TRUE_SEG_INDICES
-from rsip.src.data.patterns import TRAIN_FINE_MASK_PATTERN, TRAIN_IMG_PATTERN, TRAIN_PLEURA_EDGE_DISTANCE_MAP_PATTERN, TRAIN_TRUE_SEG_PATTERN
+from rsip.src.data import AUG, CASE_ID, CENTER, CONTEXT_IMG, FINE_STRUCTURE_MASK, IMG, PLEURA_EDGE_DISTANCE_MAP, SAMPLE_LABEL_WEIGHTS, SERIES, TRUE_SEG_INDICES
+from rsip.src.data.patterns import TRAIN_CONTEXT_IMG_PATTERN, TRAIN_FINE_MASK_PATTERN, TRAIN_IMG_PATTERN, TRAIN_PLEURA_EDGE_DISTANCE_MAP_PATTERN, TRAIN_TRUE_SEG_PATTERN
 from rsip.src.data.module import SegmentationDataModule
 
 
@@ -61,6 +61,7 @@ def test_segmentation_datamodule_maps_optional_patch_artifacts(monkeypatch, tmp_
     src_patterns = (
         TRAIN_IMG_PATTERN,
         TRAIN_TRUE_SEG_PATTERN,
+        TRAIN_CONTEXT_IMG_PATTERN,
         TRAIN_FINE_MASK_PATTERN,
         TRAIN_PLEURA_EDGE_DISTANCE_MAP_PATTERN,
     )
@@ -71,7 +72,7 @@ def test_segmentation_datamodule_maps_optional_patch_artifacts(monkeypatch, tmp_
         lambda: [
             (
                 {SERIES: 'train', CASE_ID: 'case_001', AUG: 'no-aug', CENTER: '0_0_0'},
-                ['img.nii.gz', 'true.nii.gz', 'fine.nii.gz', 'edge.nii.gz'],
+                ['img.nii.gz', 'true.nii.gz', 'context.nii.gz', 'fine.nii.gz', 'edge.nii.gz'],
             )
         ],
     )
@@ -82,6 +83,7 @@ def test_segmentation_datamodule_maps_optional_patch_artifacts(monkeypatch, tmp_
         {
             IMG: 'img.nii.gz',
             TRUE_SEG_INDICES: 'true.nii.gz',
+            CONTEXT_IMG: 'context.nii.gz',
             FINE_STRUCTURE_MASK: 'fine.nii.gz',
             PLEURA_EDGE_DISTANCE_MAP: 'edge.nii.gz',
             SAMPLE_LABEL_WEIGHTS: 'case_001',

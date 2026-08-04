@@ -77,6 +77,3 @@ def test_prediction():
         lung_tissue_dice = compute_dice(gt_sample.volumes['lung_tissue'][:,torch.newaxis], sample.volumes[PRED_SEG_INDICES][:,torch.newaxis], num_classes=2)
         # print(f'Case {attributes["case_id"]} - Lung Tissue Dice: {lung_tissue_dice:.4f}')
         assert lung_tissue_dice>0.8
-
-if __name__ == '__main__':
-    test_prediction()

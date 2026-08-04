@@ -1,29 +1,44 @@
 {
     "data": {
-    "segmentation_fnames": [
-        "lesions_seg.nii.gz"
-    ],
-    "include_datasets_for_training": [],
-    "fine_structure_masks": null,
-    "pleura_edge_distance_map": false,
-    "lesions_rule": null,
-    "orientation": "RAS",
-    "patch_size": [
-        160,
-        160,
-        160
-    ],
-    "spacing": null,
-    "num_patches_per_label": {
-        "lesions_seg.nii.gz": 8
+        "segmentation_fnames": [
+            "lesions_seg.nii.gz"
+        ],
+        "target_segmentation_fnames": null,
+        "include_datasets_for_training": [],
+        "fine_structure_masks": null,
+        "edt_maps": {
+            "pleura_edge_distance_map": false,
+            "pleura_signed_edt_distance_map": false,
+            "pleura_signed_edt_lower_cap": -20.0,
+            "airway_signed_edt_distance_map": false,
+            "airway_signed_edt_lower_cap": -20.0,
+            "vessel_signed_edt_distance_map": false,
+            "vessel_signed_edt_lower_cap": -20.0
+        },
+        "sampling_center_source": "segmentation",
+        "lesions_rule": null,
+        "orientation": "RAS",
+        "patch_size": [
+            160,
+            160,
+            160
+        ],
+        "spacing": null,
+        "num_patches_per_label": {
+            "lesions_seg.nii.gz": 8
+        },
+        "num_bg_patches": 1,
+        "num_offline_augs": 0,
+        "min_voxel_count": 10,
+        "sample_weights_fname": "class-weights.json",
+        "sample_weight_source": null,
+        "sample_min_weight": 1.0,
+        "context_patch_scale": [
+            2.0,
+            2.0,
+            2.0
+        ]
     },
-    "num_bg_patches": 1,
-    "num_offline_augs": 0,
-    "min_voxel_count": 10,
-    "sample_weights_fname": "class-weights.json",
-    "sample_weight_source": null,
-    "sample_min_weight": 1.0
-},
     "net": {
         "net_type": "DynUNet",
         "net_kwargs": {
@@ -37,7 +52,21 @@
             ],
             "res_block": true
         },
-        "additional_input_channels": []
+        "additional_input_channels": [
+            [
+                "rsip.src.models.additional_input_channels",
+                "build_frangi_channel",
+                {
+                    "frangi_sigmas": [
+                        1.0,
+                        2.0
+                    ],
+                    "frangi_invert_output": false,
+                    "frangi_black_vesselness": false
+                }
+            ]
+        ],
+        "auxiliary_output_channels": 0
     },
     "train": {
         "max_num_train_cases": null,
@@ -49,7 +78,7 @@
         "use_offline_augs": false,
         "ignore_empty_channels": false,
         "precision": null,
-        "deep_supervision_weight_mode": null,
+        "deep_supervision_weight_mode": "exp",
         "pretrained_experiment_name": null,
         "augmentations": [
             [
@@ -74,7 +103,9 @@
                 [
                     "rsip.src.data.augmentations",
                     "rand_gaussian_noise",
-                    {"std": 0.01}
+                    {
+                        "std": 0.01
+                    }
                 ]
             ],
             [
@@ -139,11 +170,17 @@
             ]
         ],
         "smooth_gt_masks": false,
-        "binary_mode": false
+        "binary_mode": false,
+        "stage_name": null,
+        "stage_loss_multipliers": null
     },
     "infer": {
         "min_blob_size_mmc": null,
-        "background_down_weight_factor": 5.0,
+        "minimum_inference_spacing": 0.8,
+        "segmentation_weights": [
+            0.2,
+            1.0
+        ],
         "perform_postprocessing_clearml_metrics": true
     }
 }

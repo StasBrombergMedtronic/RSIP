@@ -22,6 +22,7 @@ class ModelOutputMerger:
         model_indices: torch.Tensor,
         model_probs: torch.Tensor,
         model_segmentation_fnames: List[str],
+        evaluated_region: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, List[str]]:
         if combined_indices is None or combined_probs is None:
             return model_indices.clone(), model_probs.clone(), list(model_segmentation_fnames)
@@ -30,7 +31,11 @@ class ModelOutputMerger:
         merged_probs = combined_probs.clone()
         merged_names = list(combined_segmentation_fnames)
 
-        updated_region = model_probs[1:].sum(dim=0).gt(0)
+        updated_region = model_probs[1:].sum(dim=0).gt(0) if evaluated_region is None else evaluated_region.bool()
+        if updated_region.ndim == model_indices.ndim:
+            if updated_region.shape[0] != 1:
+                raise ValueError('evaluated_region must have a singleton channel dimension.')
+            updated_region = updated_region.squeeze(0)
         if not updated_region.any():
             return merged_indices, merged_probs, merged_names
 
