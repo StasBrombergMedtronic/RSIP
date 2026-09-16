@@ -24,7 +24,11 @@ def locate_files(*patterns: str) -> List[Tuple[Dict[str, str], List[str]]]:
     results = []
 
     for primary_path in primary_paths:
-        match = re.fullmatch(re_pattern, primary_path)
+        # ``glob`` returns native backslash-separated paths on Windows, while
+        # user patterns are normalized to POSIX form before the regular
+        # expression is built. Normalize both sides before matching so an
+        # existing Windows file is not incorrectly discarded.
+        match = re.fullmatch(re_pattern, _as_posix(primary_path))
 
         if not match:
             continue

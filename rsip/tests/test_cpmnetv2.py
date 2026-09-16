@@ -8,10 +8,11 @@ import nrrd
 import numpy as np
 import pytest
 import torch
+from scipy import ndimage
 from monai.losses import DiceCELoss
 from pydantic import ValidationError
 
-from rsip.src.config import Config
+from rsip.src.config import AdditionalInputConfig, Config
 from rsip.src.data.cpmnetv2 import (
     _box_from_source_mask, box_from_mask, load_and_classify_instances, prepare_cpmnetv2_case,
 )
@@ -23,25 +24,30 @@ from rsip.src.data.instance_annotations import (
 from rsip.src.data.instance_sampling import RandomInstanceCropSampler
 from rsip.src.data.prepared_cache import require_prepared_cache_kind, write_prepared_cache_manifest
 from rsip.src.data import AFFINE, normalize_spacing
-from rsip.src.data.keys import DETECTION_BOXES, IMG, TRUE_SEG_INDICES
+from rsip.src.data.keys import CONTEXT_IMG, DETECTION_BOXES, IMG, TRUE_SEG_INDICES, LOSS
 from rsip.src.models.cpmnetv2 import (
     CPMDetectionLoss,
     CPMNetV2Backbone,
     CPMNetV2Module,
+    DEEP_DETECTION_OUTPUTS,
+    DEEP_SEGMENTATION_LOGITS,
     SEGMENTATION_LOGITS,
     decode_detections,
     gate_semantic_segmentation,
     nms_3d,
     rasterize_boxes,
+    detection_boxes_mask,
 )
 from rsip.src.models.callbacks import SegmentationCallback
 from rsip.src.modules.multi_model_prediction_merge import ModelOutputMerger
 from rsip.src.modules.segmentation import SegmentationPipeline
+from rsip.src.utils.pytorch.losses import MaskedDiceLoss
 from rsip.src.modules.typings import DetectionRecord, PipelineSample
 from rsip.src.modules.io import WriteResults
 from rsip.src.modules.cpmnetv2_prediction import (
     CPMNetV2Predictor,
     _accumulate_semantic_logits,
+    _lung_roi_overlay,
     _tile_starts,
 )
 from rsip.src.data import PRED_SEG_INDICES
@@ -52,8 +58,6 @@ CONFIG_PATH = Path(__file__).parents[1] / 'config' / 'cpmnetv2.json'
 JOINT_CONFIG_PATH = (
     Path(__file__).parents[1] / 'config' / 'cpmnetv2_nodule_detection_segmentation.json'
 )
-
-
 def test_spacing_inverter_uses_nearest_mode_for_discrete_segmentations():
     labelmap = torch.zeros((1, 3, 5, 5))
     labelmap[0, 1, 2, 2] = 2
@@ -83,6 +87,11 @@ def test_cpm_config_is_compatible_and_ordered():
     assert 'cpmnetv2' not in all_keys(payload)
     assert Config(**cfg.model_dump()).model_dump() == cfg.model_dump()
 
+    payload['net']['net_kwargs'].pop('reduce_largest_feature_map_rate')
+    legacy_cfg = Config(**payload)
+    assert legacy_cfg.net.net_kwargs['reduce_largest_feature_map_rate'] == 1.0
+
+    payload = json.loads(CONFIG_PATH.read_text())
     payload['data']['instance_annotations']['classifier'][2]['classes'].pop()
     with pytest.raises(ValidationError, match='class count'):
         Config(**payload)
@@ -146,6 +155,19 @@ def test_tight_and_cube_boxes():
     assert tight.center_dhw == (1.5, 3.5, 6.0)
     assert tight.size_dhw == (2.0, 4.0, 5.0)
     assert cube.size_dhw == (5.0, 5.0, 5.0)
+
+
+def test_detection_boxes_mask_covers_only_valid_box_regions():
+    boxes = torch.tensor([[
+        [3.0, 4.0, 5.0, 2.0, 4.0, 2.0, 0.0],
+        [-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
+    ]])
+
+    mask = detection_boxes_mask(boxes, (8, 9, 10))
+
+    assert mask.shape == (1, 1, 8, 9, 10)
+    assert mask[:, :, 2:4, 2:6, 4:6].all()
+    assert mask.sum().item() == 2 * 4 * 2
 
 
 def test_lung_crop_updates_affine_without_masking_image_values():
@@ -232,6 +254,7 @@ def test_preparation_needs_only_declared_raw_sources(tmp_path):
     cfg = Config.from_path(CONFIG_PATH)
     destinations = {
         IMG: tmp_path / 'image.npy',
+        CONTEXT_IMG: tmp_path / 'context-image.npy',
         TRUE_SEG_INDICES: tmp_path / 'class-map.npy',
         DETECTION_BOXES: tmp_path / 'boxes.json',
     }
@@ -241,11 +264,46 @@ def test_preparation_needs_only_declared_raw_sources(tmp_path):
         instance_annotations=cfg.data.instance_annotations,
         preprocessor=cfg.data.preprocessor[1],
         segmentation_fnames=cfg.data.segmentation_fnames,
-        spacing=(1, 1, 1), orientation='RAS',
+        spacing=(1, 1, 1), orientation='RAS', context_patch_scale=(2, 2, 2),
     )
     assert np.load(destinations[IMG]).dtype == np.float32
+    assert np.load(destinations[CONTEXT_IMG]).shape == (8, 8, 8)
     assert np.load(destinations[TRUE_SEG_INDICES]).max() == 1
     assert json.loads(destinations[DETECTION_BOXES].read_text())['boxes'][0]['size_dhw'] == [3.0] * 3
+
+
+def test_segmentation_pipeline_reorients_gt_lung_fallback_and_verifies_target_grid(tmp_path):
+    target = np.zeros((2, 3, 4), dtype=np.uint8)
+    target[0, 1, 2] = 1
+    target[1, 2, 3] = 1
+    # Source voxel coordinates (i, j, k) map to target coordinates (k, j, i).
+    source = target.transpose(2, 1, 0)
+    source_affine = np.array([
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    nib.save(nib.Nifti1Image(source, source_affine), tmp_path / 'lung_tissue_seg.nii.gz')
+    (tmp_path / 'CT.nii.gz').touch()
+    cfg = SimpleNamespace(data=SimpleNamespace(
+        preprocessor=(None, SimpleNamespace(lung_mask_filename='lung_tissue_seg.nii.gz'))))
+    sample = PipelineSample(
+        volumes={IMG: torch.zeros((1, *target.shape))},
+        affine=torch.eye(4),
+        attributes={'_source_image_filename': str(tmp_path / 'CT.nii.gz')},
+    )
+
+    roi = SegmentationPipeline(
+        0, filter_with_lung_tissue_gt_fallback=True,
+    )._load_verified_gt_lung_filter(
+        sample, {IMG: sample.volumes[IMG], AFFINE: sample.affine}, cfg)
+
+    assert roi is not None
+    assert tuple(roi.shape) == (1, *target.shape)
+    expected = ndimage.binary_dilation(
+        target > 0, structure=np.ones((9, 9, 9), dtype=bool))
+    assert torch.equal(roi, torch.from_numpy(expected).unsqueeze(0))
 
 
 def test_single_layer_nrrd_fast_path_matches_independent_mask_fallback(tmp_path):
@@ -385,7 +443,7 @@ def test_optional_dense_head_preserves_detection_only_state_and_output_shape():
 
     assert SEGMENTATION_LOGITS not in detection_output
     assert joint_output[SEGMENTATION_LOGITS].shape == (1, 3, 16, 32, 32)
-    assert isinstance(joint.segmentation_head.output_up[0], torch.nn.ConvTranspose3d)
+    assert isinstance(joint.segmentation_head.up[0], torch.nn.ConvTranspose3d)
     assert not any(
         key.startswith('segmentation_head.')
         for key in detection_only.state_dict()
@@ -394,29 +452,90 @@ def test_optional_dense_head_preserves_detection_only_state_and_output_shape():
     reloaded_detection_only.load_state_dict(detection_only.state_dict(), strict=True)
 
 
-def test_checkpoint_without_output_up_uses_output_interpolation():
+def test_cpm_detection_downsample_rate_controls_output_resolution():
     kwargs = dict(
         num_classes=1, n_blocks=(1, 1, 1, 1), n_filters=(8, 16, 24, 32),
         stem_filters=8, norm_type='groupnorm', head_norm='groupnorm',
-        first_stride=(1, 2, 2),
     )
-    backbone = CPMNetV2Backbone(
-        **kwargs, segmentation_head={'channels': 8, 'num_blocks': 1})
-    checkpoint_state = {
-        key: value for key, value in backbone.state_dict().items()
-        if not key.startswith('segmentation_head.output_up.')
+    image = torch.randn(1, 1, 32, 32, 32)
+    low_resolution = CPMNetV2Backbone(**kwargs, downsample_rate=4)(image)
+    half_resolution = CPMNetV2Backbone(**kwargs, downsample_rate=2)(image)
+    full_resolution = CPMNetV2Backbone(**kwargs, downsample_rate=1)(image)
+    assert low_resolution['Cls'].shape[-3:] == (8, 8, 8)
+    assert half_resolution['Cls'].shape[-3:] == (16, 16, 16)
+    assert full_resolution['Cls'].shape[-3:] == image.shape[-3:]
+
+
+def test_cpm_rate_one_reduces_only_the_largest_detection_feature_map():
+    kwargs = dict(
+        num_classes=1, n_blocks=(1, 1, 1, 1), n_filters=(8, 16, 24, 32),
+        stem_filters=8, norm_type='groupnorm', head_norm='groupnorm',
+        downsample_rate=1,
+    )
+    reduced = CPMNetV2Backbone(
+        **kwargs, reduce_largest_feature_map_rate=0.5)
+    legacy_width = CPMNetV2Backbone(
+        **kwargs, reduce_largest_feature_map_rate=1.0)
+
+    assert reduced.detection_up0[0].out_channels == 4
+    assert reduced.head.cls[0][0].in_channels == 4
+    assert legacy_width.detection_up0[0].out_channels == 8
+    assert legacy_width.head.cls[0][0].in_channels == 8
+
+
+def test_reduced_rate_one_segmentation_head_starts_from_d0():
+    kwargs = dict(
+        num_classes=1, n_blocks=(1, 1, 1, 1), n_filters=(8, 16, 24, 32),
+        stem_filters=8, norm_type='groupnorm', head_norm='groupnorm',
+        downsample_rate=1, segmentation_head={'channels': 4, 'num_blocks': 1},
+    )
+    reduced = CPMNetV2Backbone(
+        **kwargs, reduce_largest_feature_map_rate=0.5)
+    legacy_width = CPMNetV2Backbone(
+        **kwargs, reduce_largest_feature_map_rate=1.0)
+
+    assert reduced._segmentation_from_d0 is True
+    assert reduced.segmentation_head.project[0].in_channels == 4
+    assert reduced(torch.randn(1, 1, 32, 32, 32))[SEGMENTATION_LOGITS].shape == (1, 2, 32, 32, 32)
+    assert legacy_width._segmentation_from_d0 is False
+    assert isinstance(legacy_width.segmentation_head.up[0], torch.nn.ConvTranspose3d)
+
+
+def test_cpm_rate_one_full_width_checkpoint_loads_from_config(tmp_path):
+    net_kwargs = {
+        'n_blocks': (1, 1, 1, 1), 'n_filters': (8, 16, 24, 32),
+        'stem_filters': 8, 'first_stride': (1, 2, 2), 'downsample_rate': 1,
+        'reduce_largest_feature_map_rate': 1.0,
     }
-    module = CPMNetV2Module.__new__(CPMNetV2Module)
-    torch.nn.Module.__init__(module)
-    module._net = backbone
+    module = CPMNetV2Module(
+        lr=1e-4, weight_decay=0, num_classes=1, patch_size=(16, 32, 32),
+        spacing=(1, 1, 1), net_kwargs=net_kwargs,
+        infer_kwargs={
+            'candidate_score_threshold': .1, 'candidate_top_k': 10,
+            'candidate_nms_iou_threshold': .1, 'candidate_keep_per_class': 5,
+            'final_score_threshold': .9, 'final_nms_iou_threshold': .1,
+            'final_top_k_per_class': 5,
+        },
+        losses=[(1.0, CPMDetectionLoss(
+            positive_anchor_topk=1,
+            component_weights={'classification': 1, 'shape': 1, 'offset': 1, 'iou': 1},
+        ))],
+    )
+    legacy_hparams = dict(module.hparams)
+    legacy_hparams['net_kwargs'] = dict(legacy_hparams['net_kwargs'])
+    legacy_hparams['net_kwargs'].pop('reduce_largest_feature_map_rate')
+    checkpoint_path = tmp_path / 'legacy-rate-one.ckpt'
+    torch.save({
+        'state_dict': module.state_dict(),
+        'hyper_parameters': legacy_hparams,
+        'pytorch-lightning_version': '2.0.0',
+    }, checkpoint_path)
 
-    module.on_load_checkpoint({'state_dict': {
-        f'_net.{key}': value for key, value in checkpoint_state.items()}})
+    reloaded = CPMNetV2Module.load_from_checkpoint(
+        checkpoint_path, map_location='cpu')
 
-    assert isinstance(backbone.segmentation_head.output_up, torch.nn.Identity)
-    backbone.load_state_dict(checkpoint_state, strict=True)
-    output = backbone(torch.randn(1, 1, 16, 32, 32))
-    assert output[SEGMENTATION_LOGITS].shape == (1, 2, 16, 32, 32)
+    assert reloaded._net.reduce_largest_feature_map_rate == 1.0
+    assert reloaded._net.detection_up0[0].out_channels == 8
 
 
 def test_semantic_gating_emits_masks_not_filled_boxes_and_reports_survival():
@@ -470,7 +589,21 @@ def test_splitcomb_semantic_merge_excludes_high_end_padding():
     assert merged[:, 1, 1, 1].eq(3).all()
 
 
-def test_joint_predictor_keeps_mask_rejected_boxes_in_json_records():
+def test_lung_roi_overlay_uses_model_input_geometry_and_marks_boundary():
+    image = np.zeros((5, 9, 11), dtype=np.float32)
+    roi = np.zeros_like(image, dtype=bool)
+    roi[3, 2:7, 3:9] = True
+
+    overlay = _lung_roi_overlay(image, roi)
+
+    # The largest ROI slice is used, and its boundary is red in the same
+    # post-crop model-input geometry as the supplied image.
+    assert overlay.shape == (9, 11, 3)
+    assert overlay.dtype == np.uint8
+    assert np.any(np.all(overlay == [255, 0, 0], axis=-1))
+
+
+def test_joint_predictor_keeps_mask_rejected_boxes_in_json_records(tmp_path):
     payload = json.loads(JOINT_CONFIG_PATH.read_text())
     payload['data']['orientation'] = 'RAS'
     payload['data']['spacing'] = [1.0, 1.0, 1.0]
@@ -504,19 +637,35 @@ def test_joint_predictor_keeps_mask_rejected_boxes_in_json_records():
         net_kwargs=cfg.net.net_kwargs,
         infer_kwargs=cfg.infer.detection.model_dump(),
         mask_refinement_kwargs=cfg.infer.mask_refinement.model_dump(),
+        # The prediction config intentionally leaves additional_input_channels
+        # empty. A previously trained model must still construct its saved MIP
+        # channel before inference.
+        additional_input_channels=(AdditionalInputConfig(
+            builder_module='rsip.src.models.additional_input_channels',
+            builder_name='build_ct_mip_channel',
+            builder_kwargs={'mip_dimensions': (2,), 'mip_kernel_size': 3},
+        ),),
     )
+    # Prediction commonly receives a checkpoint plus a config that has since
+    # had MIP disabled. The checkpoint hparams must retain MIP construction.
+    checkpoint_path = tmp_path / 'last-model.ckpt'
+    torch.save({
+        'state_dict': module.state_dict(),
+        'hyper_parameters': module.hparams,
+        'pytorch-lightning_version': '2.0.0',
+    }, checkpoint_path)
+    module = CPMNetV2Module.load_from_checkpoint(checkpoint_path, map_location='cpu')
+
     sample = PipelineSample(
         volumes={IMG: torch.zeros(1, 12, 20, 20)},
         affine=torch.eye(4),
     )
 
-    indices, probabilities, roi, records = CPMNetV2Predictor('cpu').predict(
+    indices, roi, records = CPMNetV2Predictor('cpu').predict(
         module, cfg, sample, model_name='joint-cpm', preceding_lung_mask=None)
 
     assert indices.shape == (1, 12, 20, 20)
-    assert probabilities.shape == (len(cfg.data.segmentation_fnames) + 1, 12, 20, 20)
-    assert probabilities[0].eq(1).all()
-    assert probabilities[1:].eq(0).all()
+    assert module._net.stem[0][0].in_channels == 2
     assert roi.all()
     assert not indices.any()
     assert records
@@ -557,6 +706,9 @@ def test_joint_module_loss_and_gradients_use_final_gated_segmentation():
             (1.0, detection_loss),
             ([1.0, 1.0, 1.0], DiceCELoss(
                 include_background=False, softmax=True)),
+            ([0.0, 1.0, 0.0], MaskedDiceLoss(
+                target_channels=[1], softmax=True,
+                mask_key='detection-box-mask')),
         ],
     )
     true_seg = torch.zeros(1, 1, 16, 32, 32, dtype=torch.long)
@@ -587,6 +739,93 @@ def test_joint_module_loss_and_gradients_use_final_gated_segmentation():
         parameter.grad is not None and parameter.grad.abs().sum() > 0
         for parameter in module._net.segmentation_head.parameters()
     )
+
+
+@pytest.mark.parametrize('use_mip', [False, True])
+def test_cpmnetv2_training_accepts_ct_with_and_without_mip_input(use_mip):
+    mip_inputs = ()
+    if use_mip:
+        mip_inputs = (AdditionalInputConfig(
+            builder_module='rsip.src.models.additional_input_channels',
+            builder_name='build_ct_mip_channel',
+            builder_kwargs={'mip_dimensions': (0, 2), 'mip_kernel_size': 3},
+        ),)
+    module = CPMNetV2Module(
+        lr=1e-4,
+        weight_decay=0,
+        num_classes=1,
+        patch_size=(16, 32, 32),
+        spacing=(1, 1, 1),
+        net_kwargs={
+            'n_blocks': (1, 1, 1, 1),
+            'n_filters': (8, 16, 24, 32),
+            'stem_filters': 8,
+            'first_stride': (1, 2, 2),
+        },
+        infer_kwargs={
+            'candidate_score_threshold': .1, 'candidate_top_k': 10,
+            'candidate_nms_iou_threshold': .1, 'candidate_keep_per_class': 5,
+            'final_score_threshold': .9, 'final_nms_iou_threshold': .1,
+            'final_top_k_per_class': 5,
+        },
+        losses=[(1.0, CPMDetectionLoss(
+            positive_anchor_topk=1,
+            component_weights={'classification': 1, 'shape': 1, 'offset': 1, 'iou': 1},
+        ))],
+        additional_input_channels=mip_inputs,
+    )
+    batch = {
+        IMG: torch.randn(1, 1, 16, 32, 32),
+        DETECTION_BOXES: torch.tensor([[[8., 15., 15., 4., 6., 6., 0.]]]),
+    }
+
+    output = module.training_step(batch)
+    output['loss'].backward()
+
+    assert torch.isfinite(output['loss'])
+    assert module._net.stem[0][0].in_channels == (2 if use_mip else 1)
+    assert any(parameter.grad is not None for parameter in module._net.stem.parameters())
+
+
+def test_cpmnetv2_deep_supervision_trains_detection_and_is_absent_at_inference():
+    module = CPMNetV2Module(
+        lr=1e-4, weight_decay=0, num_classes=1, patch_size=(16, 32, 32), spacing=(1, 1, 1),
+        net_kwargs={
+            'n_blocks': (1, 1, 1, 1), 'n_filters': (8, 16, 24, 32),
+            'stem_filters': 8, 'first_stride': (1, 2, 2),
+            'segmentation_head': {'channels': 8, 'num_blocks': 1},
+        },
+        infer_kwargs={
+            'candidate_score_threshold': .1, 'candidate_top_k': 10,
+            'candidate_nms_iou_threshold': .1, 'candidate_keep_per_class': 5,
+            'final_score_threshold': .9, 'final_nms_iou_threshold': .1, 'final_top_k_per_class': 5,
+        },
+        mask_refinement_kwargs={'box_expansion_factor': 1.25},
+        losses=[
+            (1.0, CPMDetectionLoss(positive_anchor_topk=1, component_weights={
+                'classification': 1, 'shape': 1, 'offset': 1, 'iou': 1,
+            })),
+            ([1.0, 1.0], DiceCELoss(include_background=False, softmax=True)),
+        ],
+        deep_supervision_weight_mode='exp',
+    )
+    batch = {
+        IMG: torch.randn(1, 1, 16, 32, 32),
+        TRUE_SEG_INDICES: torch.zeros(1, 1, 16, 32, 32, dtype=torch.long),
+        DETECTION_BOXES: torch.tensor([[[8., 15., 15., 4., 6., 6., 0.]]]),
+    }
+    module.train()
+    output = module(batch)
+    assert len(output[DEEP_DETECTION_OUTPUTS]) == 1
+    assert len(output[DEEP_SEGMENTATION_LOGITS]) == 1
+    step = module.training_step(batch)
+    step['loss'].backward()
+    assert 'classification_deep_1-loss' in step
+    assert any(parameter.grad is not None for parameter in module._net.deep_detection_head.parameters())
+    module.eval()
+    inference_output = module(batch)
+    assert DEEP_DETECTION_OUTPUTS not in inference_output
+    assert DEEP_SEGMENTATION_LOGITS not in inference_output
 
 
 def test_freeze_detection_trains_only_segmentation_and_preserves_detector(monkeypatch):
@@ -744,7 +983,7 @@ def test_detection_cache_requires_current_crop_format(tmp_path):
     payload = json.loads(manifest.read_text())
     payload['format_version'] = 1
     manifest.write_text(json.dumps(payload))
-    with pytest.raises(ValueError, match='requires version 2'):
+    with pytest.raises(ValueError, match='requires version 3'):
         require_prepared_cache_kind(tmp_path, 'detection-based')
 
 
@@ -761,13 +1000,13 @@ def test_pipeline_kind_rejects_cross_mode_fields():
         'rsip.src.utils.schedulers', 'warmup_cosine',
         {'warmup_epochs': 1, 'warmup_multiplier': 1.0, 'cosine_t_max_epochs': 2, 'minimum_lr': 0.0},
     ]
-    with pytest.raises(ValidationError, match='detection-based training settings'):
-        Config(**main_payload)
+    # Schedulers are supported for the detection-based CPMNetV2 path.
+    assert Config(**main_payload).train.scheduler is not None
 
     main_payload = json.loads((CONFIG_PATH.parent / 'main.json').read_text())
     main_payload['train']['losses'][0][0] = 1.0
-    with pytest.raises(ValidationError, match='per-output-channel'):
-        Config(**main_payload)
+    # Detection losses use scalar weights, unlike segmentation losses.
+    assert Config(**main_payload).train.losses[0][0] == 1.0
 
 
 def test_joint_config_guards_and_detection_only_compatibility():

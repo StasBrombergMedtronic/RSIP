@@ -18,7 +18,7 @@ _CURRENT_FORMAT_VERSION: dict[PipelineKind, int] = {
     'segmentation': 1,
     # Version 2 fixes detection ROI crop bounds.  Version 1 case caches must
     # not be mixed with newly prepared targets under the same data hash.
-    'detection-based': 2,
+    'detection-based': 3,
 }
 
 

@@ -16,6 +16,7 @@ TRAIN_FULL_SCAN_FINE_MASK_PATTERN = '{series}/{case_id}/full-scan-fine-structure
 
 # CPMNetV2 caches whole cases. Crops are sampled online by its data module.
 CPM_TRAIN_IMG_PATTERN = '{series}/{case_id}/img.npy'
+CPM_TRAIN_CONTEXT_IMG_PATTERN = '{series}/{case_id}/context-img.npy'
 CPM_TRAIN_TRUE_SEG_PATTERN = '{series}/{case_id}/true-seg.npy'
 CPM_TRAIN_BOXES_PATTERN = '{series}/{case_id}/boxes.json'
 SERIES = 'series'

@@ -191,6 +191,18 @@
           "default": null,
           "title": "Num Bg Patches"
         },
+        "lower_sampling": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Lower Sampling"
+        },
         "num_offline_augs": {
           "default": 0,
           "title": "Num Offline Augs",
@@ -478,7 +490,7 @@
             }
           ],
           "default": null,
-          "description": "Optional prediction-time voxel spacing floor. When data.spacing is null and an input scan has any spacing value below this floor, the scan is resampled only on those axes before inference and outputs are restored to the original grid after postprocessing. A scalar value applies to the third spacing coordinate only.",
+          "description": "Optional prediction-time voxel spacing floor. When data.spacing is null and an input scan has any spacing value below this floor, the scan is resampled only on those axes before inference and outputs are restored to the original grid before saving/postprocessing. A scalar value applies to the third spacing coordinate only.",
           "title": "Minimum Inference Spacing"
         },
         "segmentation_weights": {
@@ -715,19 +727,6 @@
           "default": null,
           "title": "Max Num Train Cases"
         },
-        "max_num_clearml_test_cases": {
-          "anyOf": [
-            {
-              "exclusiveMinimum": 0,
-              "type": "integer"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Max Num Clearml Test Cases"
-        },
         "max_epochs": {
           "title": "Max Epochs",
           "type": "integer"
@@ -955,6 +954,19 @@
           ],
           "default": null,
           "title": "Num Workers"
+        },
+        "full_scan_metrics_every_n_epochs": {
+          "default": 1,
+          "description": "Run ClearML full-scan prediction metrics every N completed epochs. For example, 10 runs at epochs 9, 19, 29, and so on.",
+          "exclusiveMinimum": 0,
+          "title": "Full Scan Metrics Every N Epochs",
+          "type": "integer"
+        },
+        "use_lung_gt_in_full_scan_clearml_callback": {
+          "default": false,
+          "description": "For detection training only, crop ClearML full-scan callback inputs to the verified sibling lung_tissue_seg.nii.gz mask before prediction. Metrics and uploaded callback predictions remain in crop geometry; this does not affect normal inference.",
+          "title": "Use Lung Gt In Full Scan Clearml Callback",
+          "type": "boolean"
         },
         "scheduler": {
           "anyOf": [

@@ -4,6 +4,8 @@ from tempfile import mkdtemp, TemporaryDirectory
 import os
 import logging
 
+import numpy as np
+
 from useful_types import SupportsRichComparison, StrPath
 import torch
 from lightning import LightningModule, Trainer
@@ -19,6 +21,7 @@ from rsip.src.utils.pytorch.metrics import compute_dice, compute_foreground_metr
 from rsip.src.utils.volumes.lesion_filtering import filter_lesion_mask
 from rsip.src.utils.volumes.label_filtering import filter_vessels_outside_pleura
 from rsip.src.utils.volumes.mask_ops import spacing_from_affine
+from rsip.src.utils.memory_utils import clear_cupy_memory_pools
 from rsip.src.data import IMG, TRUE_SEG_INDICES, PRED_SEG_INDICES, PRED_SEG_PROBS, LOSS, AFFINE, FINE_STRUCTURE_MASK, TRAIN_FULL_SCAN_FINE_MASK_PATTERN
 from rsip.src.data.prepare import create_sample_w_all_true_segs, seg_fnames_to_seg_tensor, compute_fine_structure_mask
 
@@ -46,6 +49,14 @@ METRIC_FINE_STRUCTURE_PATCH_DICE = 'fine structure {class_name} patch dice'
 METRIC_FULL_SCAN_FINE_STRUCTURE_DICE = 'full scan {mask_function} {class_name} dice'
 
 
+def _release_full_scan_gpu_caches() -> None:
+    """Return idle allocator blocks before or after a full-scan prediction."""
+    if not torch.cuda.is_available():
+        return
+    torch.cuda.empty_cache()
+    clear_cupy_memory_pools(torch.cuda.current_device())
+
+
 class SegmentationCallback(Callback):
     def __init__(self,
                  cfg: Config,
@@ -57,6 +68,7 @@ class SegmentationCallback(Callback):
                  full_scan_predictor: Optional[Callable[[TensorDict], None]] = None,
                  num_debug_samples: int = 50,
                  binary_mode: bool = False,
+                 full_scan_metrics_every_n_epochs: int = 1,
                  checkpoint_start_epoch: Optional[int] = None,
                  checkpoint_every_n_epochs: Optional[int] = None):
         self._experiment = experiment
@@ -75,6 +87,9 @@ class SegmentationCallback(Callback):
         self._num_classes = len(self._class_names) if binary_mode else len(self._class_names) + 1
         self._segmentation_fnames = self._full_segmentation_fnames
         self._binary_mode = binary_mode
+        if full_scan_metrics_every_n_epochs <= 0:
+            raise ValueError('full_scan_metrics_every_n_epochs must be positive.')
+        self._full_scan_metrics_every_n_epochs = full_scan_metrics_every_n_epochs
 
         self._loss = {TRAIN_KEY: 0.0, VAL_KEY: 0.0}
         self._detection_loss_components = {
@@ -84,7 +99,6 @@ class SegmentationCallback(Callback):
         self._has_detection_loss_components = {TRAIN_KEY: False, VAL_KEY: False}
         self._segmentation_loss = {TRAIN_KEY: 0.0, VAL_KEY: 0.0}
         self._has_segmentation_loss = {TRAIN_KEY: False, VAL_KEY: False}
-        self._diagnostic_metric_sums = {TRAIN_KEY: {}, VAL_KEY: {}}
         self._dice_metric = {TRAIN_KEY: 0.0, VAL_KEY: 0.0}
         self._foreground_metric_sums = {
             TRAIN_KEY: self._new_foreground_metric_sums(),
@@ -93,6 +107,10 @@ class SegmentationCallback(Callback):
         # For binary: all channels are foreground. For softmax: subtract 1 for background
         num_foreground_classes = self._num_classes if binary_mode else (self._num_classes - 1)
         self._dice_metrics_classes = {TRAIN_KEY: [0.0] * num_foreground_classes, VAL_KEY: [0.0] * num_foreground_classes}
+        self._dice_metric_class_counts = {
+            TRAIN_KEY: [0] * num_foreground_classes,
+            VAL_KEY: [0] * num_foreground_classes,
+        }
         self._class_foreground_metric_sums = {
             TRAIN_KEY: [self._new_foreground_metric_sums() for _ in range(num_foreground_classes)],
             VAL_KEY: [self._new_foreground_metric_sums() for _ in range(num_foreground_classes)],
@@ -177,8 +195,13 @@ class SegmentationCallback(Callback):
 
     def on_validation_epoch_end(self, trainer: Trainer, pl_module: LightningModule) -> None:
         epoch = pl_module.current_epoch
+        report_full_scan = (epoch + 1) % self._full_scan_metrics_every_n_epochs == 0
+        if self._full_scan_predictor is not None and not report_full_scan:
+            logging.info(
+                'Skipping full-scan metrics at epoch %d; they run every %d completed epochs.',
+                epoch, self._full_scan_metrics_every_n_epochs)
         update_model, validation_loss, validation_patch_dice = self._report_scalars(
-            VAL_KEY, epoch, pl_module)
+            VAL_KEY, epoch, pl_module, report_full_scan=report_full_scan)
         self._clear_scalars(VAL_KEY)
 
         if self._checkpoint_start_epoch is not None and self._checkpoint_every_n_epochs is not None:
@@ -210,16 +233,11 @@ class SegmentationCallback(Callback):
             self._has_segmentation_loss[key] = True
             self._segmentation_loss[key] += (
                 outputs['segmentation-loss'].item() * num_elements)
-        for metric_name, metric_value in outputs.items():
-            if metric_name.startswith('diagnostic/'):
-                self._diagnostic_metric_sums[key][metric_name] = (
-                    self._diagnostic_metric_sums[key].get(metric_name, 0.0)
-                    + metric_value.item() * num_elements)
 
         true_seg = self._remap_true_seg(batch[TRUE_SEG_INDICES])
         dice_value = self._compute_dice(outputs[PRED_SEG_INDICES], true_seg, reduction=REDUCTION_NONE)
 
-        self._dice_metric[key] += (dice_value.mean().item() * num_elements)  # Again, we multiply by num_elements to get a weighted average of the mean dice scores
+        self._dice_metric[key] += (torch.nanmean(dice_value).item() * num_elements)
         foreground_metrics = compute_foreground_metrics(outputs[PRED_SEG_INDICES], true_seg)
         for metric_name, metric_value in foreground_metrics.items():
             self._foreground_metric_sums[key][metric_name] += metric_value.item() * num_elements
@@ -233,11 +251,16 @@ class SegmentationCallback(Callback):
             dice_no_bg = dice_value[:, 1:].cpu().numpy()              # shape (B, C-1)
 
         # Sum across batch dimension (axis 0)
-        batch_dice_sum = dice_no_bg.sum(axis=0)
+        valid_dice = np.isfinite(dice_no_bg)
+        batch_dice_sum = np.nansum(dice_no_bg, axis=0)
+        batch_dice_count = valid_dice.sum(axis=0)
 
         # Update class-wise accumulator
         self._dice_metrics_classes[key] = [
-            old + new * num_elements for old, new in zip(self._dice_metrics_classes[key], batch_dice_sum)
+            old + float(new) for old, new in zip(self._dice_metrics_classes[key], batch_dice_sum)
+        ]
+        self._dice_metric_class_counts[key] = [
+            old + int(new) for old, new in zip(self._dice_metric_class_counts[key], batch_dice_count)
         ]
         for class_offset in range(len(self._dice_metrics_classes[key])):
             class_label = class_offset + 1
@@ -274,10 +297,10 @@ class SegmentationCallback(Callback):
                     self._fine_structure_dice[key][class_name] += fine_dice.item()
                     self._fine_structure_count[key][class_name] += 1
 
-    def _report_scalars(self, key: str, epoch: int,
-                        pl_module: LightningModule) -> Tuple[bool, float, float]:
+    def _report_scalars(self, key: str, epoch: int, pl_module: LightningModule,
+                        *, report_full_scan: bool = True) -> Tuple[bool, float, float]:
         # Compute and report full scan dice (on test set only)
-        if (key == VAL_KEY) and (self._full_scan_predictor is not None):
+        if (key == VAL_KEY) and report_full_scan and (self._full_scan_predictor is not None):
             full_scan_dices = []
             full_scan_foreground_metrics = []
             full_scan_dices_perclass_nobg = []
@@ -316,7 +339,23 @@ class SegmentationCallback(Callback):
 
                     eval_true_seg = self._remap_true_seg(true_seg)
                     inp['_source_image_filename'] = filenames[IMG]
-                    self._full_scan_predictor(inp)
+                    # Full scans have highly variable shapes.  PyTorch and CuPy use
+                    # independent caching allocators, so release both pools between
+                    # cases to leave working headroom for the next scan's morphology.
+                    _release_full_scan_gpu_caches()
+                    try:
+                        self._full_scan_predictor(inp)
+                    finally:
+                        _release_full_scan_gpu_caches()
+
+                    # The optional GT-lung callback crop deliberately keeps
+                    # prediction artifacts in crop geometry. Match the
+                    # ground truth before computing metrics, instead of
+                    # allocating/restoring a full-volume prediction.
+                    crop_slices = inp.pop('_clearml_callback_crop_slices', None)
+                    if crop_slices is not None:
+                        eval_true_seg = eval_true_seg[(slice(None), *crop_slices)]
+                        true_seg = true_seg[(slice(None), *crop_slices)]
 
                     # Compute dice
                     full_scan_dice_perclass = self._compute_dice(
@@ -347,6 +386,9 @@ class SegmentationCallback(Callback):
                             img_filename=filenames[IMG],
                             case_id=case_id,
                         )
+                        if (crop_slices is not None
+                                and tuple(fine_mask_labels.shape[-3:]) != tuple(true_seg.shape[-3:])):
+                            fine_mask_labels = fine_mask_labels[(slice(None), *crop_slices)]
 
                         channel_mask = (fine_mask_labels > 0).float()
                         for seg_fname in self._fine_structure_masks.target_fnames():
@@ -436,7 +478,11 @@ class SegmentationCallback(Callback):
         loss = self._loss[key] / self._num_elements[key]
         patch_dice = self._dice_metric[key] / self._num_elements[key]
 
-        patch_dice_classes = [x /self._num_elements[key] for x in self._dice_metrics_classes[key]]
+        patch_dice_classes = [
+            value / count if count else float('nan')
+            for value, count in zip(
+                self._dice_metrics_classes[key], self._dice_metric_class_counts[key])
+        ]
         foreground_metrics = {
             metric_name: metric_value / self._num_elements[key]
             for metric_name, metric_value in self._foreground_metric_sums[key].items()
@@ -455,10 +501,6 @@ class SegmentationCallback(Callback):
         self._experiment.set_scalar(METRIC_PATCH_F2, key, epoch, foreground_metrics['f2'])
         self._experiment.set_scalar(METRIC_PATCH_PRED_FG_RATIO, key, epoch, foreground_metrics['pred_foreground_ratio'])
         self._experiment.set_scalar(METRIC_LOSS, key, epoch, loss)
-        for metric_name, value in self._diagnostic_metric_sums[key].items():
-            self._experiment.set_scalar(
-                metric_name.removeprefix('diagnostic/'), key, epoch,
-                value / self._num_elements[key])
         if self._has_segmentation_loss[key]:
             self._experiment.set_scalar(
                 METRIC_SEGMENTATION_LOSS, key, epoch,
@@ -488,11 +530,11 @@ class SegmentationCallback(Callback):
         self._has_detection_loss_components[key] = False
         self._segmentation_loss[key] = 0.0
         self._has_segmentation_loss[key] = False
-        self._diagnostic_metric_sums[key] = {}
         self._dice_metric[key] = 0.0
         self._foreground_metric_sums[key] = self._new_foreground_metric_sums()
         num_foreground_classes = self._num_classes if self._binary_mode else (self._num_classes - 1)
         self._dice_metrics_classes[key] = [0.0] * num_foreground_classes
+        self._dice_metric_class_counts[key] = [0] * num_foreground_classes
         self._class_foreground_metric_sums[key] = [
             self._new_foreground_metric_sums() for _ in range(num_foreground_classes)]
         self._fine_structure_dice[key] = {}

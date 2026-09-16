@@ -74,6 +74,20 @@ def sample_points_on_segmentation(seg: torch.Tensor,
     return result
 
 
+def sample_points_in_lower_anatomical_region(image_shape: Tuple[int, int, int],
+                                              num_points: int,
+                                              lower_anatomical_fraction: float,
+                                              affine: torch.Tensor) -> List[Tuple[int, int, int]]:
+    """Sample uniformly from the inferior part of an image volume."""
+    shape = torch.tensor(image_shape)
+    inferior_axis = torch.abs(affine[2, :3]).argmax().item()
+    inferior_size = max(1, round(shape[inferior_axis].item() * lower_anatomical_fraction))
+    points = torch.stack([torch.randint(size.item(), (num_points,)) for size in shape], dim=1)
+    lower_start = 0 if affine[2, inferior_axis] >= 0 else shape[inferior_axis] - inferior_size
+    points[:, inferior_axis] = lower_start + torch.randint(inferior_size, (num_points,))
+    return list(map(tuple, points.tolist()))
+
+
 def iter_patch_centers_covering_segmentation(seg: torch.Tensor, patch_size: Tuple[int, int, int]) -> Iterable[Tuple[int, int, int]]:
     points = torch.nonzero(seg.squeeze(0)).detach().cpu().numpy()
     radius = min(patch_size) // 2

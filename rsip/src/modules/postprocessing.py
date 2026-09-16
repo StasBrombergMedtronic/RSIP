@@ -12,7 +12,7 @@ import torch
 
 from rsip.src.data import IMG, PRED_SEG_INDICES, PRED_SEG_PROBS, FILENAME
 from rsip.src.utils.label_utils import get_label_index_from_fnames
-from rsip.src.utils.volumes.lesion_filtering import LesionComponentMeasurement, keep_lesion_component
+from rsip.src.utils.volumes.lesion_filtering import keep_lesion_component, measure_lesion_component
 from rsip.src.utils.volumes.mask_ops import create_filled_lung_mask, spacing_from_affine
 
 from .postprocessing_vessels import VesselCCReconnectConfig, reduce_and_reconnect_vessel_mask
@@ -365,10 +365,16 @@ class SegmentationPostProcessor:
         else:
             final_pred = self.processed_one_hot[0].astype(cp.uint8)
 
-        if self.split_lesions_to_ccs and lesion_ccs is not None and self.lesions_label is not None:
+        # Lesions are detections and must take precedence over anatomical
+        # semantic masks at the same voxel.  Without this explicit assignment,
+        # argmax resolves a lung/pleura (lower-index) tie ahead of a lesion.
+        if self.lesions_label is not None:
             lesions_seg = self.processed_one_hot[self.lesions_label] > 0
-            final_pred[lesions_seg] = lesion_ccs[lesions_seg] + \
-                self.lesions_label - 1
+            if self.split_lesions_to_ccs and lesion_ccs is not None:
+                final_pred[lesions_seg] = lesion_ccs[lesions_seg] + \
+                    self.lesions_label - 1
+            else:
+                final_pred[lesions_seg] = self.lesions_label
 
         device = self.sample.volumes[PRED_SEG_INDICES].device
         self.sample.volumes[PRED_SEG_INDICES] = _cupy_to_torch(
@@ -376,7 +382,7 @@ class SegmentationPostProcessor:
 
         # For sigmoid models (binary_mode=True), keep raw probabilities unchanged.
         # For softmax models, adjust background probabilities to match new segmentation.
-        if not self.binary_mode:
+        if not self.binary_mode and PRED_SEG_PROBS in self.sample.volumes:
             probs = self.sample.volumes[PRED_SEG_PROBS]
 
             if (
@@ -697,12 +703,11 @@ def _filter_lesion_components(
         maxs = cp.max(coords, axis=0)
         axis_lengths_mm = cp.asnumpy(
             maxs - mins + 1).astype(np.float64, copy=False) * spacing_np
-        component = LesionComponentMeasurement(
+        component = measure_lesion_component(
             label_id=label_id,
             voxel_count=int(coords.shape[0]),
-            major_axis_mm=float(axis_lengths_mm.max()),
-            minor_axis_mm=float(axis_lengths_mm.min()),
-            volume_mm3=float(coords.shape[0]) * voxel_volume_mm3,
+            axis_lengths_mm=axis_lengths_mm,
+            voxel_volume_mm3=voxel_volume_mm3,
         )
         if keep_lesion_component(component):
             keep_labels.append(label_id)

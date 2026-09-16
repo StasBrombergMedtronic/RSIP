@@ -12,7 +12,7 @@ class LungMaskedWindowPreprocessor:
     def __init__(self, *, lung_mask_filename: str, hu_min: float, hu_max: float,
                  lung_margin_voxels: int, lung_dilation_iterations: int,
                  outside_value: float = -1.0, pad_value: float = -1.0,
-                 mask_outside_lung: bool = True):
+                 mask_outside_lung: bool = False):
         if hu_max <= hu_min:
             raise ValueError('hu_max must be larger than hu_min.')
         if lung_margin_voxels < 0 or lung_dilation_iterations < 0:

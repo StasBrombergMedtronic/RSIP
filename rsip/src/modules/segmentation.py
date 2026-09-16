@@ -4,28 +4,28 @@ from copy import deepcopy
 import logging
 import math
 import time
+from pathlib import Path
+from pathlib import Path
 
 from useful_types import StrPath
 import torch
+import numpy as np
+import nibabel as nib
+from nibabel.processing import resample_from_to
+from scipy import ndimage
 
 from rsip.src.centerlines.enums_and_configs import EndpointMethod, TargetMethod
 
 from rsip.src.typings import FileCache, TensorDict
 from rsip.src.utils.label_utils import get_label_index_from_fnames
 from rsip.src.utils.loggers import log_duration
-from rsip.src.utils.memory_utils import PredictionMemoryTracker
+from rsip.src.utils.memory_utils import clear_cupy_memory_pools
 from rsip.src.config import Config
 from rsip.src.data import (
     PRED_SEG_INDICES,
     AFFINE,
     IMG,
     PRED_SEG_PROBS,
-    PLEURA_SIGNED_EDT_DISTANCE_MAP,
-    AIRWAY_SIGNED_EDT_DISTANCE_MAP,
-    VESSEL_SIGNED_EDT_DISTANCE_MAP,
-    PRED_PLEURA_SIGNED_EDT_DISTANCE_MAP,
-    PRED_AIRWAY_SIGNED_EDT_DISTANCE_MAP,
-    PRED_VESSEL_SIGNED_EDT_DISTANCE_MAP,
     normalize_orientation,
     normalize_spacing,
 )
@@ -36,6 +36,7 @@ from rsip.src.utils.volumes.intensity import standardize_HU_values
 from rsip.src.utils.volumes.mask_ops import spacing_from_affine
 
 from .postprocessing import post_process_segmentation
+from .postprocessing import post_process_segmentation
 from .multi_model_prediction_merge import LungBboxPlanner, ModelOutputMerger
 from .typings import PipelineSample
 from .cpmnetv2_prediction import CPMNetV2Predictor
@@ -43,26 +44,33 @@ from .cpmnetv2_prediction import CPMNetV2Predictor
 ModelEntry = Tuple[torch.nn.Module, Config, str]
 PredictedEDTSpec = Tuple[int, str]
 
-SIGNED_EDT_PREDICTION_KEYS = {
-    PLEURA_SIGNED_EDT_DISTANCE_MAP: PRED_PLEURA_SIGNED_EDT_DISTANCE_MAP,
-    AIRWAY_SIGNED_EDT_DISTANCE_MAP: PRED_AIRWAY_SIGNED_EDT_DISTANCE_MAP,
-    VESSEL_SIGNED_EDT_DISTANCE_MAP: PRED_VESSEL_SIGNED_EDT_DISTANCE_MAP,
-}
+HU_STANDARDIZED_ATTRIBUTE = '_hu_standardized'
+MIN_CT_SLICES = 120
+GT_LUNG_FILTER_DILATION_SHAPE = (9, 9, 9)
 
 
 class SegmentationPipeline:
     def __init__(
             self,
-            gpu: int | str,
+            gpu: int,
             cache: Optional[FileCache] = None,
             purge_cache: bool | None = False,
             compute_centerlines: bool | None = None,
             split_lesions_to_ccs: bool | None = None,
-            perform_postprocessing: bool = True) -> None:
+            perform_postprocessing: bool = True,
+            debug_outputs: bool = False,
+            filter_with_lung_tissue_gt_fallback: bool = True) -> None:
 
         # Loaded models in execution order: (model_module, resolved_config, model_role_name)
         self._model_entries: List[ModelEntry] = []
-        self._device = str(torch.device(gpu)) if isinstance(gpu, str) else f'cuda:{gpu}'
+        if isinstance(gpu, str) and gpu.startswith('cuda:'):
+            self._device = gpu
+        else:
+            self._device = f'cuda:{gpu}'
+        if isinstance(gpu, str) and gpu.startswith('cuda:'):
+            self._device = gpu
+        else:
+            self._device = f'cuda:{gpu}'
 
         self._cache = cache
         self._read_cache = (self._cache is not None) and (not purge_cache)
@@ -78,9 +86,243 @@ class SegmentationPipeline:
         self._detector_predictor = CPMNetV2Predictor(self._device)
 
         self.perform_postprocessing = perform_postprocessing
+        self.debug_outputs = debug_outputs
+        self.filter_with_lung_tissue_gt_fallback = filter_with_lung_tissue_gt_fallback
+        self.debug_outputs = debug_outputs
+        self.filter_with_lung_tissue_gt_fallback = filter_with_lung_tissue_gt_fallback
         self.compute_centerlines = compute_centerlines
         self._requested_split_lesions_to_ccs = split_lesions_to_ccs
         self._sync_post_processing_flags()
+
+    def __call__(self, sample: PipelineSample) -> None:
+        """Run every model in one shared, reoriented working geometry."""
+        started = time.perf_counter()
+        self._validate_input_sample(sample)
+        self._ensure_models_loaded()
+        self._configure_output_merger()
+        self._ensure_models_on_device()
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats(torch.device(self._device))
+        geometry_started = time.perf_counter()
+        orientation = self._model_entries[0][1].data.orientation
+        working, invert_orientation = normalize_orientation(
+            {IMG: sample.volumes[IMG], AFFINE: sample.affine}, orientation)
+        self._validate_reoriented_shape(working[IMG])
+        original_working_spatial_shape = tuple(working[IMG].shape[-3:])
+        minimum = getattr(self._model_entries[0][1].infer, 'minimum_inference_spacing', None)
+        spacing = spacing_from_affine(working[AFFINE])
+        target_spacing = None if minimum is None or spacing[-1] >= float(minimum) else (*spacing[:-1], float(minimum))
+        if target_spacing is None:
+            inverse_spacing = lambda tensor: tensor
+        else:
+            working, inverse_spacing = self._normalize_spacing(working, target_spacing)
+        with log_duration('HU standardization'):
+            working[IMG] = standardize_HU_values(working[IMG].squeeze(0).to(torch.int32), device=self._device).unsqueeze(0)
+        logging.info(
+            'Completed shared geometry/preprocessing in %.2fs; working shape=%s.',
+            time.perf_counter() - geometry_started, tuple(working[IMG].shape))
+
+        merged = None
+        lesion_mask = torch.zeros_like(working[IMG], dtype=torch.bool)
+        lesion_probability = torch.zeros_like(working[IMG], dtype=torch.float32)
+        gt_lung_output_filter = None
+        lung_mask = None
+        bbox = None
+        debug = {} if self.debug_outputs else None
+        try:
+            for model, cfg, name in self._model_entries:
+                labels = self._target_segmentation_fnames_from_cfg(cfg)
+                roi_slices = bbox if (bbox is not None and name != 'main' and not self._is_detection_config(cfg)) else tuple(slice(0, n) for n in working[IMG].shape[1:])
+                if self._is_detection_config(cfg):
+                    if lung_mask is None and gt_lung_output_filter is None:
+                        gt_lung_output_filter = self._load_verified_gt_lung_filter(
+                            sample, working, cfg)
+                    indices, roi, records, probabilities = self._detector_predictor.predict(
+                        model, cfg, PipelineSample(
+                            volumes={IMG: working[IMG]}, affine=working[AFFINE],
+                        ),
+                        model_name=name, preceding_lung_mask=lung_mask,
+                        return_probabilities=True)
+                    if debug is not None:
+                        debug[name] = {'detections': records}
+                    lesion_channel = get_label_index_from_fnames(labels, 'lesion')
+                    if lesion_channel is not None:
+                        lesion_probability = torch.maximum(
+                            lesion_probability,
+                            probabilities[lesion_channel:lesion_channel + 1].to(
+                                lesion_probability.device),
+                        )
+                else:
+                    indices, _ = self._predict_on_bbox(model, working, roi_slices,
+                        patch_size=cfg.data.patch_size, context_patch_scale=(
+                            cfg.data.context_patch_scale if cfg.uses_context_patch_input else None),
+                        min_blob_size_mmc=cfg.infer.min_blob_size_mmc,
+                        segmentation_weights=cfg.infer.segmentation_weights,
+                        binary_mode=getattr(cfg.train, 'binary_mode', False),
+                        num_segmentation_channels=self._num_segmentation_channels_from_cfg(cfg, getattr(cfg.train, 'binary_mode', False), labels))[:2]
+                    roi = torch.zeros_like(indices, dtype=torch.bool)
+                    roi[(slice(None),) + roi_slices] = True
+                lesion_mask |= self._output_merger.lesion_mask(indices, labels) & roi
+                merged = self._output_merger.merge(merged, indices, labels, roi)
+                del roi
+                if name == 'main' and self.perform_postprocessing:
+                    bbox, lung_mask = self._lung_bbox_planner.derive_from_main(indices, list(labels), working,
+                        binary_mode=getattr(cfg.train, 'binary_mode', False))
+                del indices
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                    clear_cupy_memory_pools(self._cuda_device_index())
+        except torch.cuda.OutOfMemoryError as exc:
+            torch.cuda.empty_cache()
+            if torch.cuda.is_available():
+                clear_cupy_memory_pools(self._cuda_device_index())
+            raise MemoryError('GPU memory exhausted during segmentation prediction.') from exc
+        if merged is None:
+            raise RuntimeError('No model outputs were produced during prediction.')
+        lesion_id = self._output_merger.label_id('lesion')
+        if lesion_id is not None:
+            merged[lesion_mask] = lesion_id
+        del lesion_mask
+        work_sample = PipelineSample(
+            volumes={
+                IMG: working[IMG],
+                PRED_SEG_INDICES: merged,
+                # Postprocessing uses the foreground confidence map for lesion
+                # filtering.  CPM inference keeps that map separately while
+                # merging labels, so rebuild the corresponding two-channel
+                # background/lesion probability volume at this boundary.
+                PRED_SEG_PROBS: torch.cat(
+                    (1.0 - lesion_probability, lesion_probability), dim=0),
+            },
+            affine=working[AFFINE],
+        )
+        work_sample.segmentation_fnames = self._output_merger.labels
+        if self.perform_postprocessing:
+            postprocessing_started = time.perf_counter()
+            post_process_segmentation(work_sample, self._output_merger.labels, self.split_lesions_to_ccs,
+                                      precomputed_lung_mask=lung_mask, device=self._device)
+            if torch.cuda.is_available():
+                clear_cupy_memory_pools(self._cuda_device_index())
+            logging.info('Completed postprocessing in %.2fs.', time.perf_counter() - postprocessing_started)
+        self._cap_nodule_count(work_sample, self._output_merger.labels)
+        if gt_lung_output_filter is not None:
+            if gt_lung_output_filter.shape != work_sample.volumes[PRED_SEG_INDICES].shape:
+                raise RuntimeError(
+                    'Verified GT lung mask shape does not match postprocessed prediction.')
+            work_sample.volumes[PRED_SEG_INDICES] *= gt_lung_output_filter.to(
+                work_sample.volumes[PRED_SEG_INDICES].dtype)
+            lesion_probability *= gt_lung_output_filter.to(lesion_probability.dtype)
+        centerlines_started = time.perf_counter()
+        self._compute_centerlines_safely(work_sample, self._output_merger.labels)
+        if self.compute_centerlines:
+            logging.info('Completed centerline stage in %.2fs.', time.perf_counter() - centerlines_started)
+        final = work_sample.volumes[PRED_SEG_INDICES]
+        if target_spacing is not None:
+            final = self._restore_prediction_indices_to_original_spacing(
+                final, denormalize_spacing=lambda t: self._denormalize_spacing(t, inverse_spacing),
+                num_channels=len(self._output_merger.labels) + 1, binary_mode=False,
+                original_spatial_shape=original_working_spatial_shape,
+                dtype=final.dtype)
+            lesion_probability = self._upsample_probability_fp8(
+                lesion_probability, original_working_spatial_shape)
+        else:
+            lesion_probability = lesion_probability.to(torch.float8_e4m3fn)
+        sample.volumes[PRED_SEG_INDICES] = invert_orientation(final)
+        # Retain raw detector confidence, including scores for candidates
+        # removed by postprocessing, so downstream threshold/debug analysis is
+        # not constrained by the final label map.
+        # PyTorch does not implement CPU flip for FP8, while MONAI's
+        # orientation inversion uses flip internally.  The expensive restore
+        # above remains FP8; use float16 only for this inexpensive axis
+        # permutation/flip and return the stored pipeline map to FP8.
+        sample.volumes[PRED_SEG_PROBS] = invert_orientation(
+            lesion_probability.to(torch.float16)).to(torch.float8_e4m3fn)
+        sample.segmentation_fnames = self._output_merger.labels
+        sample.vessel_volume_trees = work_sample.vessel_volume_trees
+        sample.debug_outputs = debug
+        del final
+        del working
+        del work_sample
+        del merged
+        del lung_mask
+        peak_gpu = ''
+        if torch.cuda.is_available():
+            peak_gpu = f'; peak GPU allocation={torch.cuda.max_memory_allocated(torch.device(self._device)) / 1024 ** 3:.2f}GiB'
+        logging.info('Completed prediction pipeline in %.2fs%s', time.perf_counter() - started, peak_gpu)
+
+    def _cuda_device_index(self) -> int:
+        """Return the CUDA device index used by this pipeline."""
+        device = torch.device(self._device)
+        return torch.cuda.current_device() if device.index is None else device.index
+
+    def _load_verified_gt_lung_filter(
+            self,
+            sample: PipelineSample,
+            working: TensorDict,
+            cfg: Config,
+    ) -> torch.Tensor | None:
+        """Load the optional sibling GT lung mask onto the working input grid.
+
+        This is deliberately pipeline-level policy.  The detector sees only
+        its input scan (and an optional *predicted* preceding lung ROI); the
+        verified GT mask is applied after postprocessing to final outputs.
+        """
+        if not self.filter_with_lung_tissue_gt_fallback:
+            return None
+        source = (sample.attributes or {}).get('_source_image_filename')
+        preprocessor = getattr(cfg.data, 'preprocessor', None)
+        lung_mask_filename = (
+            getattr(preprocessor[1], 'lung_mask_filename', None)
+            if preprocessor is not None else None)
+        sibling = Path(source).parent / lung_mask_filename if source and lung_mask_filename else None
+        if sibling is None or not sibling.is_file():
+            logging.info('GT lung fallback unavailable; sibling lung_tissue_seg.nii.gz was not found.')
+            return None
+        try:
+            target_shape = tuple(working[IMG].shape[-3:])
+            target_affine = working[AFFINE].detach().cpu().numpy()
+            reoriented = resample_from_to(
+                nib.load(sibling), (target_shape, target_affine), order=0)
+            if (reoriented.shape != target_shape
+                    or not np.allclose(reoriented.affine, target_affine, atol=1e-5)):
+                raise ValueError('reoriented mask failed shape/affine verification.')
+            mask_np = np.asanyarray(reoriented.dataobj) > 0
+            # Expand in the verified working grid so a lesion immediately
+            # adjacent to the manually drawn lung boundary is retained.  A
+            # 9^3 structuring element extends the mask by four voxels on
+            # each side of every axis.
+            mask_np = ndimage.binary_dilation(
+                mask_np, structure=np.ones(GT_LUNG_FILTER_DILATION_SHAPE, dtype=bool))
+            mask = torch.from_numpy(mask_np).unsqueeze(0)
+            logging.info(
+                'Verified and dilated GT lung fallback %s on the working input grid '
+                'with a %sx%sx%s box.',
+                sibling.name, *GT_LUNG_FILTER_DILATION_SHAPE)
+            return mask
+        except Exception as exc:  # noqa: BLE001
+            logging.warning(
+                'Ignoring GT lung fallback that could not be verified on the input grid: %s (%s)',
+                sibling, exc)
+            return None
+
+    def _compute_centerlines_safely(self, sample: PipelineSample, labels: Sequence[str]) -> None:
+        if not self.compute_centerlines:
+            sample.vessel_volume_trees = None
+            return
+        try:
+            vessel, lung = get_label_index_from_fnames(labels, 'vessel'), get_label_index_from_fnames(labels, 'lung')
+            if vessel is None or lung is None:
+                sample.vessel_volume_trees = None
+                return
+            result = LungPathsFinder(target_map_boundary_dist=5.0, is_distance_in_voxels=True,
+                endpoints_method=EndpointMethod.LOCAL_MAX_DIST, target_method=TargetMethod.LUNG_SEG,
+                split_tree_to_ccs=True).run(sample.volumes[IMG].cpu().numpy()[0],
+                sample.volumes[PRED_SEG_INDICES].cpu().numpy()[0] == vessel, sample.affine.cpu().numpy(),
+                lung_seg=sample.volumes[PRED_SEG_INDICES].cpu().numpy()[0] == lung)
+            sample.vessel_volume_trees = result['volume_tree']
+        except Exception:
+            logging.warning('Centerline computation failed; returning segmentation without centerlines.', exc_info=True)
+            sample.vessel_volume_trees = None
 
     def set_main_model(self, main_config: Optional[Union[StrPath, Config]], main_model: Optional[Union[SegmentationModule, CPMNetV2Module, StrPath]], **kwargs) -> Self:
         self._main_config = main_config
@@ -124,421 +366,64 @@ class SegmentationPipeline:
         return 1 if binary_mode else len(target_fnames) + 1
 
     @staticmethod
-    def _signed_edt_output_specs_from_cfg(cfg: Config) -> Tuple[PredictedEDTSpec, ...]:
-        num_segmentation_channels = getattr(
-            cfg, 'num_segmentation_channels', None)
-        num_output_channels = getattr(cfg, 'num_output_channels', None)
-        if num_segmentation_channels is None or num_output_channels is None:
-            return ()
-
-        specs: dict[int, str] = {}
-        # type: ignore[attr-defined]
-        for _, loss_info in getattr(cfg.train, 'losses', ()):
-            _, loss, _ = loss_info
-            pred_key = SIGNED_EDT_PREDICTION_KEYS.get(
-                getattr(loss, 'distance_map_key', None))
-            if pred_key is None:
-                continue
-            # Signed EDT losses expose total output channels.
-            for channel in getattr(loss, 'target_channels', ()):
-                channel = int(channel)
-                if num_segmentation_channels <= channel < num_output_channels:
-                    specs[channel] = pred_key
-
-        return tuple(sorted(specs.items()))
-
-    def __call__(self, sample: PipelineSample) -> None:
-        total_start = time.perf_counter()
-        memory_tracker = PredictionMemoryTracker(self._device)
-
-        # Load models on first cache miss
-        self._ensure_models_loaded()
-        self._ensure_models_on_device()
-        memory_tracker.start_case()
-
-        if any(self._is_detection_config(cfg) for _, cfg, _ in self._model_entries):
-            self._call_with_detectors(sample)
-            logging.info('Completed prediction pipeline in %.2fs', time.perf_counter() - total_start)
+    def _cap_nodule_count(sample: PipelineSample, labels: Sequence[str], maximum: int = 125) -> None:
+        lesion = get_label_index_from_fnames(labels, 'lesion')
+        if lesion is None:
             return
+        indices = sample.volumes[PRED_SEG_INDICES]
+        mask = indices.detach().cpu().numpy()[0] == lesion
+        components, count = ndimage.label(mask, structure=torch.ones((3, 3, 3), dtype=torch.uint8).numpy())
+        if count <= maximum:
+            return
+        sizes = ndimage.sum(mask, components, range(1, count + 1))
+        keep = set((sizes.argsort()[-maximum:] + 1).tolist())
+        logging.warning('Detected %d nodules; retaining the %d largest and removing %d.', count, maximum, count - maximum)
+        retained = torch.from_numpy(np.isin(components, list(keep))).to(indices.device)
+        indices[0][(indices[0] == lesion) & ~retained] = 0
 
-        # Normalize inputs once because all configured models share orientation and spacing.
-        orientation = self._model_entries[0][1].data.orientation
-        result, denormalize_orientation = normalize_orientation(
-            {**sample.volumes, AFFINE: sample.affine}, orientation)
+    def _configure_output_merger(self) -> None:
+        """Freeze the output schema before a case is evaluated."""
+        main_labels = self._target_segmentation_fnames_from_cfg(
+            self._model_entries[0][1])
+        self._output_merger = ModelOutputMerger(main_labels)
+        for _, cfg, _ in self._model_entries[1:]:
+            self._output_merger.register_labels(
+                self._target_segmentation_fnames_from_cfg(cfg))
 
-        with log_duration('HU standardization'):
-            # Standardize HU values by matching 5th and 95th percentiles to a set value, and fix outer extreme values
-            result[IMG] = standardize_HU_values(
-                result[IMG].squeeze(0),
-                device=self._device,
-            ).unsqueeze(0)
-        memory_tracker.note_gpu_process_memory()
-
-        with log_duration('Preprocessing'):
-            preprocessing_spacing = self._preprocessing_spacing(
-                result[AFFINE],
-                self._model_entries[0][1].data.spacing,
-                getattr(self._model_entries[0][1].infer,
-                        'minimum_inference_spacing', None),
-            )
-            if preprocessing_spacing is None:
-                preprocessed_sample = {IMG: result[IMG], AFFINE: result[AFFINE]}
-
-                def denormalize_spacing(tensor: torch.Tensor) -> torch.Tensor:
-                    return tensor
-            else:
-                preprocessed_sample, denormalize_spacing = self._normalize_spacing(
-                    {IMG: result[IMG], AFFINE: result[AFFINE]}, preprocessing_spacing)
-        memory_tracker.note_gpu_process_memory()
-
-        full_infer_slices = tuple(slice(0, dim)
-                                  for dim in preprocessed_sample[IMG].shape[1:])
-
-        combined_indices: Optional[torch.Tensor] = None
-        combined_probs: Optional[torch.Tensor] = None
-        combined_segmentation_fnames: List[str] = []
-        restrict_additional_to_lung_bbox = self.perform_postprocessing and len(
-            self._additional_model_specs) > 0
-        additional_infer_slices: Optional[Tuple[slice, slice, slice]] = None
-        precomputed_lung_mask: Optional[torch.Tensor] = None
-        predicted_edt_maps: TensorDict = {}
-
-        for model_ind, (model, cfg, model_name) in enumerate(self._model_entries, start=1):
-            model_start = time.perf_counter()
-            binary_mode = getattr(cfg.train, 'binary_mode', False)
-            target_segmentation_fnames = self._target_segmentation_fnames_from_cfg(
-                cfg)
-            num_segmentation_channels = self._num_segmentation_channels_from_cfg(
-                cfg, binary_mode, target_segmentation_fnames)
-
-            infer_slices = full_infer_slices if (
-                additional_infer_slices is None or model_name == 'main') else additional_infer_slices
-            edt_output_specs = self._signed_edt_output_specs_from_cfg(cfg)
-            bbox_prediction = self._predict_on_bbox(
-                model,
-                preprocessed_sample,
-                infer_slices,
-                patch_size=cfg.data.patch_size,
-                context_patch_scale=cfg.data.context_patch_scale,
-                min_blob_size_mmc=cfg.infer.min_blob_size_mmc,
-                segmentation_weights=cfg.infer.segmentation_weights,
-                binary_mode=binary_mode,
-                num_segmentation_channels=num_segmentation_channels,
-                signed_edt_output_specs=edt_output_specs,
-            )
-            if len(bbox_prediction) == 2:
-                pred_indices, pred_probs = bbox_prediction
-                model_edt_maps = {}
-            else:
-                pred_indices, pred_probs, model_edt_maps = bbox_prediction
-            predicted_edt_maps.update(model_edt_maps)
-
-            combined_indices, combined_probs, combined_segmentation_fnames = self._output_merger.merge(
-                combined_indices,
-                combined_probs,
-                combined_segmentation_fnames,
-                pred_indices,
-                pred_probs,
-                list(target_segmentation_fnames),
-            )
-
-            if model_name == 'main' and restrict_additional_to_lung_bbox:
-                additional_infer_slices, precomputed_lung_mask = self._lung_bbox_planner.derive_from_main(
-                    pred_indices,
-                    list(target_segmentation_fnames),
-                    preprocessed_sample,
-                    binary_mode=binary_mode,
-                )
-                if additional_infer_slices is None:
-                    logging.warning(
-                        'Unable to derive lung bounding box from main model; additional models will run on full scan.')
-                else:
-                    logging.info(
-                        'Using postprocessed lung bounding box to restrict additional model inference.')
-
-            elapsed = time.perf_counter() - model_start
-            memory_tracker.note_gpu_process_memory()
-            logging.info(
-                'Completed model %d/%d (%s) in %.2fs',
-                model_ind,
-                len(self._model_entries),
-                model_name,
-                elapsed,
-            )
-
-        if combined_indices is None or combined_probs is None:
-            raise RuntimeError(
-                'No model outputs were produced during prediction.')
-
-        sample.segmentation_fnames = tuple(combined_segmentation_fnames)
-
-        pred_sample: TensorDict = {
-            AFFINE: preprocessed_sample[AFFINE],
-            IMG: preprocessed_sample[IMG],
-            PRED_SEG_INDICES: combined_indices,
-            PRED_SEG_PROBS: combined_probs,
-            **predicted_edt_maps,
-        }
-
-        binary_mode = getattr(
-            self._model_entries[0][1].train, 'binary_mode', False)
-        restore_after_postprocessing = (
-            preprocessing_spacing is not None
-            and self.perform_postprocessing
-            and self._model_entries[0][1].data.spacing is None
-        )
-
-        if preprocessing_spacing is not None:
-            def restore_spacing(tensor: torch.Tensor) -> torch.Tensor:
-                return self._denormalize_spacing(tensor, denormalize_spacing)
-        else:
-            restore_spacing = denormalize_spacing
-
-        rebuild_indices_from_probs = (
-            preprocessing_spacing is not None
-            and not restore_after_postprocessing
-            and len(self._model_entries) == 1
-        )
-        prediction_indices_dtype = combined_indices.dtype
-        if preprocessing_spacing is not None:
-            restore_device = self._spacing_restore_device()
-            if restore_device.type == 'cuda':
-                def restore_label_spacing(tensor: torch.Tensor) -> torch.Tensor:
-                    return self._denormalize_spacing(
-                        tensor, denormalize_spacing, return_to_cpu=False)
-            else:
-                restore_label_spacing = restore_spacing
-
-        def restore_outputs_to_original(outputs: TensorDict) -> None:
-            restored_probs = restore_spacing(outputs[PRED_SEG_PROBS])
-            sample.volumes[PRED_SEG_PROBS] = denormalize_orientation(
-                restored_probs)
-
-            if rebuild_indices_from_probs:
-                restored_scores = sample.volumes[PRED_SEG_PROBS]
-                cfg = self._model_entries[0][1]
-                if not binary_mode and cfg.infer.segmentation_weights is not None:
-                    weights = torch.as_tensor(
-                        cfg.infer.segmentation_weights,
-                        dtype=restored_scores.dtype,
-                        device=restored_scores.device,
-                    ).reshape(-1, 1, 1, 1)
-                    restored_scores = restored_scores * weights
-                restored_indices = self._prediction_indices_from_one_hot(
-                    restored_scores,
-                    binary_mode=binary_mode,
-                    dtype=prediction_indices_dtype,
-                )
-            else:
-                restored_indices = outputs[PRED_SEG_INDICES]
-                if preprocessing_spacing is not None:
-                    if restore_device.type == 'cuda':
-                        restored_indices = restored_indices.to(
-                            restore_device, non_blocking=True)
-                    restored_indices = self._restore_prediction_indices_to_original_spacing(
-                        restored_indices,
-                        denormalize_spacing=restore_label_spacing,
-                        num_channels=restored_probs.shape[0],
-                        binary_mode=binary_mode,
-                        dtype=prediction_indices_dtype,
-                    ).to('cpu')
-                restored_indices = denormalize_orientation(restored_indices)
-            sample.volumes[PRED_SEG_INDICES] = restored_indices
-
-            sample.volumes[IMG] = denormalize_orientation(
-                restore_spacing(outputs[IMG]))
-            for key in predicted_edt_maps:
-                sample.volumes[key] = denormalize_orientation(
-                    restore_spacing(outputs[key]))
-
-        postprocessing_lung_mask: Optional[torch.Tensor] = None
-        if restore_after_postprocessing:
-            postprocessing_sample = PipelineSample(
-                volumes={
-                    **sample.volumes,
-                    **{key: value for key, value in pred_sample.items()
-                       if key != AFFINE},
-                },
-                affine=pred_sample[AFFINE],
-                attributes=sample.attributes,
-                segmentation_fnames=sample.segmentation_fnames,
-            )
-            postprocessing_lung_mask = precomputed_lung_mask
-        else:
-            restore_outputs_to_original(pred_sample)
-            postprocessing_sample = sample
-            if precomputed_lung_mask is not None:
-                if preprocessing_spacing is None:
-                    postprocessing_lung_mask = precomputed_lung_mask
-                else:
-                    postprocessing_lung_mask = self._restore_binary_mask(
-                        restore_spacing(precomputed_lung_mask.to(torch.float32)),
-                        dtype=precomputed_lung_mask.dtype,
-                    )
-                postprocessing_lung_mask = denormalize_orientation(
-                    postprocessing_lung_mask)
-
-        # Proactively release GPU memory before CuPy postprocessing
+    @staticmethod
+    def _validate_input_sample(sample: PipelineSample) -> None:
+        image = sample.volumes.get(IMG)
+        if not isinstance(image, torch.Tensor) or image.ndim != 4 or image.shape[0] != 1:
+            raise ValueError('CT must be a single 3D tensor with shape [1, D, H, W].')
+        if not (image.is_floating_point() or image.dtype in {
+                torch.int8, torch.int16, torch.int32, torch.int64,
+                torch.uint8, torch.uint16, torch.uint32, torch.uint64}):
+            raise TypeError('CT must have an integer or floating-point dtype.')
+        if not torch.isfinite(image).all():
+            raise ValueError('CT contains NaN or infinite values.')
+        # PyTorch does not implement min/max reductions for every integer
+        # storage dtype (notably UInt16 used by CTVolume).  This validation
+        # must not mutate the input or force the full prediction path to a
+        # different dtype.
+        validation_image = image if image.is_floating_point() else image.to(torch.int32)
+        if image.numel() == 0 or bool(validation_image.min() == validation_image.max()):
+            raise ValueError('CT pixels must not all have the same value.')
+        affine = sample.affine
+        if not isinstance(affine, torch.Tensor) or tuple(affine.shape) != (4, 4):
+            raise ValueError('CT affine must be a 4x4 tensor.')
         try:
-            memory_tracker.note_gpu_process_memory()
+            torch.linalg.inv(affine)
+        except RuntimeError as exc:
+            raise ValueError('CT affine must be invertible.') from exc
+        spacing = spacing_from_affine(affine)
+        if not all(math.isfinite(value) and value > 0 for value in spacing):
+            raise ValueError(f'CT affine has invalid voxel spacing: {spacing}.')
 
-            # Delete all intermediate GPU tensors that are no longer needed
-            del pred_sample
-            del combined_indices
-            del combined_probs
-            del preprocessed_sample
-            if 'result' in locals():
-                del result
-
-            torch.cuda.empty_cache()
-            import cupy as cp
-            cp.get_default_memory_pool().free_all_blocks()
-            cp.get_default_pinned_memory_pool().free_all_blocks()
-            if torch.cuda.is_available():
-                free_bytes, total_bytes = torch.cuda.mem_get_info()
-                allocated = torch.cuda.memory_allocated()
-                reserved = torch.cuda.memory_reserved()
-                pool_used = cp.get_default_memory_pool().used_bytes()
-                logging.info(
-                    'GPU memory before postprocessing: free=%.2fGB total=%.2fGB allocated=%.2fGB reserved=%.2fGB cupy_pool_used=%.2fGB',
-                    free_bytes / (1024 ** 3),
-                    total_bytes / (1024 ** 3),
-                    allocated / (1024 ** 3),
-                    reserved / (1024 ** 3),
-                    pool_used / (1024 ** 3),
-                )
-        except Exception as e:
-            logging.warning('Error during GPU memory cleanup: %s', e)
-
-        # Post process segmentation
-        if self.perform_postprocessing:
-            with log_duration('Postprocessing'):
-                postprocessing_sample = post_process_segmentation(
-                    postprocessing_sample,
-                    combined_segmentation_fnames,
-                    self.split_lesions_to_ccs,
-                    binary_mode,
-                    precomputed_lung_mask=postprocessing_lung_mask,
-                    device=self._device,
-                )
-            memory_tracker.note_gpu_process_memory()
-
-        if restore_after_postprocessing:
-            restore_outputs_to_original(postprocessing_sample.volumes)
-
-        if self.compute_centerlines:
-            with log_duration('computing centerlines'):
-                vessels_ind = get_label_index_from_fnames(
-                    combined_segmentation_fnames, 'vessel')
-
-                vessels_pred_np = sample.volumes[PRED_SEG_INDICES].detach().numpy()[
-                    0] == vessels_ind
-                path_finder = LungPathsFinder(target_map_boundary_dist=5.0,
-                                              is_distance_in_voxels=True,
-                                              endpoints_method=EndpointMethod.LOCAL_MAX_DIST,
-                                              target_method=TargetMethod.LUNG_SEG,
-                                              split_tree_to_ccs=True)
-
-                pleura_ind = get_label_index_from_fnames(
-                    combined_segmentation_fnames, 'lung')
-                lung_seg_np = sample.volumes[PRED_SEG_INDICES].detach().numpy()[
-                    0] == pleura_ind
-                results = path_finder.run(sample.volumes[IMG].detach().numpy()[0], vessels_pred_np, sample.affine.detach().numpy(),
-                                          lung_seg=lung_seg_np)
-                sample.vessel_volume_trees = results['volume_tree']
-
-            memory_tracker.note_gpu_process_memory()
-        total_elapsed = time.perf_counter() - total_start
-
-        print(memory_tracker.format_summary())
-        logging.info('Completed prediction pipeline in %.2fs', total_elapsed)
-
-    def _call_with_detectors(self, sample: PipelineSample) -> None:
-        """Append detector outputs after the unchanged regular-model pipeline."""
-        regular_entries = [entry for entry in self._model_entries if not self._is_detection_config(entry[1])]
-        detector_entries = [entry for entry in self._model_entries if self._is_detection_config(entry[1])]
-        combined_indices = combined_probs = None
-        combined_names: List[str] = []
-        records = []
-
-        if regular_entries:
-            # Reuse the established regular pipeline instead of maintaining a
-            # second normalization/FOV/cropping implementation for mixed runs.
-            regular_sample = PipelineSample(
-                volumes=dict(sample.volumes), affine=sample.affine, attributes=sample.attributes)
-            regular_pipeline = SegmentationPipeline(
-                self._device,
-                perform_postprocessing=self.perform_postprocessing,
-                compute_centerlines=False,
-                split_lesions_to_ccs=self.split_lesions_to_ccs,
-            )
-            regular_pipeline._model_entries = regular_entries
-            # Preserve the existing additional-model lung-bbox behavior.
-            regular_pipeline._additional_model_specs = [None] * max(len(regular_entries) - 1, 0)
-            regular_pipeline(regular_sample)
-            combined_indices = regular_sample.volumes[PRED_SEG_INDICES]
-            combined_probs = regular_sample.volumes[PRED_SEG_PROBS]
-            combined_names = list(regular_sample.segmentation_fnames)
-
-        for model, cfg, model_name in detector_entries:
-            pred_indices, pred_probs, evaluated_roi, detections = self._detector_predictor.predict(
-                model, cfg, sample, model_name=model_name, preceding_lung_mask=None)
-            if self.perform_postprocessing:
-                detector_sample = PipelineSample(
-                    volumes={
-                        **sample.volumes,
-                        PRED_SEG_INDICES: pred_indices,
-                        PRED_SEG_PROBS: pred_probs,
-                    },
-                    affine=sample.affine,
-                    attributes=sample.attributes,
-                    segmentation_fnames=cfg.data.segmentation_fnames,
-                    detections=detections,
-                )
-                detector_sample = post_process_segmentation(
-                    detector_sample,
-                    cfg.data.segmentation_fnames,
-                    self.split_lesions_to_ccs,
-                    binary_mode=False,
-                    precomputed_lung_mask=None,
-                    device=self._device,
-                )
-                self._update_detection_survival(
-                    detector_sample, cfg.data.segmentation_fnames)
-                pred_indices = detector_sample.volumes[PRED_SEG_INDICES]
-                pred_probs = detector_sample.volumes[PRED_SEG_PROBS]
-            records.extend(detections)
-            combined_indices, combined_probs, combined_names = self._output_merger.merge(
-                combined_indices, combined_probs, combined_names,
-                pred_indices, pred_probs, list(cfg.data.segmentation_fnames),
-                evaluated_region=evaluated_roi,
-            )
-
-        if combined_indices is None or combined_probs is None:
-            raise RuntimeError('No model outputs were produced during prediction.')
-        sample.volumes[PRED_SEG_INDICES] = combined_indices
-        sample.volumes[PRED_SEG_PROBS] = combined_probs
-        sample.segmentation_fnames = tuple(combined_names)
-        sample.detections = records
-
-        if self.compute_centerlines:
-            vessels_ind = get_label_index_from_fnames(combined_names, 'vessel')
-            pleura_ind = get_label_index_from_fnames(combined_names, 'lung')
-            if vessels_ind is not None and pleura_ind is not None:
-                path_finder = LungPathsFinder(
-                    target_map_boundary_dist=5.0,
-                    is_distance_in_voxels=True,
-                    endpoints_method=EndpointMethod.LOCAL_MAX_DIST,
-                    target_method=TargetMethod.LUNG_SEG,
-                    split_tree_to_ccs=True,
-                )
-                results = path_finder.run(
-                    sample.volumes[IMG].detach().numpy()[0],
-                    (sample.volumes[PRED_SEG_INDICES].detach().numpy()[0] == vessels_ind),
-                    sample.affine.detach().numpy(),
-                    lung_seg=(sample.volumes[PRED_SEG_INDICES].detach().numpy()[0] == pleura_ind),
-                )
-                sample.vessel_volume_trees = results['volume_tree']
+    @staticmethod
+    def _validate_reoriented_shape(image: torch.Tensor) -> None:
+        if image.shape[-1] < MIN_CT_SLICES:
+            raise ValueError(
+                f'CT is too small for prediction: requires at least {MIN_CT_SLICES} I-S slices, got {image.shape[-1]}.')
 
     @staticmethod
     def _update_detection_survival(sample: PipelineSample, segmentation_fnames: Sequence[str]) -> None:
@@ -558,33 +443,6 @@ class SegmentationPipeline:
                 all(sl.start < sl.stop for sl in slices)
                 and bool((labelmap[slices] == label).any())
             )
-
-    def _predict_segmentation_in_original_geometry(
-        self,
-        model: torch.nn.Module,
-        cfg: Config,
-        sample: PipelineSample,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        working, invert_orientation = normalize_orientation(
-            {IMG: sample.volumes[IMG], AFFINE: sample.affine}, cfg.data.orientation)
-        working[IMG] = standardize_HU_values(
-            working[IMG].squeeze(0), device=self._device).unsqueeze(0)
-        working, invert_spacing = normalize_spacing(working, cfg.data.spacing)
-        slices = tuple(slice(0, size) for size in working[IMG].shape[1:])
-        indices, probs = self._predict_on_bbox(
-            model,
-            working,
-            slices,
-            patch_size=cfg.data.patch_size,
-            min_blob_size_mmc=cfg.infer.min_blob_size_mmc,
-            background_down_weight_factor=cfg.infer.background_down_weight_factor,
-            binary_mode=cfg.train.binary_mode,
-            num_segmentation_channels=cfg.num_segmentation_channels,
-        )
-        return (
-            invert_orientation(invert_spacing(indices)).round().long(),
-            invert_orientation(invert_spacing(probs)).float(),
-        )
 
     def _predict_on_bbox(self,
                          model: torch.nn.Module,
@@ -676,6 +534,13 @@ class SegmentationPipeline:
             raise TypeError(
                 'SegmentationPipeline was initialized without any model+config paths.')
 
+        minimum_spacing = getattr(
+            self._model_entries[0][1].infer, 'minimum_inference_spacing', None)
+        if minimum_spacing is not None and not isinstance(minimum_spacing, (int, float)):
+            raise ValueError(
+                'infer.minimum_inference_spacing must be a scalar because '
+                'global resizing applies only to the I-S axis.')
+
         detection_positions = [index for index, (_, cfg, _) in enumerate(self._model_entries)
                                if self._is_detection_config(cfg)]
         if detection_positions and any(
@@ -685,31 +550,28 @@ class SegmentationPipeline:
                 'Detection-based models must be configured after regular segmentation models so they can use '
                 'the processed lung prediction as their ROI.')
 
-        regular_configs = [
-            cfg for _, cfg, _ in self._model_entries
-            if not self._is_detection_config(cfg)
-        ]
-        # Regular segmentation models share preprocessing. Detectors preprocess independently.
-        orientations = {cfg.data.orientation for cfg in regular_configs}
+        # Because preprocessing is shared across all segmentation models, they must agree on orientation.
+        orientations = {cfg.data.orientation for _,
+                        cfg, _ in self._model_entries}
 
         if len(orientations) > 1:
             raise ValueError(
                 f'Using multiple models with different orientations is unsupported when using shared preprocessing: {orientations}.')
 
-        spacings = {cfg.data.spacing for cfg in regular_configs}
+        spacings = {cfg.data.spacing for _, cfg, _ in self._model_entries if not self._is_detection_config(cfg)}
         if len(spacings) > 1:
             raise ValueError(
                 f'Using multiple models with different spacing is unsupported when using shared preprocessing: {spacings}.')
 
-        minimum_inference_spacings = {
-            self._minimum_inference_spacing_tuple(
-                getattr(cfg.infer, 'minimum_inference_spacing', None))
-            for cfg in regular_configs
-        }
-        if len(minimum_inference_spacings) > 1:
-            raise ValueError(
-                'Using multiple models with different minimum inference spacing is unsupported '
-                f'when using shared preprocessing: {minimum_inference_spacings}.')
+        #minimum_inference_spacings = {
+        #    self._minimum_inference_spacing_tuple(
+        #        getattr(cfg.infer, 'minimum_inference_spacing', None))
+        #    for _, cfg, _ in self._model_entries
+        #}
+        #if len(minimum_inference_spacings) > 1:
+        #    raise ValueError(
+        #        'Using multiple models with different minimum inference spacing is unsupported '
+        #        f'when using shared preprocessing: {minimum_inference_spacings}.')
 
     @staticmethod
     def _preprocessing_spacing(
@@ -826,7 +688,11 @@ class SegmentationPipeline:
             preprocessed_sample, denormalize_spacing = normalize_spacing(
                 sample_for_spacing, spacing)
         preprocessed_sample = {
-            key: value.to('cpu', non_blocking=True)
+            # The CPU copy is consumed immediately by HU standardization.  A
+            # non-blocking CUDA-to-CPU copy can expose a partially transferred
+            # tensor here, yielding stale/zero voxel values and invalid
+            # percentiles.  Complete this boundary synchronously.
+            key: value.to('cpu', non_blocking=False)
             if isinstance(value, torch.Tensor)
             else value
             for key, value in preprocessed_sample.items()
@@ -848,8 +714,32 @@ class SegmentationPipeline:
         with torch.no_grad():
             restored = denormalize_spacing(tensor_for_restore)
         if restore_device.type == 'cuda' and return_to_cpu:
-            return restored.to('cpu')
+            return restored.to('cpu', non_blocking=True)
         return restored
+
+    @staticmethod
+    def _upsample_probability_fp8(
+            probability: torch.Tensor,
+            output_shape: Tuple[int, int, int],
+    ) -> torch.Tensor:
+        """Restore a probability map using FP8 nearest-neighbour indexing.
+
+        PyTorch does not implement ``interpolate`` for FP8 tensors.  Indexing
+        does, so this keeps the probability payload in FP8 throughout the
+        upsampling operation without introducing a float32 interpolation
+        buffer.  Nearest-neighbour restoration is appropriate for this
+        per-detection confidence/debug map.
+        """
+        probability = probability.to(torch.float8_e4m3fn)
+        for axis, target_size in enumerate(output_shape, start=1):
+            source_size = probability.shape[axis]
+            indices = torch.div(
+                torch.arange(target_size, device=probability.device) * source_size,
+                target_size,
+                rounding_mode='floor',
+            )
+            probability = probability.index_select(axis, indices)
+        return probability
 
     @staticmethod
     def _prediction_indices_from_one_hot(
@@ -882,12 +772,25 @@ class SegmentationPipeline:
             denormalize_spacing,
             num_channels: int,
             binary_mode: bool,
+            original_spatial_shape: Optional[Tuple[int, int, int]] = None,
             dtype: torch.dtype = torch.uint8,
     ) -> torch.Tensor:
         if binary_mode:
             restored_pred_indices = denormalize_spacing(
                 pred_indices.to(torch.float32))
             return cls._restore_binary_mask(restored_pred_indices, dtype=dtype)
+
+        if original_spatial_shape is not None:
+            # The shared inference geometry only changes voxel spacing after it
+            # has been normalized to RAS.  Restore discrete labels directly
+            # with nearest-neighbor interpolation rather than expanding to a
+            # float32 one-hot volume, which can exceed GPU memory on thin-slice
+            # scans.
+            return torch.nn.functional.interpolate(
+                pred_indices.unsqueeze(0).to(torch.float32),
+                size=original_spatial_shape,
+                mode='nearest',
+            ).squeeze(0).to(dtype)
 
         restored_pred_one_hot = denormalize_spacing(
             cls._prediction_one_hot_from_indices(
@@ -924,6 +827,13 @@ class SegmentationPipeline:
         model_cfg = None
 
         if (model is not None) and (config is not None):
+            if not isinstance(config, Config) and not isinstance(model, (SegmentationModule, CPMNetV2Module)):
+                config_stem = Path(config).stem
+                model_stem = Path(model).stem
+                if config_stem != model_stem:
+                    raise ValueError(
+                        f'Config and weights filenames must match except for extension: '
+                        f'{Path(config).name!r} != {Path(model).name!r}.')
             if not isinstance(config, Config):
                 cfg = Config.from_path(
                     config,

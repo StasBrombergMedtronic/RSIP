@@ -50,8 +50,9 @@ def download_model(experiment_name: str, output_directory: Optional[StrPath] = N
     output_directory: Path = Path(output_directory)
     output_directory.mkdir(parents=True, exist_ok=True)
 
-    dst_model_path = output_directory.joinpath('lightning.ckpt')
-    dst_config_path = output_directory.joinpath('config.json')
+    # Keep downloaded artifacts identifiable by their ClearML experiment name.
+    dst_model_path = output_directory.joinpath(f'{experiment_name}.ckpt')
+    dst_config_path = output_directory.joinpath(f'{experiment_name}.json')
     shutil.copy(src_model_path, dst_model_path)
     write_json(dst_config_path, config, sort_keys=True)
 

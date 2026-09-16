@@ -6,6 +6,21 @@ from rsip.src.modules import multi_model_prediction_merge as merge_module
 from rsip.src.modules.multi_model_prediction_merge import LungBboxPlanner, ModelOutputMerger
 
 
+def test_active_merger_supports_filename_style_lesion_labels_and_defers_lesions():
+    merger = ModelOutputMerger(['lung_tissue_seg.nii.gz', 'lesion_seg.nii.gz'])
+    lesion_indices = torch.tensor([[[[0, 1]]]], dtype=torch.uint8)
+    roi = torch.ones_like(lesion_indices, dtype=torch.bool)
+
+    merged = merger.merge(None, lesion_indices, ['lesion_seg.nii.gz'], roi)
+
+    # Lesions are intentionally omitted from the ordinary merge and applied
+    # by SegmentationPipeline after every model has completed.
+    assert not merged.any()
+    assert merger.label_id('lesion') == 2
+    assert merger.lesion_mask(lesion_indices, ['lesion_seg.nii.gz']).equal(
+        lesion_indices.eq(1))
+
+
 def test_model_output_merger_returns_existing_outputs_when_model_has_no_update_region():
     merger = ModelOutputMerger()
     combined_indices = torch.ones((1, 2, 2, 2), dtype=torch.uint8)
@@ -51,6 +66,31 @@ def test_model_output_merger_appends_new_labels_and_updates_background_probabili
     assert merged_probs.shape[0] == 3
     assert merged_probs[2, 1, 1, 1].item() == 0.75
     assert merged_probs[0, 1, 1, 1].item() == 0.25
+
+
+def test_model_output_merger_can_merge_labels_without_detector_probabilities():
+    merger = ModelOutputMerger()
+    combined_indices = torch.zeros((1, 2, 2, 2), dtype=torch.uint8)
+    combined_probs = torch.zeros((2, 2, 2, 2), dtype=torch.float32)
+    combined_probs[0] = 1.0
+    model_indices = torch.zeros_like(combined_indices)
+    model_indices[0, 1, 1, 1] = 1
+    roi = torch.ones((1, 2, 2, 2), dtype=torch.bool)
+
+    merged_indices, merged_probs, merged_names = merger.merge(
+        combined_indices,
+        combined_probs,
+        ["lung_tissue_seg.nii.gz"],
+        model_indices,
+        None,
+        ["lesions_seg.nii.gz"],
+        evaluated_region=roi,
+    )
+
+    assert merged_names == ["lung_tissue_seg.nii.gz", "lesions_seg.nii.gz"]
+    assert merged_indices[0, 1, 1, 1].item() == 2
+    assert merged_probs.shape[0] == 3
+    assert merged_probs[2].eq(0).all()
 
 
 def test_model_output_merger_updates_existing_label_probability():

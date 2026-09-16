@@ -77,7 +77,7 @@ def rand_gaussian_noise(inp: TensorDict, **kwargs) -> None:
         allow_missing_keys=True,
         **kwargs,
     )
-    out = _apply_to_batch(transform, inp)
+    out = _apply_to_batch(transform, inp, used_keys=[IMG])
     inp.update(out)
 
 
@@ -88,7 +88,7 @@ def rand_gaussian_smooth(inp: TensorDict, **kwargs) -> None:
         allow_missing_keys=True,
         **kwargs,
     )
-    out = _apply_to_batch(transform, inp)
+    out = _apply_to_batch(transform, inp, used_keys=[IMG])
     inp.update(out)
 
 
@@ -99,7 +99,7 @@ def rand_adjust_contrast(inp: TensorDict, **kwargs) -> None:
         allow_missing_keys=True,
         **kwargs,
     )
-    out = _apply_to_batch(transform, inp)
+    out = _apply_to_batch(transform, inp, used_keys=[IMG])
     inp.update(out)
 
 
@@ -372,9 +372,16 @@ def _stack_batched_outputs(batch: TensorDict, outputs: Sequence[TensorDict], ten
         updated[key] = torch.stack(tensors, dim=0)
     return updated
 
-def _apply_to_batch(transform: Callable[[TensorDict], TensorDict], batch: TensorDict) -> TensorDict:
+def _apply_to_batch(
+    transform: Callable[[TensorDict], TensorDict],
+    batch: TensorDict,
+    used_keys: Optional[Sequence[str]] = None,
+) -> TensorDict:
     # Convert from dict of batched tensors to a list of dicts of unbatched tensors
-    tensor_keys = [key for key, value in batch.items() if torch.is_tensor(value)]
+    tensor_keys = [
+        key for key, value in batch.items()
+        if torch.is_tensor(value) and (used_keys is None or key in used_keys)
+    ]
     if not tensor_keys:
         raise ValueError("Expected at least one tensor in batch for augmentation.")
     batch_size = batch[tensor_keys[0]].shape[0]

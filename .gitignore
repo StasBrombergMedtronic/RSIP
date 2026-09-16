@@ -1,4 +1,6 @@
+AGENTS.md
 .env
+AGENTS.md
 __pycache__
 .idea
 debug/*
@@ -14,3 +16,5 @@ rsip/third_party/*
 large_test_files/*
 .coverage
 .codex_condarc
+benchmark_inputs
+models

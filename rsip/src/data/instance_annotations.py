@@ -5,6 +5,7 @@ from typing import Any, Literal, Mapping, Sequence
 
 import numpy as np
 
+from rsip.src.utils.volumes.lesion_filtering import measure_lesion_component
 from rsip.src.utils.nrrd_io import (
     NrrdSegment,
     extract_segment_mask,
@@ -107,11 +108,16 @@ def measure_instance(mask: np.ndarray, affine: np.ndarray) -> InstanceMeasuremen
         return InstanceMeasurements(0.0, 0.0, 0.0)
     spacing = np.linalg.norm(np.asarray(affine)[:3, :3], axis=0)
     extents = (coords.max(axis=0) - coords.min(axis=0) + 1) * spacing
-    ordered = np.sort(extents)[::-1]
+    measurement = measure_lesion_component(
+        label_id=0,
+        voxel_count=int(mask.sum()),
+        axis_lengths_mm=extents,
+        voxel_volume_mm3=float(np.prod(spacing)),
+    )
     return InstanceMeasurements(
-        major_axis_mm=float(ordered[0]),
-        minor_axis_mm=float(ordered[-1]),
-        volume_mm3=float(mask.sum() * np.prod(spacing)),
+        major_axis_mm=measurement.major_axis_mm,
+        minor_axis_mm=measurement.minor_axis_mm,
+        volume_mm3=measurement.volume_mm3,
     )
 
 

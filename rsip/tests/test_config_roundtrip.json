@@ -66,6 +66,7 @@
             "lesions_seg.nii.gz": 1
         },
         "num_bg_patches": 4,
+        "lower_sampling": 2,
         "num_offline_augs": 2,
         "min_voxel_count": 25,
         "sample_weights_fname": "custom-class-weights.json",

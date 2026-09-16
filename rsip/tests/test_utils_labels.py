@@ -21,12 +21,6 @@ def test_get_label_index_from_fnames_returns_none_when_missing():
     assert get_label_index_from_fnames(segmentation_fnames, ("airway", "bronch")) is None
 
 
-def test_get_label_index_from_fnames_treats_exact_nodule_name_as_lesion():
-    segmentation_fnames = ["not_nodule_seg.nii.gz", "nodule_seg.nii.gz"]
-
-    assert get_label_index_from_fnames(segmentation_fnames, "lesion") == 2
-
-
 def test_get_label_index_from_fnames_honors_background_offset():
     segmentation_fnames = ["lung_mask.nii.gz", "vessel_seg.nii.gz"]
 

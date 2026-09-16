@@ -13,6 +13,30 @@ _FOV_KERNEL = torch.as_tensor(_FOV_STRUCTURE_2D, dtype=torch.float32)
 _MAX_QUANTILE_SAMPLES = int(1e6)
 
 
+def _print_hu_standardization_gpu_state(stage: str, volume: torch.Tensor) -> None:
+    """Emit case-level CUDA/CuPy state for investigating inference failures."""
+    if not volume.is_cuda:
+        return
+    device_index = volume.device.index or 0
+    try:
+        free_bytes, total_bytes = torch.cuda.mem_get_info(device_index)
+        torch_allocated = torch.cuda.memory_allocated(device_index)
+        torch_reserved = torch.cuda.memory_reserved(device_index)
+        with cp.cuda.Device(device_index):
+            cupy_pool = cp.get_default_memory_pool()
+            cupy_used = cupy_pool.used_bytes()
+            cupy_total = cupy_pool.total_bytes()
+        print(
+            f'HU standardization GPU state ({stage}): device=cuda:{device_index}, '
+            f'torch_allocated={torch_allocated}, torch_reserved={torch_reserved}, '
+            f'cuda_free={free_bytes}/{total_bytes}, cupy_used={cupy_used}, '
+            f'cupy_total={cupy_total}',
+            flush=True,
+        )
+    except Exception as exc:  # pragma: no cover - diagnostic output must not affect inference.
+        print(f'HU standardization GPU-state logging failed ({stage}): {exc}', flush=True)
+
+
 def standardize_HU_values(
     volume: torch.Tensor,
     ref_p5: int = -1023,
@@ -35,6 +59,14 @@ def standardize_HU_values(
         raise RuntimeError(f"Requested CUDA device {target_device} but CUDA is unavailable.")
 
     working = volume.to(dtype=torch.float32, device=target_device, non_blocking=True)
+    minimum, maximum = torch.aminmax(working)
+    print(
+        f'HU standardization input: shape={tuple(working.shape)}, dtype={working.dtype}, '
+        f'device={working.device}, min={float(minimum.item())}, max={float(maximum.item())}, '
+        f'torch_seed={torch.initial_seed()}',
+        flush=True,
+    )
+    _print_hu_standardization_gpu_state('before_percentiles', working)
 
     p5, p95 = _compute_percentiles(working)
 
@@ -98,12 +130,30 @@ def _compute_percentiles(
         raise ValueError("No voxels remain after HU filtering for percentile estimation.")
 
     filtered = filtered.flatten()
+    filtered_min, filtered_max = torch.aminmax(filtered)
+    filtered_zero_count = int(torch.count_nonzero(filtered == 0).item())
+    print(
+        f'HU percentile population: crop_voxels={cropped.numel()}, '
+        f'eligible_voxels={filtered.numel()}, eligible_min={float(filtered_min.item())}, '
+        f'eligible_max={float(filtered_max.item())}, zero_voxels={filtered_zero_count}, '
+        f'zero_fraction={filtered_zero_count / filtered.numel():.8f}',
+        flush=True,
+    )
     if filtered.numel() > _MAX_QUANTILE_SAMPLES:
         idx = torch.randint(0, filtered.numel(), (_MAX_QUANTILE_SAMPLES,), device=filtered.device)
         filtered = filtered.index_select(0, idx)
 
+    sampled_zero_count = int(torch.count_nonzero(filtered == 0).item())
+    print(
+        f'HU percentile sample: sample_voxels={filtered.numel()}, '
+        f'zero_voxels={sampled_zero_count}, '
+        f'zero_fraction={sampled_zero_count / filtered.numel():.8f}',
+        flush=True,
+    )
+
     quantiles = torch.tensor([0.05, 0.95], device=filtered.device, dtype=filtered.dtype)
     p5, p95 = torch.quantile(filtered, quantiles)
+    _print_hu_standardization_gpu_state('after_percentiles', data)
     return float(p5.item()), float(p95.item())
 
 

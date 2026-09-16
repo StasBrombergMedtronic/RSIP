@@ -14,4 +14,3 @@ class NetType(str, Enum):
 	UNEXT = 'unext'
 	UNEXT_SMALL = 'unext_s'
 	CPM_NET_V2 = 'cpmnetv2'
-

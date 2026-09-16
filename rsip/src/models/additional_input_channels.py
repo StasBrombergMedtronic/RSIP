@@ -1,11 +1,27 @@
-from typing import Sequence, Tuple, Any
+from typing import Any, Mapping, Sequence, Tuple
 
 import torch
 
 from rsip.src.utils.pytorch.vesselness_torch import frangi_multiscale_gpu
 
 
-def build_ct_mip_channel(tensor: torch.Tensor,
+def build_context_patch_channel(batch: Mapping[str, Any], tensor: torch.Tensor) -> torch.Tensor:
+    """Return the prepared downsampled context CT patch as one input channel."""
+    from rsip.src.data import CONTEXT_IMG
+    from rsip.src.utils.volumes import normalize_ct_intensities
+
+    if CONTEXT_IMG not in batch:
+        raise ValueError('Configured context-patch additional input is missing context-image.')
+    context = batch[CONTEXT_IMG].clone().to(torch.float32)
+    if context.shape != tensor.shape:
+        raise ValueError(
+            'Context patch input must match the local CT patch shape, '
+            f'got {tuple(context.shape)} and {tuple(tensor.shape)}.')
+    context[:, 0, ...] = normalize_ct_intensities(context[:, 0, ...])
+    return context
+
+
+def build_ct_mip_channel(_batch: Mapping[str, Any], tensor: torch.Tensor,
                          mip_dimensions: Sequence[int] = (2,),
                          mip_kernel_size: int = 3) -> torch.Tensor:
     if tensor.ndim != 5:
@@ -27,7 +43,9 @@ def build_ct_mip_channel(tensor: torch.Tensor,
         mip = torch.nn.functional.max_pool3d(ct_channel, kernel_size=kernel, stride=1, padding=padding)
         mip_channels.append(mip)
 
-    return torch.cat(mip_channels, dim=1)
+    # A builder contributes exactly one input-sized tensor.  Combine requested
+    # projections instead of changing the channel count.
+    return torch.amax(torch.stack(mip_channels, dim=0), dim=0)
 
 
 def _mip_kernel_from_dimension(dim: int, kernel_size: int) -> Tuple[int, int, int]:
@@ -36,7 +54,7 @@ def _mip_kernel_from_dimension(dim: int, kernel_size: int) -> Tuple[int, int, in
     return tuple(kernel)
 
 
-def build_frangi_channel(tensor: torch.Tensor,
+def build_frangi_channel(_batch: Mapping[str, Any], tensor: torch.Tensor,
                           frangi_sigmas: Sequence[float] = (1.0, 2.0),
                           frangi_invert_output: bool = False,
                           frangi_black_vesselness: bool = False) -> torch.Tensor:
@@ -63,6 +81,10 @@ def build_frangi_channel(tensor: torch.Tensor,
     return torch.stack(frangi_maps, dim=0).unsqueeze(1)
 
 
+# Older Lightning checkpoints pickle these callables as the ``channel_count``
+# attributes of their configured builders.  Keep the module-level names and
+# attributes so those checkpoints remain loadable after the builder API gained
+# the batch argument.
 def _ct_mip_channel_count(*, mip_dimensions: Sequence[int] = (2,), **_: Any) -> int:
     return len(tuple(mip_dimensions))
 

@@ -3,6 +3,7 @@ import torch
 from rsip.src.data.augmentations import (
     SPATIAL_AUG_KEYS,
     SPATIAL_AUG_MODES,
+    _apply_to_batch,
     rand_3d_elastic,
     rand_flip,
     simulate_low_resolution,
@@ -44,6 +45,23 @@ def test_spatial_augmentation_keys_and_modes_stay_in_lockstep():
     assert SPATIAL_AUG_KEYS == [IMG, CONTEXT_IMG, TRUE_SEG_INDICES, FINE_STRUCTURE_MASK, PLEURA_EDGE_DISTANCE_MAP, PLEURA_SIGNED_EDT_DISTANCE_MAP, AIRWAY_SIGNED_EDT_DISTANCE_MAP, VESSEL_SIGNED_EDT_DISTANCE_MAP]
     assert SPATIAL_AUG_MODES == ["bilinear", "bilinear", "nearest", "nearest", "bilinear", "bilinear", "bilinear", "bilinear"]
     assert len(SPATIAL_AUG_KEYS) == len(SPATIAL_AUG_MODES)
+
+
+def test_apply_to_batch_can_limit_the_tensors_given_to_the_transform():
+    boxes = torch.zeros((2, 7), dtype=torch.float32)
+    batch = {
+        IMG: torch.zeros((1, 1, 5, 6, 7), dtype=torch.float32),
+        'detection-boxes': boxes,
+    }
+
+    updated = _apply_to_batch(
+        lambda sample: {IMG: sample[IMG] + 1},
+        batch,
+        used_keys=[IMG],
+    )
+
+    assert torch.equal(updated[IMG], torch.ones_like(batch[IMG]))
+    assert updated['detection-boxes'] is boxes
 
 
 def test_rand_flip_applies_the_same_spatial_transform_to_true_seg_and_fine_mask():

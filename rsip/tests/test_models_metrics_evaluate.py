@@ -1033,9 +1033,12 @@ def _patch_prediction_dependencies(monkeypatch, predict_calls: list, saved_nifti
         def numpy(self):
             return np.eye(4)
 
-    def fake_predict(**kwargs):
-        predict_calls.append(kwargs)
-        return np.zeros((2, 2, 2), dtype=np.uint8)
+    def fake_predict(*args):
+        predict_calls.append(args)
+        return (
+            np.zeros((2, 2, 2), dtype=np.uint8),
+            np.zeros((2, 2, 2), dtype=np.float32),
+        )
 
     def fake_convert(_ctvolume):
         return None, FakeAffine()
@@ -1047,7 +1050,7 @@ def _patch_prediction_dependencies(monkeypatch, predict_calls: list, saved_nifti
     monkeypatch.setattr(
         metrics_eval, 'CTVolumeDataLoader', FakeCTVolumeDataLoader)
     monkeypatch.setattr(
-        metrics_eval, 'predict_from_ctvolume_and_model_path', fake_predict)
+        metrics_eval, '_predict_benchmark_case_with_probability', fake_predict)
     monkeypatch.setattr(
         metrics_eval, 'convert_ctvolume_to_volume_and_affine', fake_convert)
     monkeypatch.setattr(metrics_eval, 'save_nifti_np', fake_save_nifti_np)

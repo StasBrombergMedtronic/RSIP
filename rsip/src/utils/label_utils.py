@@ -23,8 +23,7 @@ def get_label_index_from_fnames(segmentation_fnames: Sequence[str],
 
     for idx, name in enumerate(segmentation_fnames):
         name_lower = name.lower()
-        if (any(keyword in name_lower for keyword in lowered_keywords)
-                or ('lesion' in lowered_keywords and _label_match_key(name) == 'nodule')):
+        if any(keyword in name_lower for keyword in lowered_keywords):
             return idx + background_offset
 
     return None

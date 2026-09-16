@@ -288,6 +288,7 @@ class DataConfig(ConfigBase):
     spacing: Optional[Tuple[float, float, float]]
     num_patches_per_label: Optional[Dict[str, int]] = None
     num_bg_patches: Optional[int] = None
+    lower_sampling: Optional[int] = None
     num_offline_augs: int = 0
     min_voxel_count: int = 10
     sample_weights_fname: str = 'class-weights.json'
@@ -324,6 +325,12 @@ class DataConfig(ConfigBase):
     def _validate_context_patch_scale(self):
         self.context_patch_scale = normalize_context_patch_scale(
             self.context_patch_scale)
+        return self
+
+    @model_validator(mode='after')
+    def _validate_lower_sampling(self):
+        if self.lower_sampling is not None and self.lower_sampling < 0:
+            raise ValueError('lower_sampling must be non-negative.')
         return self
 
     @model_validator(mode='after')
@@ -372,11 +379,7 @@ class AdditionalInputConfig(ConfigBase):
     builder_kwargs: Dict[str, Any] = Field(default_factory=dict)
     preprocess_with_conv: bool = False
 
-    _builder_callable: Callable[[torch.Tensor],
-                                torch.Tensor] = PrivateAttr(default=None)
-    _builder_kwargs: Dict[str, Any] = PrivateAttr(default_factory=dict)
-    _channel_count_fn: Optional[Union[Callable[..., int], int]] = PrivateAttr(
-        default=None)
+    _builder_callable: Callable[..., torch.Tensor] = PrivateAttr(default=None)
 
     @model_validator(mode='before')
     @classmethod
@@ -408,29 +411,19 @@ class AdditionalInputConfig(ConfigBase):
 
         func = getattr(import_module(self.builder_module), self.builder_name)
         self._builder_callable = partial(func, **builder_kwargs)
-        self._builder_kwargs = builder_kwargs
 
-        channel_counter = getattr(func, 'channel_count', None)
-        if channel_counter is None:
-            raise ValueError(
-                f'Additional input builder "{self.builder_module}.{self.builder_name}" must expose a "channel_count" attribute.')
-        self._channel_count_fn = channel_counter
-
-    def build(self, tensor: torch.Tensor) -> torch.Tensor:
+    def build(self, batch: Dict[str, Any], tensor: torch.Tensor) -> torch.Tensor:
         if self._builder_callable is None:
             raise RuntimeError(
                 f'Additional input builder "{self.builder_module}.{self.builder_name}" was not initialized.')
-        return self._builder_callable(tensor)
+        return self._builder_callable(batch, tensor)
 
-    def channel_count(self) -> int:
-        if self._channel_count_fn is None:
-            raise RuntimeError(
-                f'Additional input builder "{self.builder_module}.{self.builder_name}" is missing channel count metadata.')
-
-        counter = self._channel_count_fn
-        if callable(counter):
-            return int(counter(**self._builder_kwargs))
-        return int(counter)
+    @property
+    def is_context_patch_channel(self) -> bool:
+        return (
+            self.builder_module == 'rsip.src.models.additional_input_channels'
+            and self.builder_name == 'build_context_patch_channel'
+        )
 
 
 class NetConfig(ConfigBase):
@@ -449,7 +442,6 @@ class NetConfig(ConfigBase):
 
 class TrainConfig(ConfigBase):
     max_num_train_cases: Optional[int] = None
-    max_num_clearml_test_cases: Optional[int] = Field(default=None, gt=0)
     max_epochs: int
     train_ratio: float
     lr: float
@@ -473,6 +465,25 @@ class TrainConfig(ConfigBase):
     instance_sampling: Optional[DynamicObject[Any]] = None
     # ``None`` deliberately means "use the data module's established default".
     num_workers: Optional[int] = None
+
+    full_scan_metrics_every_n_epochs: int = Field(
+        default=1,
+        gt=0,
+        description=(
+            'Run ClearML full-scan prediction metrics every N completed epochs. '
+            'For example, 10 runs at epochs 9, 19, 29, and so on.'
+        ),
+    )
+    use_lung_gt_in_full_scan_clearml_callback: bool = Field(
+        default=False,
+        description=(
+            'For detection training only, crop ClearML full-scan callback inputs '
+            'to the verified sibling lung_tissue_seg.nii.gz mask before prediction. '
+            'Metrics and uploaded callback predictions remain in crop geometry; '
+            'this does not affect normal inference.'
+        ),
+    )
+
     scheduler: Optional[DynamicFunction[..., Any]] = None
     periodic_checkpoints: Optional[PeriodicCheckpointsConfig] = None
 
@@ -484,8 +495,11 @@ class TrainConfig(ConfigBase):
                 data.pop(name, None)
         if self.num_workers is None:
             data.pop('num_workers', None)
-        if self.max_num_clearml_test_cases is None:
-            data.pop('max_num_clearml_test_cases', None)
+
+        if 'full_scan_metrics_every_n_epochs' not in self.model_fields_set:
+            data.pop('full_scan_metrics_every_n_epochs', None)
+        if 'use_lung_gt_in_full_scan_clearml_callback' not in self.model_fields_set:
+            data.pop('use_lung_gt_in_full_scan_clearml_callback', None)
         if 'freeze_detection' not in self.model_fields_set:
             data.pop('freeze_detection', None)
         return data
@@ -509,6 +523,8 @@ class TrainConfig(ConfigBase):
                 )
         if self.num_workers is not None and self.num_workers < 0:
             raise ValueError('train.num_workers must be non-negative.')
+        if self.full_scan_metrics_every_n_epochs <= 0:
+            raise ValueError('train.full_scan_metrics_every_n_epochs must be positive.')
 
         return self
 
@@ -537,7 +553,7 @@ class InferenceConfig(ConfigBase):
             'Optional prediction-time voxel spacing floor. When data.spacing is '
             'null and an input scan has any spacing value below this floor, the '
             'scan is resampled only on those axes before inference and outputs '
-            'are restored to the original grid after postprocessing. '
+            'are restored to the original grid before saving/postprocessing. '
             'A scalar value applies to the third spacing coordinate only.'
         ),
     )
@@ -661,8 +677,35 @@ class Config(ConfigBase):
     def num_output_channels(self) -> int:
         return self.num_segmentation_channels + self.net.auxiliary_output_channels
 
+    @property
+    def uses_context_patch_input(self) -> bool:
+        return any(channel.is_context_patch_channel
+                   for channel in self.net.additional_input_channels)
+
     @model_validator(mode='after')
     def _validate_binary_mode(self, info: ValidationInfo):
+        context_channel_count = sum(
+            channel.is_context_patch_channel
+            for channel in self.net.additional_input_channels)
+        if context_channel_count > 1:
+            raise ValueError(
+                'net.additional_input_channels may contain build_context_patch_channel only once.')
+        if context_channel_count and self.data.context_patch_scale is None:
+            raise ValueError(
+                'net.additional_input_channels requests build_context_patch_channel, but '
+                'data.context_patch_scale is null. Set context_patch_scale so preparation '
+                'can generate context-image files.')
+        if self.data.context_patch_scale is not None and not context_channel_count:
+            import warnings
+            warnings.warn(
+                'data.context_patch_scale generates prepared context-image files but no '
+                'build_context_patch_channel appears in net.additional_input_channels; '
+                'the context input will not be used. Add '
+                '["rsip.src.models.additional_input_channels", '
+                '"build_context_patch_channel", {}] to enable it.',
+                UserWarning,
+                stacklevel=2,
+            )
         if self.train.binary_mode and len(self.output_segmentation_fnames) != 1:
             raise ValueError(
                 'train.binary_mode=True requires exactly one model output segmentation label. '
@@ -692,7 +735,7 @@ class Config(ConfigBase):
         has_scalar_loss = any(isinstance(weight, (int, float)) for weight, _ in self.train.losses)
         if is_detection:
             if not is_cpmnet:
-                raise ValueError('data.pipeline_kind="detection-based" currently requires net.net_type="CPMNetV2".')
+                raise ValueError('data.pipeline_kind="detection-based" requires CPMNetV2.')
             if self.data.target_segmentation_fnames is not None:
                 raise ValueError('Instance detection does not support data.target_segmentation_fnames; use data.segmentation_fnames for all detector classes.')
             required = detection_fields
@@ -713,9 +756,19 @@ class Config(ConfigBase):
             ]
             if not scalar_losses:
                 raise ValueError('Instance detection requires at least one scalar CPMDetectionLoss entry.')
-            from rsip.src.models.cpmnetv2 import CPMDetectionLoss
-            if any(not isinstance(loss, CPMDetectionLoss) for loss in scalar_losses):
-                raise ValueError('Scalar detection loss entries must instantiate CPMDetectionLoss.')
+            from rsip.src.models.cpmnetv2 import CPMDetectionLoss, DetectionSegmentationConsistencyLoss
+            if not any(isinstance(loss, CPMDetectionLoss) for loss in scalar_losses):
+                raise ValueError('Instance detection requires at least one scalar CPMDetectionLoss entry.')
+            if any(not isinstance(loss, (CPMDetectionLoss, DetectionSegmentationConsistencyLoss))
+                   for loss in scalar_losses):
+                raise ValueError(
+                    'Scalar detection losses must instantiate CPMDetectionLoss or '
+                    'DetectionSegmentationConsistencyLoss.')
+            if (any(isinstance(loss, DetectionSegmentationConsistencyLoss) for loss in scalar_losses)
+                    and not (is_cpmnet and has_segmentation_head)):
+                raise ValueError(
+                    'DetectionSegmentationConsistencyLoss requires CPMNetV2 with '
+                    'net.net_kwargs.segmentation_head.')
             if has_segmentation_head:
                 if self.infer.mask_refinement is None:
                     raise ValueError('CPMNetV2 segmentation_head requires infer.mask_refinement.')
@@ -780,6 +833,17 @@ class Config(ConfigBase):
                 raise ValueError('CPMNetV2 net.net_kwargs.first_stride must contain three positive integers.')
             if any(patch % (stride * 8) for patch, stride in zip(self.data.patch_size, first_stride)):
                 raise ValueError('CPMNetV2 data.patch_size must be divisible by first_stride * 8 on every axis.')
+            downsample_rate = self.net.net_kwargs.get('downsample_rate', 4)
+            if downsample_rate not in {1, 2, 4}:
+                raise ValueError('CPMNetV2 net.net_kwargs.downsample_rate must be one of 1, 2, or 4.')
+            # Old project configs and Lightning hparams predate this field.
+            # Preserve their full-width rate-1 architecture by default.
+            reduce_largest_feature_map_rate = self.net.net_kwargs.setdefault(
+                'reduce_largest_feature_map_rate', 1.0)
+            if not isinstance(reduce_largest_feature_map_rate, (int, float)) or not 0.0 < reduce_largest_feature_map_rate <= 1.0:
+                raise ValueError(
+                    'CPMNetV2 net.net_kwargs.reduce_largest_feature_map_rate '
+                    'must be in (0, 1].')
         uses_edge_loss = any(
             getattr(loss, 'distance_map_key', None) == PLEURA_EDGE_DISTANCE_MAP
             for weight, (_, loss, _) in self.train.losses if not isinstance(weight, (int, float))

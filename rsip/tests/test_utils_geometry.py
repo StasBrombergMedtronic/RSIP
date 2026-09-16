@@ -5,6 +5,7 @@ pytest.importorskip("cupy")
 
 from rsip.src.utils.geometry import (
     iter_patch_centers_covering_segmentation,
+    sample_points_in_lower_anatomical_region,
     sample_points_on_segmentation,
     world_to_image_coordinates,
     world_to_image_size,
@@ -86,6 +87,26 @@ def test_sample_points_on_segmentation_skips_empty_labels_and_subsamples(monkeyp
     )
 
     assert result == [(1, 1, 1)]
+
+
+@pytest.mark.parametrize(
+    ('affine_scale', 'expected_range'),
+    [(1, range(0, 2)), (-1, range(4, 6))],
+)
+def test_sample_points_in_lower_anatomical_region_respects_inferior_direction(
+        affine_scale, expected_range):
+    torch.manual_seed(0)
+    affine = torch.eye(4)
+    affine[2, 2] = affine_scale
+
+    result = sample_points_in_lower_anatomical_region(
+        image_shape=(4, 5, 6),
+        num_points=10,
+        lower_anatomical_fraction=1 / 3,
+        affine=affine,
+    )
+
+    assert all(point[2] in expected_range for point in result)
 
 
 def test_iter_patch_centers_covering_segmentation_yields_sparse_covering_points():

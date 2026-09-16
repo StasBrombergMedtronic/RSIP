@@ -17,7 +17,7 @@ from rsip.src.utils.sample_weights_utils import (default_case_weights,
                                                  is_zero_weight_vector,
                                                  parse_case_weight_csv,
                                                  write_case_weight_mapping)
-from rsip.src.data import prepare_case, RAW_IMG_PATTERN, RAW_SEG_PATTERN_BASE, TRAIN_IMG_PATTERN, TRAIN_CONTEXT_IMG_PATTERN, TRAIN_TRUE_SEG_PATTERN, AUG, CENTER, IMG, CONTEXT_IMG, TRUE_SEG_INDICES, CASE_ID, SERIES, TRAIN_FINE_MASK_PATTERN, FINE_STRUCTURE_MASK, TRAIN_PLEURA_EDGE_DISTANCE_MAP_PATTERN, PLEURA_EDGE_DISTANCE_MAP, TRAIN_PLEURA_SIGNED_EDT_DISTANCE_MAP_PATTERN, PLEURA_SIGNED_EDT_DISTANCE_MAP, TRAIN_AIRWAY_SIGNED_EDT_DISTANCE_MAP_PATTERN, AIRWAY_SIGNED_EDT_DISTANCE_MAP, TRAIN_VESSEL_SIGNED_EDT_DISTANCE_MAP_PATTERN, VESSEL_SIGNED_EDT_DISTANCE_MAP, DETECTION_BOXES, CPM_TRAIN_IMG_PATTERN, CPM_TRAIN_TRUE_SEG_PATTERN, CPM_TRAIN_BOXES_PATTERN
+from rsip.src.data import prepare_case, RAW_IMG_PATTERN, RAW_SEG_PATTERN_BASE, TRAIN_IMG_PATTERN, TRAIN_CONTEXT_IMG_PATTERN, TRAIN_TRUE_SEG_PATTERN, AUG, CENTER, IMG, CONTEXT_IMG, TRUE_SEG_INDICES, CASE_ID, SERIES, TRAIN_FINE_MASK_PATTERN, FINE_STRUCTURE_MASK, TRAIN_PLEURA_EDGE_DISTANCE_MAP_PATTERN, PLEURA_EDGE_DISTANCE_MAP, TRAIN_PLEURA_SIGNED_EDT_DISTANCE_MAP_PATTERN, PLEURA_SIGNED_EDT_DISTANCE_MAP, TRAIN_AIRWAY_SIGNED_EDT_DISTANCE_MAP_PATTERN, AIRWAY_SIGNED_EDT_DISTANCE_MAP, TRAIN_VESSEL_SIGNED_EDT_DISTANCE_MAP_PATTERN, VESSEL_SIGNED_EDT_DISTANCE_MAP, DETECTION_BOXES, CPM_TRAIN_IMG_PATTERN, CPM_TRAIN_CONTEXT_IMG_PATTERN, CPM_TRAIN_TRUE_SEG_PATTERN, CPM_TRAIN_BOXES_PATTERN
 from rsip.src.data.cpmnetv2 import prepare_cpmnetv2_case
 from rsip.src.data.prepared_cache import write_prepared_cache_manifest
 
@@ -233,7 +233,9 @@ def _prepare_cpmnetv2(
     manager = DataManager().add_src(src_data_directory, source_patterns)
     manager.set_dst(
         dst_data_directory,
-        [CPM_TRAIN_IMG_PATTERN, CPM_TRAIN_TRUE_SEG_PATTERN, CPM_TRAIN_BOXES_PATTERN],
+        ([CPM_TRAIN_IMG_PATTERN, CPM_TRAIN_CONTEXT_IMG_PATTERN, CPM_TRAIN_TRUE_SEG_PATTERN, CPM_TRAIN_BOXES_PATTERN]
+         if cfg.data.context_patch_scale is not None else
+         [CPM_TRAIN_IMG_PATTERN, CPM_TRAIN_TRUE_SEG_PATTERN, CPM_TRAIN_BOXES_PATTERN]),
         cfg.data.model_dump(),
     )
     [actual_dst_directory, *_] = manager.dst_directories
@@ -268,7 +270,8 @@ def _prepare_cpmnetv2(
             source_paths[0],
             annotation_path,
             lung_path,
-            dict(zip((IMG, TRUE_SEG_INDICES, DETECTION_BOXES), destination)),
+            dict(zip(((IMG, CONTEXT_IMG, TRUE_SEG_INDICES, DETECTION_BOXES)
+                      if cfg.data.context_patch_scale is not None else (IMG, TRUE_SEG_INDICES, DETECTION_BOXES)), destination)),
         ))
 
     (loop_over(work)
@@ -278,7 +281,8 @@ def _prepare_cpmnetv2(
           preprocessor=preprocessor,
           segmentation_fnames=cfg.data.segmentation_fnames,
           spacing=cfg.data.spacing,
-          orientation=cfg.data.orientation)
+          orientation=cfg.data.orientation,
+          context_patch_scale=cfg.data.context_patch_scale)
      .concurrently('processes', num_workers=num_workers)
      .show_progress(total=len(work), desc='Preparing CPMNetV2 Data')
      .exhaust())

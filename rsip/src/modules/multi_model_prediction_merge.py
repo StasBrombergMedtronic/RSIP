@@ -1,111 +1,111 @@
 from __future__ import annotations
 
-from typing import List, Optional, Tuple
+from typing import Optional, Sequence
 
 import torch
 
 from rsip.src.data import AFFINE, IMG, PRED_SEG_INDICES
-from rsip.src.typings import TensorDict
-
 from .postprocessing import extract_processed_lung_mask
 from .typings import PipelineSample
 
 
-class ModelOutputMerger:
-    """Merge per-model predictions into a unified label/probability space."""
-
-    def merge(
-        self,
-        combined_indices: Optional[torch.Tensor],
-        combined_probs: Optional[torch.Tensor],
-        combined_segmentation_fnames: List[str],
-        model_indices: torch.Tensor,
-        model_probs: torch.Tensor,
-        model_segmentation_fnames: List[str],
-        evaluated_region: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, List[str]]:
-        if combined_indices is None or combined_probs is None:
-            return model_indices.clone(), model_probs.clone(), list(model_segmentation_fnames)
-
-        merged_indices = combined_indices.clone()
-        merged_probs = combined_probs.clone()
-        merged_names = list(combined_segmentation_fnames)
-
-        updated_region = model_probs[1:].sum(dim=0).gt(0) if evaluated_region is None else evaluated_region.bool()
-        if updated_region.ndim == model_indices.ndim:
-            if updated_region.shape[0] != 1:
-                raise ValueError('evaluated_region must have a singleton channel dimension.')
-            updated_region = updated_region.squeeze(0)
-        if not updated_region.any():
-            return merged_indices, merged_probs, merged_names
-
-        for local_label, seg_fname in enumerate(model_segmentation_fnames, start=1):
-            local_mask = model_indices.eq(local_label)
-            existing_label = (merged_names.index(seg_fname) + 1) if seg_fname in merged_names else None
-
-            if existing_label is None:
-                merged_names.append(seg_fname)
-                merged_probs = torch.cat([merged_probs, torch.zeros_like(merged_probs[:1])], dim=0)
-                target_label = len(merged_names)
-            else:
-                target_label = existing_label
-
-            target_update_region = updated_region.unsqueeze(0)
-            merged_indices[(merged_indices == target_label) & target_update_region] = 0
-            merged_probs[target_label][updated_region] = 0
-            merged_indices[local_mask] = target_label
-            merged_probs[target_label][updated_region] = model_probs[local_label][updated_region]
-
-        foreground_prob_sum = merged_probs[1:].sum(dim=0)
-        merged_probs[0][updated_region] = torch.clamp(1.0 - foreground_prob_sum[updated_region], min=0.0, max=1.0)
-
-        return merged_indices, merged_probs, merged_names
-
-
 class LungBboxPlanner:
-    """Derive additional-model inference bbox from postprocessed main lung mask."""
-
     def __init__(self, device: str, *, enabled: bool) -> None:
-        self._device = device
-        self._enabled = enabled
+        self._device, self._enabled = device, enabled
 
-    def derive_from_main(
-        self,
-        main_indices: torch.Tensor,
-        main_segmentation_fnames: List[str],
-        preprocessed_sample: TensorDict,
-        *,
-        binary_mode: bool,
-    ) -> Tuple[Optional[Tuple[slice, slice, slice]], Optional[torch.Tensor]]:
+    def derive_from_main(self, main_indices, main_segmentation_fnames, preprocessed_sample, *, binary_mode):
         if not self._enabled:
             return None, None
-
-        main_sample = PipelineSample(
-            volumes={
-                IMG: preprocessed_sample[IMG],
-                PRED_SEG_INDICES: main_indices,
-            },
-            affine=preprocessed_sample[AFFINE],
-        )
-        lung_mask = extract_processed_lung_mask(
-            main_sample,
-            main_segmentation_fnames,
-            binary_mode=binary_mode,
-            device=self._device,
-        )
-        if lung_mask is None:
-            return None, None
-
-        return self._extract_bbox_slices_from_mask(lung_mask), lung_mask
+        mask = extract_processed_lung_mask(
+            PipelineSample(volumes={IMG: preprocessed_sample[IMG], PRED_SEG_INDICES: main_indices},
+                           affine=preprocessed_sample[AFFINE]),
+            main_segmentation_fnames, binary_mode=binary_mode, device=self._device)
+        return (None, None) if mask is None else (self._extract_bbox_slices_from_mask(mask), mask)
 
     @staticmethod
-    def _extract_bbox_slices_from_mask(mask: torch.Tensor) -> Optional[Tuple[slice, slice, slice]]:
-        mask_3d = mask.squeeze(0).bool()
-        if not mask_3d.any():
+    def _extract_bbox_slices_from_mask(mask):
+        mask = mask.squeeze(0).bool()
+        if not mask.any():
             return None
+        coords = torch.nonzero(mask)
+        return tuple(slice(int(low), int(high) + 1) for low, high in zip(
+            coords.min(dim=0).values.tolist(), coords.max(dim=0).values.tolist()))
 
-        coords = torch.nonzero(mask_3d)
-        mins = coords.min(dim=0).values.tolist()
-        maxs = coords.max(dim=0).values.tolist()
 
-        return tuple(slice(int(min_idx), int(max_idx) + 1) for min_idx, max_idx in zip(mins, maxs))
+class ModelOutputMerger:
+    """Merge label maps into one stable, label-name based output space.
+
+    The main-model labels establish the initial schema.  Additional labels are
+    registered during pipeline setup, never while processing a case.
+    """
+
+    def __init__(self, main_model_labels: Sequence[str] = ()) -> None:
+        self._labels = list(main_model_labels)
+
+    @property
+    def labels(self) -> tuple[str, ...]:
+        return tuple(self._labels)
+
+    def register_labels(self, labels: Sequence[str]) -> None:
+        for label in labels:
+            if label not in self._labels:
+                self._labels.append(label)
+
+    @staticmethod
+    def _is_lesion_label(label: str) -> bool:
+        return 'lesion' in label.lower()
+
+    def label_id(self, label: str) -> Optional[int]:
+        normalized = label.lower()
+        # Prefer an exact (case-insensitive) label match.  The fallback keeps
+        # semantic lookups such as ``label_id('lesion')`` compatible with
+        # filename-style labels, e.g. ``lesion_seg.nii.gz``.
+        for index, candidate in enumerate(self._labels, start=1):
+            if candidate.lower() == normalized:
+                return index
+        return next((index for index, candidate in enumerate(self._labels, start=1)
+                     if normalized in candidate.lower()), None)
+
+    def merge(self, combined_indices: Optional[torch.Tensor], *args, **kwargs):
+        """Merge local labels.  Background clears only this model's labels in ROI."""
+        # Transitional compatibility for the deprecated implementation.  The
+        # active pipeline uses the four-argument, label-only form below.
+        if len(args) >= 5:
+            from .deprecated.multi_model_prediction_merge import ModelOutputMerger as LegacyMerger
+            return LegacyMerger().merge(combined_indices, *args, **kwargs)
+        if len(args) not in (2, 3):
+            raise TypeError('merge expects (combined, indices, labels, [roi]).')
+        model_indices, model_labels = args[:2]
+        roi = args[2] if len(args) == 3 else kwargs.pop('roi', None)
+        if kwargs:
+            raise TypeError(f'Unexpected merge arguments: {tuple(kwargs)}')
+        if combined_indices is None:
+            result = torch.zeros_like(model_indices)
+        else:
+            result = combined_indices.clone()
+        if roi is None:
+            roi = torch.ones_like(model_indices, dtype=torch.bool)
+        roi = roi.bool()
+        if roi.shape != model_indices.shape:
+            raise ValueError('ROI and model prediction must have the same shape.')
+
+        # A lesion is accumulated and applied by SegmentationPipeline after all
+        # models, where it deliberately wins over every other label.
+        for local_id, label in enumerate(model_labels, start=1):
+            if self._is_lesion_label(label):
+                continue
+            global_id = self.label_id(label)
+            if global_id is None:
+                raise ValueError(f'Label {label!r} was not registered before inference.')
+            result[(result == global_id) & roi] = 0
+            result[(model_indices == local_id) & roi] = global_id
+        return result
+
+    def lesion_mask(self, model_indices: torch.Tensor, model_labels: Sequence[str]) -> torch.Tensor:
+        lesion_id = next((index for index, label in enumerate(model_labels, start=1)
+                          if self._is_lesion_label(label)), None)
+        return (torch.zeros_like(model_indices, dtype=torch.bool)
+                if lesion_id is None else model_indices.eq(lesion_id))
+
+
+__all__ = ['LungBboxPlanner', 'ModelOutputMerger']

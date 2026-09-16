@@ -11,6 +11,7 @@ from nibabel.processing import resample_from_to
 import numpy as np
 from scipy import ndimage
 import torch
+import torch.nn.functional as F
 
 from rsip.src.config import InstanceAnnotationsConfig
 from rsip.src.data.instance_annotations import (
@@ -21,6 +22,7 @@ from rsip.src.data.instance_annotations import (
     measure_instance,
 )
 from rsip.src.utils.io import read_nifti, save_nifti_np, write_json
+from rsip.src.utils.volumes.lesion_filtering import measure_lesion_component
 
 
 @dataclass(frozen=True)
@@ -124,11 +126,16 @@ def _measure_indexed_segment(
         (axis_slice.stop or 0) - (axis_slice.start or 0)
         for axis_slice in segment_slice
     ], dtype=np.float64) * spacing
-    ordered = np.sort(extents)[::-1]
+    measurement = measure_lesion_component(
+        label_id=0,
+        voxel_count=voxel_count or 0,
+        axis_lengths_mm=extents,
+        voxel_volume_mm3=float(np.prod(spacing)),
+    )
     return InstanceMeasurements(
-        major_axis_mm=float(ordered[0]),
-        minor_axis_mm=float(ordered[-1]),
-        volume_mm3=float((voxel_count or 0) * np.prod(spacing)),
+        major_axis_mm=measurement.major_axis_mm,
+        minor_axis_mm=measurement.minor_axis_mm,
+        volume_mm3=measurement.volume_mm3,
     )
 
 
@@ -340,6 +347,7 @@ def prepare_cpmnetv2_case(
     segmentation_fnames: Sequence[str],
     spacing: Sequence[float],
     orientation: str,
+    context_patch_scale: Sequence[float] | None = None,
 ) -> bool:
     """Create one whole-case cache; returns False when the affected case is rejected."""
     ct_path = Path(ct_path)
@@ -386,6 +394,14 @@ def prepare_cpmnetv2_case(
     boxes_path = Path(destination_paths['detection-boxes'])
     img_path.parent.mkdir(parents=True, exist_ok=True)
     np.save(img_path, image.astype(np.float32, copy=False))
+    if context_patch_scale is not None:
+        context_path = Path(destination_paths['context-image'])
+        context_shape = tuple(int(np.ceil(size / scale)) for size, scale in zip(image.shape, context_patch_scale))
+        context_image = F.interpolate(
+            torch.from_numpy(image).unsqueeze(0).unsqueeze(0), size=context_shape,
+            mode='trilinear', align_corners=False,
+        ).squeeze(0).squeeze(0).numpy()
+        np.save(context_path, context_image.astype(np.float32, copy=False))
     np.save(seg_path, class_map)
     write_json(boxes_path, {
         'coordinate_order': 'cached tensor axes D,H,W; centers and full sizes are in voxels',

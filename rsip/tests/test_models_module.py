@@ -20,11 +20,8 @@ class _AdditionalCfg:
     def __init__(self, channels=1):
         self._channels = channels
 
-    def channel_count(self):
-        return self._channels
-
-    def build(self, tensor):
-        return torch.ones((tensor.shape[0], self._channels, *tensor.shape[2:]), dtype=tensor.dtype)
+    def build(self, _batch, tensor):
+        return torch.ones_like(tensor)
 
 
 def _module_for_direct_methods():
@@ -177,8 +174,8 @@ def test_additional_input_processor_identity_and_conv_paths():
     cfg = _AdditionalCfg(channels=2)
     cfg.preprocess_with_conv = True
     conv_processor = AdditionalInputProcessor(cfg)
-    assert conv_processor.channel_count == 2
-    assert conv_processor(torch.zeros(1, 1, 3, 3, 3)).shape == (1, 2, 3, 3, 3)
+    assert conv_processor.channel_count == 1
+    assert conv_processor(torch.zeros(1, 1, 3, 3, 3)).shape == (1, 1, 3, 3, 3)
 
 
 def test_training_and_validation_step_delegate_to_shared_step():
@@ -326,10 +323,10 @@ def test_forward_appends_normalized_context_patch_before_additional_channels(mon
     module(batch)
 
     tensor = captured["tensor"]
-    assert tensor.shape == (1, 3, 2, 2, 2)
+    assert tensor.shape == (1, 4, 2, 2, 2)
     assert torch.equal(tensor[:, 0], torch.full((1, 2, 2, 2), 10.0))
     assert torch.equal(tensor[:, 1], torch.full((1, 2, 2, 2), 11.0))
-    assert torch.equal(tensor[:, 2], torch.ones(1, 2, 2, 2))
+    assert torch.equal(tensor[:, 2:], torch.ones(1, 2, 2, 2, 2))
 
 
 def test_forward_requires_context_patch_when_configured(monkeypatch):

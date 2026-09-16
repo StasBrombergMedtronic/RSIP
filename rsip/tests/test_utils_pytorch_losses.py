@@ -2,11 +2,12 @@ import pytest
 import torch
 from monai.losses import TverskyLoss
 
-from rsip.src.data.keys import AIRWAY_SIGNED_EDT_DISTANCE_MAP, PLEURA_EDGE_DISTANCE_MAP, PLEURA_SIGNED_EDT_DISTANCE_MAP
+from rsip.src.data.keys import AIRWAY_SIGNED_EDT_DISTANCE_MAP, DETECTION_BOX_MASK, PLEURA_EDGE_DISTANCE_MAP, PLEURA_SIGNED_EDT_DISTANCE_MAP
 from rsip.src.utils.pytorch.losses import (
     AirwaySignedEDTSmoothL1Loss,
     EdgeWeightedFNLoss,
     FocalTverskyLoss,
+    MaskedDiceLoss,
     WeightedLossWrapper,
 )
 
@@ -109,6 +110,31 @@ def test_edge_weighted_fn_loss_is_compatible_with_weighted_loss_wrapper():
 
     assert result.dim() == 0
     assert torch.isfinite(result)
+
+
+def test_weighted_loss_wrapper_accepts_config_dynamic_object_loss():
+    loss = torch.nn.L1Loss()
+    wrapper = WeightedLossWrapper([
+        ([1.0], ('torch.nn', loss, {'reduction': 'mean'})),
+    ])
+
+    assert wrapper._losses[0] is loss
+
+
+def test_masked_dice_loss_ignores_voxels_outside_mask():
+    y_true = torch.zeros(1, 2, 2, 2, 2)
+    y_true[:, 1, 0, 0, 0] = 1.0
+    y_pred = y_true.clone()
+    # This false positive is outside the mask and must not affect the loss.
+    y_pred[:, 1, 1, 1, 1] = 1.0
+    mask = torch.zeros(1, 1, 2, 2, 2)
+    mask[:, :, 0, 0, 0] = 1.0
+
+    result = MaskedDiceLoss(target_channels=[1], mask_key=DETECTION_BOX_MASK)(
+        y_pred, y_true, batch={DETECTION_BOX_MASK: mask})
+
+    assert result.shape == (1, 2, 1, 1, 1)
+    assert result[0, 1].item() == pytest.approx(0.0)
 
 
 def test_edge_weighted_fn_loss_softmax_accepts_logits():

@@ -23,6 +23,30 @@ class LesionComponentMeasurement:
     volume_mm3: float
 
 
+def measure_lesion_component(
+        *,
+        label_id: int,
+        voxel_count: int,
+        axis_lengths_mm: Sequence[float],
+        voxel_volume_mm3: float) -> LesionComponentMeasurement:
+    """Measure one component from its bounding-box axis lengths."""
+    lengths = np.asarray(axis_lengths_mm, dtype=np.float64)
+    if lengths.size == 0:
+        return LesionComponentMeasurement(int(label_id), 0, 0.0, 0.0, 0.0)
+
+    major_axis_mm = _coerce_length(lengths.max())
+    minor_axis_mm = _coerce_length(lengths.min())
+    if minor_axis_mm > major_axis_mm:
+        major_axis_mm, minor_axis_mm = minor_axis_mm, major_axis_mm
+    return LesionComponentMeasurement(
+        label_id=int(label_id),
+        voxel_count=int(voxel_count),
+        major_axis_mm=major_axis_mm,
+        minor_axis_mm=minor_axis_mm,
+        volume_mm3=float(voxel_count) * float(voxel_volume_mm3),
+    )
+
+
 def keep_lesion_component(
         component: LesionComponentMeasurement,
         *,
@@ -67,20 +91,12 @@ def label_lesion_components(
             dtype=np.float64,
         )
         axis_lengths_mm = np.asarray(lengths_vox * np.asarray(spacing_xyz, dtype=np.float64), dtype=np.float64)
-        major_axis_mm = _coerce_length(axis_lengths_mm.max())
-        minor_axis_mm = _coerce_length(axis_lengths_mm.min())
-        if minor_axis_mm > major_axis_mm:
-            major_axis_mm, minor_axis_mm = minor_axis_mm, major_axis_mm
-
-        components.append(
-            LesionComponentMeasurement(
-                label_id=label_id,
-                voxel_count=voxel_count,
-                major_axis_mm=major_axis_mm,
-                minor_axis_mm=minor_axis_mm,
-                volume_mm3=float(voxel_count) * voxel_volume_mm3,
-            )
-        )
+        components.append(measure_lesion_component(
+            label_id=label_id,
+            voxel_count=voxel_count,
+            axis_lengths_mm=axis_lengths_mm,
+            voxel_volume_mm3=voxel_volume_mm3,
+        ))
 
     return labeled.astype(np.int32, copy=False), components
 
@@ -141,6 +157,7 @@ __all__ = [
     'DEFAULT_MIN_MINOR_AXIS_MM',
     'DEFAULT_MINOR_AXIS_VOLUME_OVERRIDE_MM3',
     'LesionComponentMeasurement',
+    'measure_lesion_component',
     'keep_lesion_component',
     'label_lesion_components',
     'filter_lesion_mask',

@@ -107,6 +107,7 @@ def _minimal_data_config_payload(**overrides):
         "spacing": None,
         "num_patches_per_label": None,
         "num_bg_patches": 1,
+        "lower_sampling": None,
         "num_offline_augs": 0,
     }
     payload.update(overrides)
@@ -306,9 +307,8 @@ def test_additional_input_config_instance_passthrough_and_success_paths():
     same_cfg = AdditionalInputConfig._coerce_from_sequence(cfg)
     assert same_cfg is cfg
     assert cfg.preprocess_with_conv is True
-    built = cfg.build(torch.ones(1, 1, 5, 5, 5))
-    assert built.shape == (1, 2, 5, 5, 5)
-    assert cfg.channel_count() == 2
+    built = cfg.build({}, torch.ones(1, 1, 5, 5, 5))
+    assert built.shape == (1, 1, 5, 5, 5)
 
 
 @pytest.mark.parametrize(
@@ -337,41 +337,21 @@ def test_additional_input_config_dict_passthrough_and_runtime_guards(monkeypatch
 
     cfg._builder_callable = None
     with pytest.raises(RuntimeError, match="was not initialized"):
-        cfg.build(torch.ones(1, 1, 5, 5, 5))
-
-    cfg = AdditionalInputConfig.model_validate(
-        {
-            "builder_module": "rsip.src.models.additional_input_channels",
-            "builder_name": "build_ct_mip_channel",
-            "builder_kwargs": {"mip_dimensions": [2], "mip_kernel_size": 3},
-        }
-    )
-    cfg._channel_count_fn = None
-    with pytest.raises(RuntimeError, match="missing channel count metadata"):
-        cfg.channel_count()
+        cfg.build({}, torch.ones(1, 1, 5, 5, 5))
 
     tmp_dir = _reset_tmp_dir()
     try:
         module_path = tmp_dir / "test_config_builders.py"
         module_path.write_text(
-            "def builder_without_count(tensor):\n"
-            "    return tensor\n"
-            "\n"
-            "def builder_with_int_count(tensor):\n"
-            "    return tensor\n"
-            "\n"
-            "builder_with_int_count.channel_count = 3\n",
+            "def builder(batch, tensor):\n"
+            "    return tensor\n",
             encoding="ascii",
         )
         monkeypatch.syspath_prepend(str(tmp_dir))
 
-        with pytest.raises(ValidationError, match='must expose a "channel_count" attribute'):
-            AdditionalInputConfig.model_validate(
-                ["test_config_builders", "builder_without_count", {}])
-
-        int_cfg = AdditionalInputConfig.model_validate(
-            ["test_config_builders", "builder_with_int_count", {}])
-        assert int_cfg.channel_count() == 3
+        generic_cfg = AdditionalInputConfig.model_validate(
+            ["test_config_builders", "builder", {}])
+        assert torch.equal(generic_cfg.build({}, torch.ones(1, 1, 2, 2, 2)), torch.ones(1, 1, 2, 2, 2))
     finally:
         shutil.rmtree(tmp_dir)
 
@@ -488,6 +468,11 @@ def test_sampling_center_source_rejects_leaf_biased_mode():
 
     with pytest.raises(ValidationError, match="sampling_center_source"):
         Config(**payload)
+
+
+def test_lower_sampling_rejects_negative_count():
+    with pytest.raises(ValidationError, match="lower_sampling must be non-negative"):
+        DataConfig.model_validate(_minimal_data_config_payload(lower_sampling=-1))
 
 
 def test_signed_edt_loss_requires_prepared_distance_map():

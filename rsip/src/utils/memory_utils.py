@@ -34,6 +34,11 @@ def _clear_cupy_memory_pools(cuda_index: int) -> None:
         logging.debug('Unable to clear CuPy memory pools: %s', exc)
 
 
+def clear_cupy_memory_pools(cuda_index: int) -> None:
+    """Release cached CuPy allocations for ``cuda_index`` when available."""
+    _clear_cupy_memory_pools(cuda_index)
+
+
 def _read_cupy_memory_bytes(cuda_index: int) -> int:
     """Return the CuPy device-pool footprint in bytes for one CUDA device."""
     try:

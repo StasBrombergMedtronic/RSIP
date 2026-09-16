@@ -18,6 +18,7 @@ AFFINE = 'affine'
 LUNGS_SEG_INDICES = 'lungs-seg-indices'
 SAMPLE_LABEL_WEIGHTS = 'sample-label-weights'
 DETECTION_BOXES = 'detection-boxes'
+DETECTION_BOX_MASK = 'detection-box-mask'
 
 RAW_CENTERLINES = 'raw-centerlines'
 SMOOTH_CENTERLINES = 'smooth-centerlines'

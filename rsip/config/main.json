@@ -3,7 +3,9 @@
         "segmentation_fnames": [
             "lesions_seg.nii.gz"
         ],
+        "pipeline_kind": "detection-based",
         "target_segmentation_fnames": null,
+        "pipeline_kind": "detection-based",
         "include_datasets_for_training": [],
         "fine_structure_masks": null,
         "edt_maps": {
@@ -18,169 +20,241 @@
         "sampling_center_source": "segmentation",
         "lesions_rule": null,
         "orientation": "RAS",
-        "patch_size": [
-            160,
-            160,
-            160
-        ],
-        "spacing": null,
-        "num_patches_per_label": {
-            "lesions_seg.nii.gz": 8
+        "patch_size": [128, 128, 128],
+        "spacing": [0.75, 0.75, 1.0],
+        "instance_annotations": {
+            "source": [
+                "rsip.src.data.instance_annotations",
+                "NrrdSegmentSource",
+                {
+                    "filename": "lesions_overlap.seg.nrrd",
+                    "multi_component_policy": "keep"
+                }
+            ],
+            "classifier": [
+                "rsip.src.data.instance_annotations",
+                "OrderedRuleClassifier",
+                {
+                    "classes": [
+                        {
+                            "rules": [
+                                {
+                                    "exclude_name_substrings": [
+                                        "maybe",
+                                        "not a nodule",
+                                        "not nodule",
+                                        "nor a nodule"
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ],
+            "box_target": [
+                "rsip.src.data.instance_annotations",
+                "CubeBoxTarget",
+                {}
+            ]
         },
-        "num_bg_patches": 1,
+        "preprocessor": [
+            "rsip.src.data.preprocessing",
+            "LungMaskedWindowPreprocessor",
+            {
+                "lung_mask_filename": "lung_tissue_seg.nii.gz",
+                "hu_min": -1200.0,
+                "hu_max": 600.0,
+                "lung_margin_voxels": 10,
+                "lung_dilation_iterations": 10,
+                "outside_value": -1.0,
+                "pad_value": -1.0,
+                "mask_outside_lung": false
+            }
+        ],
+        "num_patches_per_label": {
+            "lesions_seg.nii.gz": 5
+        },
+        "num_bg_patches": 0,
         "num_offline_augs": 0,
         "min_voxel_count": 10,
         "sample_weights_fname": "class-weights.json",
         "sample_weight_source": null,
         "sample_min_weight": 1.0,
-        "context_patch_scale": [
-            2.0,
-            2.0,
-            2.0
-        ]
+        "context_patch_scale": [2.0, 2.0, 2.0]
     },
     "net": {
-        "net_type": "DynUNet",
+        "net_type": "CPMNetV2",
         "net_kwargs": {
-            "filters": [
-                16,
-                32,
-                64,
-                128,
-                256,
-                512
-            ],
-            "res_block": true
+            "n_blocks": [2, 3, 3, 3],
+            "n_filters": [64, 96, 128, 160],
+            "stem_filters": 32,
+            "norm_type": "groupnorm",
+            "head_norm": "groupnorm",
+            "act_type": "ReLU",
+            "se": true,
+            "first_stride": [2, 2, 2],
+            "cls_activation": "softmax",
+            "downsample_rate": 4,
+            "reduce_largest_feature_map_rate": 1.0,
+            "segmentation_head": {
+                "channels": 32,
+                "num_blocks": 2
+            }
         },
-        "additional_input_channels": [
-            [
-                "rsip.src.models.additional_input_channels",
-                "build_frangi_channel",
-                {
-                    "frangi_sigmas": [
-                        1.0,
-                        2.0
-                    ],
-                    "frangi_invert_output": false,
-                    "frangi_black_vesselness": false
-                }
-            ]
-        ],
+        "additional_input_channels": [],
         "auxiliary_output_channels": 0
     },
     "train": {
         "max_num_train_cases": null,
-        "max_epochs": 150,
+        "max_epochs": 350,
         "train_ratio": 0.9,
-        "lr": 0.0005,
-        "weight_decay": 5e-05,
-        "batch_size": 16,
+        "lr": 0.0001,
+        "weight_decay": 0.0005,
+        "batch_size": 8,
+        "num_workers": 4,
+        "full_scan_metrics_every_n_epochs": 10,
+        "use_lung_gt_in_full_scan_clearml_callback": true,
         "use_offline_augs": false,
         "ignore_empty_channels": false,
         "precision": null,
         "deep_supervision_weight_mode": "exp",
         "pretrained_experiment_name": null,
+        "scheduler": [
+            "rsip.src.utils.schedulers",
+            "warmup_cosine",
+            {
+                "warmup_epochs": 2,
+                "warmup_multiplier": 2.0,
+                "cosine_t_max_epochs": 350,
+                "minimum_lr": 1e-06
+            }
+        ],
         "augmentations": [
             [
-                0.2,
+                1.0,
                 [
-                    "rsip.src.data.augmentations",
-                    "rand_3d_elastic",
+                    "rsip.src.data.cpmnetv2_module",
+                    "random_affine_crop",
                     {
-                        "sigma_range": [
-                            3.0,
-                            5.0
+                        "rotation_degrees": [
+                            0.0,
+                            0.0,
+                            20.0
                         ],
-                        "magnitude_range": [
-                            0.25,
-                            1.0
-                        ]
+                        "rotation_probability": 0.8,
+                        "scale_probability": 0.8,
+                        "scale_range": [0.9, 1.2]
                     }
                 ]
             ],
             [
-                0.15,
+                1.0,
                 [
-                    "rsip.src.data.augmentations",
-                    "rand_gaussian_noise",
+                    "rsip.src.data.cpmnetv2_module",
+                    "random_axis_flip",
                     {
-                        "std": 0.01
+                        "axis_probability": 0.5
                     }
                 ]
             ],
             [
-                0.15,
+                0.5,
                 [
-                    "rsip.src.data.augmentations",
-                    "rand_gaussian_smooth",
+                    "rsip.src.data.cpmnetv2_module",
+                    "transpose_in_plane",
                     {}
-                ]
-            ],
-            [
-                0.2,
-                [
-                    "rsip.src.data.augmentations",
-                    "rand_adjust_contrast",
-                    {}
-                ]
-            ],
-            [
-                0.2,
-                [
-                    "rsip.src.data.augmentations",
-                    "simulate_low_resolution",
-                    {
-                        "spatial_axes": [
-                            0
-                        ]
-                    }
                 ]
             ]
         ],
         "losses": [
             [
+                1.0,
                 [
-                    1.0,
-                    1.0
-                ],
-                [
-                    "monai.losses",
-                    "DiceLoss",
+                    "rsip.src.models.cpmnetv2",
+                    "CPMDetectionLoss",
                     {
-                        "include_background": true,
-                        "softmax": true,
-                        "reduction": "none"
+                        "anchor_ignore_ratio": 5,
+                        "classification_alpha": 0.75,
+                        "classification_gamma": 2.0,
+                        "classification_max_hard_negatives": 100,
+                        "classification_max_negatives": 10000,
+                        "classification_negative_ratio": 100,
+                        "component_weights": {
+                            "classification": 4.0,
+                            "iou": 1.0,
+                            "offset": 1.0,
+                            "shape": 0.1
+                        },
+                        "false_negative_threshold": 0.8,
+                        "false_negative_weight": 4.0,
+                        "min_visible_box_fraction": 0.1,
+                        "min_visible_box_volume_voxels": 15.0,
+                        "positive_anchor_topk": 5
                     }
                 ]
             ],
             [
-                [
-                    0.0,
-                    1.0
-                ],
-                [
-                    "monai.losses",
-                    "FocalLoss",
-                    {
-                        "include_background": true,
-                        "use_softmax": true,
-                        "reduction": "none"
-                    }
+                [1.0, 1.0],
+                ["rsip.src.utils.pytorch.losses", "ConfigurableDiceCELoss",
+                {
+                    "include_background": false,
+                    "softmax": true,
+                    "weight": [1.0, 5.0],
+                    "lambda_dice": 1.0,
+                    "lambda_ce": 1.0,
+                    "reduction": "mean"
+                }
+                ]
+            ],
+            [
+                [2.0, 10.0],
+                ["rsip.src.utils.pytorch.losses", "MaskedDiceLoss",
+                {
+                    "target_channels": [1],
+                    "softmax": true,
+                    "mask_key": "detection-box-mask"
+                }
                 ]
             ]
         ],
         "smooth_gt_masks": false,
         "binary_mode": false,
+        "instance_sampling": [
+            "rsip.src.data.instance_sampling",
+            "RandomInstanceCropSampler",
+            {
+                "samples_per_case": 2,
+                "positive_fraction": 0.75,
+                "crop_grid_overlap": [32, 32, 16],
+                "center_jitter_voxels": [20, 20, 10]
+            }
+        ],
         "stage_name": null,
         "stage_loss_multipliers": null
     },
     "infer": {
         "min_blob_size_mmc": null,
-        "minimum_inference_spacing": 0.8,
+        "minimum_inference_spacing": 0.9,
         "segmentation_weights": [
-            0.2,
+            0.1,
             1.0
         ],
-        "perform_postprocessing_clearml_metrics": true
+        "perform_postprocessing_clearml_metrics": true,
+        "sliding_window": {
+            "overlap_size": [32, 32, 16],
+            "batch_size": 1
+        },
+        "detection": {
+            "candidate_score_threshold": 0.01,
+            "candidate_top_k": 60,
+            "candidate_nms_iou_threshold": 0.05,
+            "candidate_keep_per_class": 20,
+            "final_score_threshold": 0.05,
+            "final_nms_iou_threshold": 0.05,
+            "final_top_k_per_class": 10
+        },
+        "mask_refinement": {
+            "box_expansion_factor": 1.25
+        }
     }
 }

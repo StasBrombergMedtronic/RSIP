@@ -44,9 +44,6 @@ class ReadVolumes:
 class ConvertCtVolumeToSample:
     def __call__(self, ctvolume: CTVolumeDataLoader) -> PipelineSample:
         volume, affine = convert_ctvolume_to_volume_and_affine(ctvolume)
-        if volume.dtype == torch.uint16:
-            # Benchmark CTVolumes encode the nominal -1023 HU floor as unsigned zero.
-            volume = volume.to(torch.float32) - 1023.0
         volumes = {IMG: volume}
         return PipelineSample(volumes=volumes, affine=affine)
 
@@ -74,9 +71,13 @@ class WriteResults:
         if first_value is not None:
             Path(first_value).parent.mkdir(exist_ok=True, parents=True)
 
-        # If writing probabilities, include only one channel with the foreground probability. Also, explicitly save them as float32
+        # If writing probabilities, include only one foreground channel.  New
+        # detector pipelines already expose a single confidence channel;
+        # legacy segmentation pipelines retain their historical lesion channel.
         if PRED_SEG_PROBS in self._volume_filename_templates:
-            volumes[PRED_SEG_PROBS] = volumes[PRED_SEG_PROBS][[2], ...]
+            probabilities = volumes[PRED_SEG_PROBS]
+            volumes[PRED_SEG_PROBS] = (
+                probabilities if probabilities.shape[0] == 1 else probabilities[[2], ...])
 
         if self.save_npy_array:
             write_np_arrays(filenames, volumes, affine_key=AFFINE)

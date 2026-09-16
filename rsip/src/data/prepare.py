@@ -19,7 +19,7 @@ from skimage.morphology import skeletonize
 from rsip.src.typings import TensorDict
 from rsip.src.utils.io import read_scans, write_nifties, read_nifti, write_nifti
 from rsip.src.utils.nrrd_io import merge_segment_masks, nrrd_affine_to_ras, parse_segment_definitions, read_nrrd
-from rsip.src.utils.geometry import sample_points_on_segmentation
+from rsip.src.utils.geometry import sample_points_in_lower_anatomical_region, sample_points_on_segmentation
 from rsip.src.utils.label_utils import get_label_index_from_fnames
 from rsip.src.utils.volumes.label_filtering import filter_vessels_outside_pleura
 from rsip.src.utils.volumes.lesion_filtering import filter_lesion_mask
@@ -421,6 +421,7 @@ def prepare_case(sample: Mapping[str, StrPath],
                  num_patches_per_label: Optional[Mapping[int, int]],
                  num_bg_patches: Optional[int],
                  num_offline_augs: int,
+                 lower_sampling: Optional[int] = None,
                  context_patch_scale: Optional[Tuple[float, float, float]] = None,
                  fine_structure_masks: Optional[FineStructureMasksConfig] = None,
                  pleura_edge_distance_map: bool = False,
@@ -538,6 +539,13 @@ def prepare_case(sample: Mapping[str, StrPath],
     on_bg_centers = sample_points_on_segmentation(
         sample[TRUE_SEG_INDICES], {0: num_bg_patches})  # add bg samples
     centers.extend(zip(repeat(ON_BG), on_bg_centers))
+
+    if lower_sampling is not None:
+        lower_centers = sample_points_in_lower_anatomical_region(
+            sample[IMG].shape[-3:], lower_sampling,
+            lower_anatomical_fraction=1 / 3,
+            affine=sample[AFFINE])
+        centers.extend(zip(repeat(ON_SEGMENTATION), lower_centers))
 
     # Iterate over same sample multiple times for offline augmentation
     for i in range(num_offline_augs + 1):

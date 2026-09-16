@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import List, Optional, Sequence, Tuple, Union
 
 import numpy as np
+import torch
 
 from evo.common.ct_volume_data import CTVolumeDataLoader
 from evo.skeleton_graph.volume_tree import VolumeTree
@@ -41,6 +42,8 @@ def predict_from_ctvolume_and_model_path(
     additional_models: Optional[List[AdditionalModelSpec]] = None,
     perform_postprocessing: bool = True,
     segmentation_weights: Optional[Sequence[float]] = None,
+    additional_segmentation_weights: Optional[Sequence[Optional[Sequence[float]]]] = None,
+    debug_output_dir: Optional[StrPath] = None,
 ) -> Union[Tuple[VolumeTree, np.ndarray], np.ndarray]:
     """Run vessel segmentation on a single CT volume.
 
@@ -55,9 +58,10 @@ def predict_from_ctvolume_and_model_path(
             (model_path, config_path_or_cfg, model_name).
         perform_postprocessing: Whether to run model postprocessing.
         segmentation_weights: Optional per-channel segmentation probability
-            multipliers, including background. For a 5-channel model
-            `(background, lung, vessels, airways, lesions)`, `[0.2, 1, 1, 1, 1]`
-            matches the old background factor `5.0`.
+            multipliers for the main model, including background.
+        additional_segmentation_weights: Optional per-model weight vectors for
+            `additional_models`, in the same order. Use `None` for a model
+            whose configured weights should be retained.
 
     Returns:
         If `compute_centerlines` is True:
@@ -72,35 +76,50 @@ def predict_from_ctvolume_and_model_path(
             validation_context=INFERENCE_VALIDATION_CONTEXT,
     )
 
-    # Build optional runtime overrides passed to each model in the pipeline.
-    config_overrides = {}
+    # Apply the main-model override only to the main model. Auxiliary models
+    # can have a different number of segmentation channels.
+    main_config_overrides = {}
     if segmentation_weights is not None:
-        config_overrides['infer.segmentation_weights'] = segmentation_weights
+        main_config_overrides['infer.segmentation_weights'] = segmentation_weights
+
+    additional_models = additional_models or []
+    if additional_segmentation_weights is not None and (
+            len(additional_segmentation_weights) != len(additional_models)):
+        raise ValueError(
+            'additional_segmentation_weights must contain one entry per '
+            f'additional model; got {len(additional_segmentation_weights)} '
+            f'weights for {len(additional_models)} models.')
 
     # Initialize the main segmentation pipeline and register the main model.
     prediction_pipeline = SegmentationPipeline(
         gpu,
         compute_centerlines=compute_centerlines,
         split_lesions_to_ccs=split_lesions_to_ccs,
-        perform_postprocessing=perform_postprocessing
+        perform_postprocessing=perform_postprocessing,
+        debug_outputs=debug_output_dir is not None,
     ).set_main_model(
         main_cfg,
         main_model_path,
-        **config_overrides
+        **main_config_overrides
     )
 
     # Optionally attach additional models (e.g., lesion-focused model heads).
-    for model_path, config_path, model_name in additional_models or []:
+    for index, (model_path, config_path, model_name) in enumerate(additional_models):
         cfg = config_path if isinstance(
             config_path, Config) else Config.from_path(
                 config_path,
                 validation_context=INFERENCE_VALIDATION_CONTEXT,
         )
+        additional_config_overrides = {}
+        if additional_segmentation_weights is not None:
+            model_weights = additional_segmentation_weights[index]
+            if model_weights is not None:
+                additional_config_overrides['infer.segmentation_weights'] = model_weights
         prediction_pipeline.add_model(
             cfg,
             model_path,
             name=model_name,
-            **config_overrides
+            **additional_config_overrides
         )
 
     # Convert CTVolume into the sample format expected by the segmentation pipeline.
@@ -109,6 +128,18 @@ def predict_from_ctvolume_and_model_path(
 
     # Run model inference and read the predicted segmentation tensor from the sample.
     prediction_pipeline(sample)
+    if debug_output_dir is not None:
+        debug_dir = Path(debug_output_dir)
+        debug_dir.mkdir(parents=True, exist_ok=True)
+        for name, artifact in (sample.debug_outputs or {}).items():
+            if 'indices' not in artifact:
+                continue
+            save_nifti_np(
+                artifact['indices'].squeeze(0).to(torch.uint8).numpy(),
+                artifact['affine'].numpy(),
+                None,
+                debug_dir / f'{name}_raw_prediction.nii.gz',
+            )
     volume_tree = getattr(sample, 'vessel_volume_trees', None)
     pred_array = sample.volumes[PRED_SEG_INDICES].squeeze(0).cpu().numpy()
     segmentation_fnames = tuple(
@@ -138,28 +169,22 @@ def predict_from_ctvolume_and_model_path(
 
 
 if __name__ == '__main__':
-    from rsip.scripts.models.metrics.evaluate import (
-        CONFIG_PATH,
-        BenchmarkConfig,
-        read_json_file,
-        resolve_model_artifacts,
-    )
-
     # Example CT volume and model setup.
-    ctvolume_root = Path(
-        'C:/Users/Arie/Downloads/ver_AUG_2 lung segmentation delivery-20260803T093522Z-1-001/ver_AUG_2 lung segmentation delivery/data/arik_case/')
+    #ctvolume_root = Path(
+    #    'C:/Users/Arie/Downloads/mem_check/1.2.826.0.1.3680043.8.498.76950888922917102797276205508006319592/')
+    ctvolume_root = Path('C:/Users/Arie/Downloads/mem_check/1.2.826.0.1.3680043.8.498.24191886235922995496755381656858183388')
 
     # Load the serialized CT volume bundle from disk.
     ctvolume = CTVolumeDataLoader().load(ctvolume_root / 'ctvolume')
     gpu_id = 0
 
-    # Resolve the default and cpm_seg_lesion_only models from metrics_config.json.
-    main_model_path = Path(r'C:/Users/Arie/Desktop/mdt_lungs/mdt_lungs_src/rsip/models/annotation_fixed_vessels_pleura_no_edt_weighting_v2.ckpt')
-    main_config_path = Path(r'C:/Users/Arie/Desktop/mdt_lungs/mdt_lungs_src/rsip/models/annotation_fixed_vessels_pleura_no_edt_weighting_v2.json')
+    # Use the locally downloaded multi-class model and CPM lesion-refinement model.
+    model_root = Path(r'C:/Users/Arie/Desktop/mdt_lungs/mdt_lungs_src/rsip/models/')
+    main_model_name = 'vessels_pleura_lesions_edt_skeleton_lower_sampling_v4'
 
-    additional_model_name = 'cpm_seg_lesion_only'
-    additional_model_path = Path(r'C:/Users/Arie/Desktop/mdt_lungs/mdt_lungs_src/rsip/models/cpm_seg_lesion_only_config.ckpt')
-    additional_model_config_path = Path(r'C:/Users/Arie/Desktop/mdt_lungs/mdt_lungs_src/rsip/models/cpm_seg_lesion_only_config.json')
+    additional_model_name = 'cpm_sampling_s2_balanced_20260910_retry1'
+    additional_model_path = model_root / f'{additional_model_name}.ckpt'
+    additional_model_config_path = model_root / f'{additional_model_name}.json'
 
     additional_models = [
             (additional_model_path, 
@@ -174,11 +199,15 @@ if __name__ == '__main__':
     prediction_result = predict_from_ctvolume_and_model_path(
         gpu=gpu_id,
         ctvolume=ctvolume,
-        main_model_path=main_model_path,
-        main_config_path=main_config_path,
+        main_model_path=model_root / f'{main_model_name}.ckpt',
+        main_config_path=model_root / f'{main_model_name}.json',
         additional_models=additional_models,
         compute_centerlines=compute_centerlines,
         perform_postprocessing=perform_postprocessing,
+        # Preserve the inference weights packaged with each ClearML config.
+        segmentation_weights=None,
+        additional_segmentation_weights=None,
+        debug_output_dir=None#ctvolume_root / 'model_predictions',
     )
 
     # Persist skeleton graphs only when centerline computation is enabled.

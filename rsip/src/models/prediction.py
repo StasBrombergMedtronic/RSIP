@@ -1,5 +1,7 @@
 from typing import Optional, Sequence, Tuple, Union
 from functools import partial
+from time import perf_counter
+import logging
 
 import torch
 from monai.data.utils import affine_to_spacing
@@ -85,7 +87,20 @@ def predict_on_preprocessed_sample(module: torch.nn.Module,
         del pred_logits
         del segmentation_logits
 
+    index_device = torch.device(device)
+    use_cuda_timing = index_device.type == 'cuda' and torch.cuda.is_available()
+    if use_cuda_timing:
+        torch.cuda.synchronize(index_device)
+        cuda_start = torch.cuda.Event(enable_timing=True)
+        cuda_end = torch.cuda.Event(enable_timing=True)
+        cuda_start.record()
+    wall_start = perf_counter()
     with log_duration('Calculating prediction indices'):
+        # Keep the full-volume reduction on the inference device.  In normal
+        # prediction this is already CUDA, but making the transfer explicit
+        # prevents an upstream helper from silently moving this expensive
+        # operation to CPU.
+        pred_probs = pred_probs.to(device, non_blocking=True)
         if binary_mode:
             prob_thresh = 0.5
             pred_indices = (pred_probs > prob_thresh).to(torch.uint8)
@@ -101,6 +116,18 @@ def predict_on_preprocessed_sample(module: torch.nn.Module,
             spacing = affine_to_spacing(sample_for_preprocess[AFFINE])
             pred_indices = remove_small_objects(
                 pred_indices, min_blob_size_mmc, by_measure=True, pixdim=spacing)
+    if use_cuda_timing:
+        cuda_end.record()
+        torch.cuda.synchronize(index_device)
+        gpu_elapsed_ms = cuda_start.elapsed_time(cuda_end)
+    else:
+        gpu_elapsed_ms = None
+    wall_end = perf_counter()
+    logging.info(
+        'Prediction-index reduction finished on %s at %.6f; wall %.3fs%s.',
+        index_device, wall_end, wall_end - wall_start,
+        '' if gpu_elapsed_ms is None else f'; GPU {gpu_elapsed_ms / 1000:.3f}s',
+    )
 
     if return_auxiliary_outputs:
         if auxiliary_outputs is None:

@@ -1,4 +1,6 @@
 import torch
+import nibabel as nib
+import logging
 
 from rsip.src.modules import ReadVolumes, SegmentationPipeline, PipelineSample, Module
 from typing import List
@@ -6,7 +8,7 @@ import os
 from warnings import warn
 from loop import loop_over
 from rsip.src.utils.data_manager import DataManager
-from rsip.src.data import IMG, RAW_IMG_PATTERN, RAW_SEG_PATTERN_BASE
+from rsip.src.data import IMG, RAW_IMG_PATTERN, RAW_SEG_PATTERN_BASE, AFFINE, normalize_orientation
 from rsip.src.data import PRED_SEG_INDICES
 from rsip.src.utils.pytorch.metrics import binarize, compute_dice_monai, compute_dice
 
@@ -77,3 +79,50 @@ def test_prediction():
         lung_tissue_dice = compute_dice(gt_sample.volumes['lung_tissue'][:,torch.newaxis], sample.volumes[PRED_SEG_INDICES][:,torch.newaxis], num_classes=2)
         # print(f'Case {attributes["case_id"]} - Lung Tissue Dice: {lung_tissue_dice:.4f}')
         assert lung_tissue_dice>0.8
+
+
+def test_prediction_restores_ipl_orientation_and_lung_dice():
+    records = DataManager().add_src(
+        test_data_folder,
+        [RAW_IMG_PATTERN, RAW_SEG_PATTERN_BASE + '/lung_tissue_seg.nii.gz'],
+    ).discover_src_paths()
+    if not records:
+        warn(f'Unable to locate image files at {os.path.join(test_data_folder, RAW_IMG_PATTERN)}')
+        return
+
+    attributes, [img_filename, lung_tissue_filename] = records[0]
+    sample = PipelineSample(volumes={IMG: img_filename}, attributes=attributes)
+    gt_sample = PipelineSample(
+        volumes={'lung_tissue': lung_tissue_filename}, attributes=attributes)
+    ReadVolumes()(sample)
+    ReadVolumes()(gt_sample)
+
+    ipl_input, _ = normalize_orientation(
+        {IMG: sample.volumes[IMG], AFFINE: sample.affine}, 'IPL')
+    ipl_gt, _ = normalize_orientation(
+        {IMG: gt_sample.volumes['lung_tissue'], AFFINE: gt_sample.affine}, 'IPL')
+    sample.volumes[IMG], sample.affine = ipl_input[IMG], ipl_input[AFFINE]
+    gt_lung = ipl_gt[IMG]
+    assert nib.aff2axcodes(sample.affine.detach().cpu().numpy()) == ('I', 'P', 'L')
+
+    segmentation_pipeline = SegmentationPipeline(
+        0,
+        compute_centerlines=False,
+        split_lesions_to_ccs=True,
+        perform_postprocessing=True,
+    )
+    segmentation_pipeline.set_main_model(main_config_path, main_model_path)
+    for model_path, config_path, model_name in additional_models:
+        segmentation_pipeline.add_model(config_path, model_path, name=model_name)
+
+    segmentation_pipeline(sample)
+
+    assert nib.aff2axcodes(sample.affine.detach().cpu().numpy()) == ('I', 'P', 'L')
+    assert tuple(sample.volumes[PRED_SEG_INDICES].shape) == tuple(sample.volumes[IMG].shape)
+    lung_tissue_dice = compute_dice(
+        gt_lung[:, torch.newaxis],
+        sample.volumes[PRED_SEG_INDICES][:, torch.newaxis],
+        num_classes=2,
+    )
+    logging.info('IPL orientation prediction lung Dice: %.6f', lung_tissue_dice)
+    assert lung_tissue_dice > 0.8

@@ -15,8 +15,8 @@ from rsip.src.utils.case_lists import normalize_case_id
 from rsip.src.utils.data_manager import DataManager
 from rsip.src.utils.probabilistic import group_random_partition
 
-from .keys import DETECTION_BOXES, FILENAME, IMG, TRUE_SEG_INDICES
-from .patterns import CASE_ID, CPM_TRAIN_BOXES_PATTERN, CPM_TRAIN_IMG_PATTERN, CPM_TRAIN_TRUE_SEG_PATTERN, SERIES
+from .keys import CONTEXT_IMG, DETECTION_BOXES, FILENAME, IMG, TRUE_SEG_INDICES
+from .patterns import CASE_ID, CPM_TRAIN_BOXES_PATTERN, CPM_TRAIN_CONTEXT_IMG_PATTERN, CPM_TRAIN_IMG_PATTERN, CPM_TRAIN_TRUE_SEG_PATTERN, SERIES
 from .prepared_cache import require_prepared_cache_kind
 
 
@@ -144,6 +144,17 @@ def _ensure_instance_crop(sample: dict[str, Any]) -> None:
     sample.update({IMG: image, TRUE_SEG_INDICES: segmentation.long(), DETECTION_BOXES: boxes, _CROPPED: True})
 
 
+def _crop_context_image(context_image: torch.Tensor, center: torch.Tensor, patch_size: Sequence[int],
+                        context_patch_scale: Sequence[float], pad_value: float) -> torch.Tensor:
+    """Crop a patch-size window from the precomputed context-resolution cache."""
+    context_center = center / center.new_tensor(context_patch_scale)
+    context_start = torch.round(context_center - torch.tensor(patch_size) / 2).long()
+    context_crop, _, _ = crop_with_boxes(
+        context_image, torch.zeros_like(context_image, dtype=torch.int64), torch.empty((0, 7)),
+        context_start, patch_size, pad_value)
+    return context_crop
+
+
 def random_affine_crop(sample: dict[str, Any], *, rotation_degrees: Sequence[float],
                        scale_range: Sequence[float], rotation_probability: float,
                        scale_probability: float) -> None:
@@ -160,6 +171,12 @@ def random_affine_crop(sample: dict[str, Any], *, rotation_degrees: Sequence[flo
         sample[IMG], sample[TRUE_SEG_INDICES], sample[DETECTION_BOXES], angles, scale,
         sample[_PAD_VALUE], source_center=sample[_CROP_CENTER], output_shape=sample[_PATCH_SIZE])
     sample.update({IMG: image, TRUE_SEG_INDICES: segmentation.long(), DETECTION_BOXES: boxes, _CROPPED: True})
+    if CONTEXT_IMG in sample:
+        context, _, _ = affine_augment_crop(
+            sample[CONTEXT_IMG], torch.zeros_like(sample[CONTEXT_IMG], dtype=torch.int64),
+            torch.empty((0, 7)), angles, scale, sample[_PAD_VALUE],
+            source_center=torch.tensor(sample[_PATCH_SIZE]) / 2, output_shape=sample[_PATCH_SIZE])
+        sample[CONTEXT_IMG] = context
 
 
 def random_axis_flip(sample: dict[str, Any], *, axis_probability: float) -> None:
@@ -168,6 +185,8 @@ def random_axis_flip(sample: dict[str, Any], *, axis_probability: float) -> None
     image, segmentation, boxes = flip_crop(
         sample[IMG], sample[TRUE_SEG_INDICES], sample[DETECTION_BOXES], axes)
     sample.update({IMG: image, TRUE_SEG_INDICES: segmentation, DETECTION_BOXES: boxes})
+    if CONTEXT_IMG in sample:
+        sample[CONTEXT_IMG] = sample[CONTEXT_IMG].flip(tuple(axis + 1 for axis in axes))
 
 
 def transpose_in_plane(sample: dict[str, Any]) -> None:
@@ -175,18 +194,23 @@ def transpose_in_plane(sample: dict[str, Any]) -> None:
     image, segmentation, boxes = transpose_xy_crop(
         sample[IMG], sample[TRUE_SEG_INDICES], sample[DETECTION_BOXES])
     sample.update({IMG: image, TRUE_SEG_INDICES: segmentation, DETECTION_BOXES: boxes})
+    if CONTEXT_IMG in sample:
+        sample[CONTEXT_IMG] = sample[CONTEXT_IMG].transpose(-1, -2)
 
 
 class CPMCaseCropDataset(Dataset):
     def __init__(self, samples: Sequence[Mapping[str, str]], patch_size: Sequence[int], sampler: Any,
                  image_pad_value: float, training: bool,
-                 augmentations: Sequence[tuple[float, Any]] = ()):
+                 augmentations: Sequence[tuple[float, Any]] = (),
+                 context_patch_scale: Sequence[float] | None = None):
         self.samples = list(samples)
         self.patch_size = tuple(patch_size)
         self.sampler = sampler
         self.image_pad_value = image_pad_value
         self.training = training
         self.augmentations = tuple(augmentations)
+        self.context_patch_scale = (None if context_patch_scale is None
+                                    else tuple(float(value) for value in context_patch_scale))
 
     def __len__(self) -> int:
         return len(self.samples)
@@ -206,6 +230,8 @@ class CPMCaseCropDataset(Dataset):
         sample = self.samples[index]
         # NPY keeps the case cache memory-mappable; crop_with_boxes then reads only the selected crop.
         image = torch.from_numpy(np.load(sample[IMG], mmap_mode='c')).unsqueeze(0)
+        context_image = (torch.from_numpy(np.load(sample[CONTEXT_IMG], mmap_mode='c')).unsqueeze(0)
+                         if self.context_patch_scale is not None else None)
         segmentation = torch.from_numpy(np.load(sample[TRUE_SEG_INDICES], mmap_mode='c')).unsqueeze(0)
         boxes = self._load_boxes(sample[DETECTION_BOXES])
         crops = []
@@ -217,22 +243,28 @@ class CPMCaseCropDataset(Dataset):
                     _CROP_CENTER: center, _PATCH_SIZE: self.patch_size,
                     _PAD_VALUE: self.image_pad_value, _CROPPED: False,
                 }
+                if context_image is not None:
+                    working[CONTEXT_IMG] = _crop_context_image(
+                        context_image, center, self.patch_size, self.context_patch_scale, self.image_pad_value)
                 for probability, augmentation in self.augmentations:
                     if random.random() < probability:
                         augmentation(working)
                 _ensure_instance_crop(working)
-                crop = (working[IMG], working[TRUE_SEG_INDICES].long(), working[DETECTION_BOXES])
+                crop = (working[IMG], working[TRUE_SEG_INDICES].long(), working[DETECTION_BOXES],
+                        working.get(CONTEXT_IMG))
             else:
                 start = torch.round(center - torch.tensor(self.patch_size) / 2).long()
                 crop = crop_with_boxes(image, segmentation, boxes, start, self.patch_size, self.image_pad_value)
-                crop = (crop[0], crop[1].long(), crop[2])
+                crop = (crop[0], crop[1].long(), crop[2],
+                        None if context_image is None else _crop_context_image(
+                            context_image, center, self.patch_size, self.context_patch_scale, self.image_pad_value))
             crops.append(crop)
 
-        max_boxes = max((crop_boxes.shape[0] for _, _, crop_boxes in crops), default=0)
+        max_boxes = max((crop_boxes.shape[0] for _, _, crop_boxes, _ in crops), default=0)
         annotations = torch.full((len(crops), max(max_boxes, 1), 7), -1.0)
-        for crop_index, (_, _, crop_boxes) in enumerate(crops):
+        for crop_index, (_, _, crop_boxes, _) in enumerate(crops):
             annotations[crop_index, :len(crop_boxes)] = crop_boxes
-        return {
+        result = {
             IMG: torch.stack([crop[0] for crop in crops]),
             TRUE_SEG_INDICES: torch.stack([crop[1] for crop in crops]).long(),
             DETECTION_BOXES: annotations,
@@ -241,6 +273,9 @@ class CPMCaseCropDataset(Dataset):
             # a static patch file.
             FILENAME: sample[IMG],
         }
+        if context_image is not None:
+            result[CONTEXT_IMG] = torch.stack([crop[3] for crop in crops])
+        return result
 
 
 def _single_case_collate(items: list[Mapping[str, torch.Tensor]]) -> Mapping[str, torch.Tensor]:
@@ -252,13 +287,18 @@ class CPMNetV2DataModule(LightningDataModule):
                  instance_sampler: Any, augmentations: Sequence[tuple[float, Any]],
                  image_pad_value: float, num_workers: int,
                  train_ratio: float, max_num_train_cases: int | None,
-                 training_cases: Set[str], validation_cases: Set[str], forbidden_case_ids: Set[str]):
+                 training_cases: Set[str], validation_cases: Set[str], forbidden_case_ids: Set[str],
+                 use_context_patch: bool = False):
         super().__init__()
         self._manager = DataManager().add_src(
             source_directory,
-            (CPM_TRAIN_IMG_PATTERN, CPM_TRAIN_TRUE_SEG_PATTERN, CPM_TRAIN_BOXES_PATTERN),
+            ((CPM_TRAIN_IMG_PATTERN, CPM_TRAIN_CONTEXT_IMG_PATTERN, CPM_TRAIN_TRUE_SEG_PATTERN, CPM_TRAIN_BOXES_PATTERN)
+             if use_context_patch else
+             (CPM_TRAIN_IMG_PATTERN, CPM_TRAIN_TRUE_SEG_PATTERN, CPM_TRAIN_BOXES_PATTERN)),
             data_parameters,
         )
+        self.context_patch_scale = (
+            data_parameters.get('context_patch_scale') if use_context_patch else None)
         self.patch_size = tuple(patch_size)
         self.instance_sampler = instance_sampler
         self.augmentations = tuple(augmentations)
@@ -279,7 +319,10 @@ class CPMNetV2DataModule(LightningDataModule):
         split = group_random_partition([attrs[CASE_ID] for attrs, _ in records], self.train_ratio, seed=42)
         training_samples, validation_samples = [], []
         for (attrs, filenames), is_training in zip(records, split):
-            sample = dict(zip((IMG, TRUE_SEG_INDICES, DETECTION_BOXES), filenames))
+            keys = ((IMG, CONTEXT_IMG, TRUE_SEG_INDICES, DETECTION_BOXES)
+                    if self.context_patch_scale is not None
+                    else (IMG, TRUE_SEG_INDICES, DETECTION_BOXES))
+            sample = dict(zip(keys, filenames))
             if attrs[SERIES] == 'phantom':
                 is_training = True
             if is_training:
@@ -292,10 +335,12 @@ class CPMNetV2DataModule(LightningDataModule):
                 self.validation_cases.add(attrs[CASE_ID])
         self.training_dataset = CPMCaseCropDataset(
             training_samples, self.patch_size, self.instance_sampler, self.image_pad_value,
-            training=True, augmentations=self.augmentations)
+            training=True, augmentations=self.augmentations,
+            context_patch_scale=self.context_patch_scale)
         self.validation_dataset = CPMCaseCropDataset(
             validation_samples, self.patch_size, self.instance_sampler,
-            self.image_pad_value, training=False)
+            self.image_pad_value, training=False,
+            context_patch_scale=self.context_patch_scale)
 
     def _loader(self, dataset: Dataset, shuffle: bool) -> DataLoader:
         return DataLoader(dataset, batch_size=1, shuffle=shuffle, collate_fn=_single_case_collate,

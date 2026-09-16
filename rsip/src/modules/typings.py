@@ -27,6 +27,7 @@ class PipelineSample:
     attributes: Optional[Dict[str, str]] = None
     segmentation_fnames: Optional[Sequence[str]] = None
     detections: Optional[List[DetectionRecord]] = None
+    debug_outputs: Optional[Dict[str, Any]] = None
 
 
 class Module(Protocol): #pragma: no cover

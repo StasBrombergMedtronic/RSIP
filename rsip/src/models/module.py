@@ -118,7 +118,7 @@ class SegmentationModule(LightningModule):
             tensor = torch.cat([tensor, context_tensor], dim=1)
 
         if len(self._additional_input_processors) > 0:
-            extra_channels = [processor(tensor) for processor in self._additional_input_processors]
+            extra_channels = [processor(inp, tensor) for processor in self._additional_input_processors]
             tensor = torch.cat([tensor] + extra_channels, dim=1)
 
         logits = self._net(tensor)
@@ -387,7 +387,9 @@ class AdditionalInputProcessor(nn.Module):
     def __init__(self, cfg: AdditionalInputConfig):
         super().__init__()
         self._cfg = cfg
-        self._channel_count = cfg.channel_count()
+        # Every builder contributes one input-shaped tensor, so the network can
+        # be constructed without knowing anything about the builder itself.
+        self._channel_count = 1
 
         if getattr(cfg, 'preprocess_with_conv', False):
             self._processing_block = nn.Sequential(
@@ -403,6 +405,18 @@ class AdditionalInputProcessor(nn.Module):
     def channel_count(self) -> int:
         return self._channel_count
 
-    def forward(self, tensor: torch.Tensor) -> torch.Tensor:
-        channels = self._cfg.build(tensor)
+    def forward(self, inp: TensorDict | torch.Tensor,
+                tensor: torch.Tensor | None = None) -> torch.Tensor:
+        # Tensor-only calls remain useful for isolated processor tests.
+        if tensor is None:
+            if not isinstance(inp, torch.Tensor):
+                raise TypeError('Additional input processing requires an image tensor.')
+            tensor, inp = inp, {}
+        channels = self._cfg.build(inp, tensor)
+        if not isinstance(channels, torch.Tensor):
+            raise TypeError('Additional input builders must return a torch.Tensor.')
+        if channels.shape != tensor.shape:
+            raise ValueError(
+                'Additional input builders must return a tensor with the same shape as the input, '
+                f'got {tuple(channels.shape)} and {tuple(tensor.shape)}.')
         return self._processing_block(channels)

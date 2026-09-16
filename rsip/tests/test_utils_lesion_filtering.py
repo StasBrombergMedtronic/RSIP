@@ -9,6 +9,7 @@ from rsip.src.utils.volumes.lesion_filtering import (
     filter_lesion_mask,
     keep_lesion_component,
     label_lesion_components,
+    measure_lesion_component,
     _as_3d_mask,
     _coerce_length,
     _normalize_spacing,
@@ -72,6 +73,17 @@ def test_label_lesion_components_reports_bbox_axes_for_sparse_component():
     assert components[0].major_axis_mm == 3.0
     assert components[0].minor_axis_mm == 2.0
     assert components[0].volume_mm3 == 5.0
+
+
+def test_measure_lesion_component_is_the_shared_bbox_measurement_source():
+    component = measure_lesion_component(
+        label_id=7,
+        voxel_count=5,
+        axis_lengths_mm=(3.0, 2.0, 1.0),
+        voxel_volume_mm3=2.0,
+    )
+
+    assert component == LesionComponentMeasurement(7, 5, 3.0, 1.0, 10.0)
 
 
 def test_filter_lesion_mask_keeps_component_when_minor_axis_rule_passes_without_override():

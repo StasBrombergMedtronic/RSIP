@@ -2,14 +2,14 @@ from __future__ import annotations
 
 from itertools import product
 import logging
-from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 import numpy as np
 import torch
+from scipy import ndimage
 
 from rsip.src.config import Config
-from rsip.src.data import AFFINE, IMG, TRUE_SEG_INDICES, normalize_orientation, normalize_spacing
+from rsip.src.data import AFFINE, CONTEXT_IMG, IMG, TRUE_SEG_INDICES, normalize_orientation, normalize_spacing
 from rsip.src.models.cpmnetv2 import (
     SEGMENTATION_LOGITS,
     decode_detections,
@@ -17,8 +17,6 @@ from rsip.src.models.cpmnetv2 import (
     gate_semantic_segmentation,
     rasterize_boxes,
 )
-from rsip.src.utils.io import read_nifti
-
 from .typings import DetectionRecord, PipelineSample
 
 
@@ -63,6 +61,27 @@ def _accumulate_semantic_logits(
     counts[(slice(None), *destination)] += 1
 
 
+def _lung_roi_overlay(image: np.ndarray, lung_roi: np.ndarray) -> np.ndarray:
+    """Render the ROI boundary on one axial slice of the model's actual input.
+
+    ``image`` is deliberately the post-crop, post-preprocessor image passed to
+    CPMNetV2 (rather than the source CT), so this is a faithful geometry/debug
+    artifact.  The slice with the largest ROI area makes the crop readily
+    reviewable.
+    """
+    image = np.asarray(image, dtype=np.float32)
+    lung_roi = np.asarray(lung_roi, dtype=bool)
+    if image.shape != lung_roi.shape:
+        raise ValueError('Model-input image and lung ROI must have identical shapes.')
+    slice_index = int(np.argmax(lung_roi.sum(axis=(1, 2))))
+    gray = np.clip((image[slice_index] + 1.0) * 127.5, 0, 255).astype(np.uint8)
+    overlay = np.repeat(gray[..., None], 3, axis=-1)
+    boundary = (ndimage.binary_dilation(lung_roi[slice_index])
+                ^ ndimage.binary_erosion(lung_roi[slice_index]))
+    overlay[boundary] = np.array([255, 0, 0], dtype=np.uint8)
+    return overlay
+
+
 class CPMNetV2Predictor:
     def __init__(self, device: str):
         self.device = device
@@ -75,7 +94,12 @@ class CPMNetV2Predictor:
         *,
         model_name: str,
         preceding_lung_mask: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[DetectionRecord]]:
+
+        return_probabilities: bool = False,
+        debug_output: dict[str, Any] | None = None,
+        debug_lung_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, list[DetectionRecord]] | tuple[torch.Tensor, torch.Tensor, list[DetectionRecord], torch.Tensor]:
+
         assert cfg.data.preprocessor is not None
         assert cfg.infer.sliding_window is not None and cfg.infer.detection is not None
         preprocessor = cfg.data.preprocessor[1]
@@ -83,20 +107,53 @@ class CPMNetV2Predictor:
         if not isinstance(original_image, torch.Tensor) or sample.affine is None:
             raise TypeError('CPMNetV2 prediction requires loaded image and affine tensors.')
         original_shape = original_image.shape[-3:]
-        original_roi = self._resolve_roi(sample, cfg, preceding_lung_mask, original_shape)
+        original_roi = self._resolve_roi(preceding_lung_mask, original_shape)
+        if debug_lung_mask is not None and tuple(debug_lung_mask.shape) != tuple(original_roi.shape):
+            raise ValueError('Debug lung mask must share the detector input shape.')
 
         working = {IMG: original_image, TRUE_SEG_INDICES: original_roi.to(torch.uint8), AFFINE: sample.affine}
         working, invert_orientation = normalize_orientation(working, cfg.data.orientation)
         working, invert_spacing = normalize_spacing(working, cfg.data.spacing)
+        debug_working = None
+        if debug_lung_mask is not None:
+            debug_working = {
+                IMG: original_image,
+                TRUE_SEG_INDICES: debug_lung_mask.to(torch.uint8),
+                AFFINE: sample.affine,
+            }
+            debug_working, _ = normalize_orientation(debug_working, cfg.data.orientation)
+            debug_working, _ = normalize_spacing(debug_working, cfg.data.spacing)
+            if tuple(debug_working[TRUE_SEG_INDICES].shape) != tuple(working[IMG].shape):
+                raise RuntimeError('Debug lung mask diverged from the model-input geometry.')
         full_model_shape = working[IMG].shape[-3:]
         image_np = working[IMG].squeeze(0).cpu().numpy()
         roi_np = working[TRUE_SEG_INDICES].squeeze(0).cpu().numpy() > 0
         model_roi = preprocessor.dilate_roi(roi_np)
-        image_np, cropped_affine, crop_slices = preprocessor.crop(
+        cropped_image_np, cropped_affine, crop_slices = preprocessor.crop(
             image_np, model_roi, working[AFFINE].cpu().numpy())
-        image_np = preprocessor.preprocess(
-            image_np, None if model_roi is None else model_roi[crop_slices])
+
+        cropped_roi = None if model_roi is None else model_roi[crop_slices]
+        image_np = preprocessor.preprocess(cropped_image_np, cropped_roi)
+        if debug_output is not None and cropped_roi is not None:
+            debug_lung_roi = (
+                cropped_roi if debug_working is None
+                else debug_working[TRUE_SEG_INDICES].squeeze(0).cpu().numpy()[crop_slices] > 0
+            )
+            debug_output['model_input_lung_roi_overlay'] = _lung_roi_overlay(
+                image_np, debug_lung_roi)
+            debug_output['model_input_shape'] = tuple(image_np.shape)
+            debug_output['model_input_crop_slices'] = tuple(
+                (crop.start, crop.stop) for crop in crop_slices)
+
         image = torch.from_numpy(image_np).unsqueeze(0)
+        context_image = None
+        if cfg.uses_context_patch_input:
+            context_shape = tuple(
+                int(np.ceil(size / scale))
+                for size, scale in zip(image.shape[-3:], cfg.data.context_patch_scale))
+            context_image = torch.nn.functional.interpolate(
+                image.unsqueeze(0), size=context_shape, mode='trilinear', align_corners=False,
+            ).squeeze(0)
 
         sliding_window = cfg.infer.sliding_window
         detection = cfg.infer.detection
@@ -119,60 +176,71 @@ class CPMNetV2Predictor:
                     _crop_pad(image, start, cfg.data.patch_size, preprocessor.pad_value)
                     for start in current_starts
                 ]).to(self.device)
-                output = model(batch)
+                if context_image is not None:
+                    context_batch = torch.stack([
+                        _crop_pad(
+                            context_image,
+                            tuple(int(round(offset / scale)) for offset, scale in zip(start, cfg.data.context_patch_scale)),
+                            cfg.data.patch_size, preprocessor.pad_value,
+                        )
+                        for start in current_starts
+                    ]).to(self.device)
+                    output = model({IMG: batch, CONTEXT_IMG: context_batch})
+                else:
+                    output = model(batch)
+                prediction_levels = (
+                    model.prediction_levels(output)
+                    if hasattr(model, 'prediction_levels') else (output,))
                 if has_segmentation_head:
                     assert semantic_sum is not None and semantic_counts is not None
-                    patch_logits = output[SEGMENTATION_LOGITS].detach().float().cpu()
+
+                    patch_logits = (
+                        model.prediction_segmentation_logits(output)
+                        if hasattr(model, 'prediction_segmentation_logits')
+                        else output[SEGMENTATION_LOGITS]
+                    ).detach().cpu().float()
+
                     for start, logits in zip(current_starts, patch_logits):
                         _accumulate_semantic_logits(
                             semantic_sum, semantic_counts, logits, start)
-                decoded = decode_detections(
-                    output,
-                    cfg.data.patch_size,
-                    cls_activation=model._net.cls_activation,
-                    score_threshold=detection.candidate_score_threshold,
-                    top_k=detection.candidate_top_k,
-                    nms_threshold=detection.candidate_nms_iou_threshold,
-                    keep_per_class=detection.candidate_keep_per_class,
-                )
-                for start, rows in zip(current_starts, decoded):
-                    rows = rows.detach().cpu()
-                    if rows.numel():
-                        rows[:, 2:5] += rows.new_tensor(start)
-                        detections.append(rows)
+                for level in prediction_levels:
+                    decoded = decode_detections(
+                        level, cfg.data.patch_size,
+                        cls_activation=model._net.cls_activation,
+                        score_threshold=detection.candidate_score_threshold,
+                        top_k=detection.candidate_top_k,
+                        nms_threshold=detection.candidate_nms_iou_threshold,
+                        keep_per_class=detection.candidate_keep_per_class,
+                    )
+                    for start, rows in zip(current_starts, decoded):
+                        rows = rows.detach().cpu()
+                        if rows.numel():
+                            rows[:, 2:5] += rows.new_tensor(start)
+                            detections.append(rows)
         candidates = torch.cat(detections) if detections else torch.empty((0, 8))
         retained = self._finalize(candidates, cfg)
         if has_segmentation_head:
             assert semantic_sum is not None and semantic_counts is not None
             assert cfg.infer.mask_refinement is not None
             merged_logits = semantic_sum / semantic_counts.clamp_min(1)
-            indices, probs, survival = gate_semantic_segmentation(
+            indices, probabilities, survival = gate_semantic_segmentation(
                 [retained],
                 merged_logits.unsqueeze(0),
                 box_expansion_factor=cfg.infer.mask_refinement.box_expansion_factor,
                 segmentation_weights=cfg.infer.segmentation_weights,
             )
             row_survival = survival[0]
-            max_candidate_score = float(candidates[:, 1].max()) if len(candidates) else 0.0
-            raw_foreground_ratio = float(
-                (merged_logits.argmax(dim=0) > 0).float().mean())
-            logging.info(
-                'CPMNetV2 raw diagnostics: candidates=%d max_score=%.4f retained=%d '
-                'raw_seg_foreground_ratio=%.8f gate_survivors=%d.',
-                len(candidates), max_candidate_score, len(retained),
-                raw_foreground_ratio, sum(row_survival),
-            )
         else:
             class_thresholds = detection.score_thresholds(
                 len(cfg.data.segmentation_fnames))
-            indices, probs = rasterize_boxes(
+            indices, probabilities = rasterize_boxes(
                 [retained], image.shape[-3:], len(cfg.data.segmentation_fnames), class_thresholds)
             row_survival = [True] * len(retained)
         full_indices = torch.zeros((1, *full_model_shape), dtype=indices.dtype)
-        full_probs = torch.zeros((len(cfg.data.segmentation_fnames) + 1, *full_model_shape), dtype=probs.dtype)
-        full_probs[0] = 1
         full_indices[(slice(None), *crop_slices)] = indices[0]
-        full_probs[(slice(None), *crop_slices)] = probs[0]
+        full_probabilities = torch.zeros(
+            (probabilities.shape[1], *full_model_shape), dtype=probabilities.dtype)
+        full_probabilities[(slice(None), *crop_slices)] = probabilities[0]
         roi_model = torch.zeros(full_model_shape, dtype=torch.bool)
         roi_model[crop_slices] = True
 
@@ -183,14 +251,10 @@ class CPMNetV2Predictor:
         indices_original = invert_orientation(
             invert_spacing(full_indices, key=TRUE_SEG_INDICES), key=TRUE_SEG_INDICES,
         ).round().long()
-        probs_original = invert_orientation(invert_spacing(full_probs)).float()
-        if has_segmentation_head:
-            accepted_original = indices_original.squeeze(0) > 0
-            probs_original[:, ~accepted_original] = 0
-            probs_original[0, ~accepted_original] = 1
         roi_original = invert_orientation(
             invert_spacing(roi_model.unsqueeze(0), key=TRUE_SEG_INDICES), key=TRUE_SEG_INDICES,
         ).bool()
+        probabilities_original = invert_orientation(invert_spacing(full_probabilities)).float()
         records = [
             self._record(
                 row, model_affine, sample.affine, cfg.data.segmentation_fnames,
@@ -198,24 +262,14 @@ class CPMNetV2Predictor:
             )
             for row, survived in zip(retained, row_survival)
         ]
-        return indices_original, probs_original, roi_original, records
+        if return_probabilities:
+            return indices_original, roi_original, records, probabilities_original
+        return indices_original, roi_original, records
 
-    def _resolve_roi(self, sample: PipelineSample, cfg: Config, preceding: torch.Tensor | None,
-                     shape: Sequence[int]) -> torch.Tensor:
+    def _resolve_roi(self, preceding: torch.Tensor | None, shape: Sequence[int]) -> torch.Tensor:
         if preceding is not None and preceding.any():
-            logging.info('CPMNetV2 ROI source: processed preceding-model lung prediction.')
+            logging.info('CPMNetV2 ROI source: supplied lung mask.')
             return preceding.bool()
-        source = (sample.attributes or {}).get('_source_image_filename')
-        if source:
-            assert cfg.data.preprocessor is not None
-            lung_mask_filename = getattr(cfg.data.preprocessor[1], 'lung_mask_filename', None)
-            sibling = Path(source).parent / lung_mask_filename if lung_mask_filename else None
-            if sibling is not None and sibling.is_file():
-                mask, affine = read_nifti(sibling)
-                if mask.shape[-3:] == tuple(shape) and torch.allclose(affine.to(sample.affine), sample.affine):
-                    logging.info('CPMNetV2 ROI source: sibling %s.', sibling.name)
-                    return mask > 0
-                logging.warning('Ignoring sibling lung mask with geometry different from the input scan: %s', sibling)
         logging.warning('CPMNetV2 ROI source: full-scan fallback.')
         return torch.ones((1, *shape), dtype=torch.bool)
 

@@ -1,10 +1,17 @@
+import multiprocessing
+import logging
+from pathlib import Path
+
+import nibabel as nib
+import numpy as np
+import torch
+from nibabel.processing import resample_from_to
+
 from rsip.src.modules import PipelineSample, SegmentationPipeline
 
 from typing import Annotated, Set
-from pathlib import Path
 from functools import partial
 import inspect
-import logging
 from time import perf_counter
 
 import typer
@@ -23,6 +30,52 @@ from rsip.src.data import SegmentationDataModule, CPMNetV2DataModule, RAW_IMG_PA
     IMG, TRUE_SEG_INDICES, AFFINE, PRED_SEG_INDICES, PRED_SEG_PROBS, TRAIN_FINE_MASK_PATTERN, TRAIN_PLEURA_EDGE_DISTANCE_MAP_PATTERN, TRAIN_PLEURA_SIGNED_EDT_DISTANCE_MAP_PATTERN, TRAIN_AIRWAY_SIGNED_EDT_DISTANCE_MAP_PATTERN, TRAIN_VESSEL_SIGNED_EDT_DISTANCE_MAP_PATTERN
 from rsip.src.models import SegmentationModule, CPMNetV2Module, SegmentationCallback
 from rsip.src.data.cpmnetv2 import materialize_original_class_masks
+
+
+def _crop_callback_input_to_lung_gt(
+        inp: TensorDict, cfg: Config,
+) -> tuple[TensorDict, tuple[slice, slice, slice], tuple[int, int, int]] | None:
+    """Crop a ClearML callback input using its verified sibling GT lung mask.
+
+    This intentionally lives at the callback boundary: the general prediction
+    pipeline remains unaware of the GT-only evaluation shortcut.
+    """
+    source = inp.get('_source_image_filename')
+    preprocessor = cfg.data.preprocessor[1] if cfg.data.preprocessor is not None else None
+    lung_name = getattr(preprocessor, 'lung_mask_filename', None)
+    sibling = Path(source).parent / lung_name if source and lung_name else None
+    if sibling is None or not sibling.is_file():
+        logging.warning('ClearML callback lung crop unavailable: sibling lung mask was not found.')
+        return None
+    try:
+        image, affine = inp[IMG], inp[AFFINE]
+        full_shape = tuple(image.shape[-3:])
+        affine_np = affine.detach().cpu().numpy()
+        resampled = resample_from_to(nib.load(sibling), (full_shape, affine_np), order=0)
+        if resampled.shape != full_shape or not np.allclose(resampled.affine, affine_np, atol=1e-5):
+            raise ValueError('resampled mask failed shape/affine verification')
+        lung_roi = preprocessor.dilate_roi(np.asanyarray(resampled.dataobj) > 0)
+        _, _, slices = preprocessor.crop(
+            np.zeros(full_shape, dtype=np.uint8), lung_roi, affine_np)
+        if all(part.start == 0 and part.stop == size for part, size in zip(slices, full_shape)):
+            return None
+        cropped = {
+            # Clone: a sliced tensor is otherwise a view that retains the
+            # full CT allocation for the duration of callback inference.
+            key: (value[(..., *slices)].clone() if isinstance(value, torch.Tensor)
+                  and tuple(value.shape[-3:]) == full_shape else value)
+            for key, value in inp.items()
+        }
+        cropped_affine = affine.clone()
+        offset = torch.tensor([part.start for part in slices], dtype=affine.dtype, device=affine.device)
+        cropped_affine[:3, 3] += cropped_affine[:3, :3] @ offset
+        cropped[AFFINE] = cropped_affine
+        logging.info('ClearML callback cropped CPM input with verified GT lung mask: %s -> %s.',
+                     full_shape, tuple(cropped[IMG].shape[-3:]))
+        return cropped, slices, full_shape
+    except Exception as exc:  # noqa: BLE001
+        logging.warning('ClearML callback lung crop ignored because mask verification failed: %s', exc)
+        return None
 
 
 def _bind_context_patch_scale(augmentations, context_patch_scale):
@@ -80,11 +133,8 @@ def main(gpu: Annotated[int, Option(prompt=True, min=0)],
     held_out_case_ids = read_case_ids_csv(TEST_SET_CASES_FILENAME)
     metrics_case_ids = read_case_ids_txt(TEST_CASES_FOR_CLEARML_FILENAME)
     _validate_metrics_case_ids(metrics_case_ids, held_out_case_ids)
-    if cfg.train.max_num_clearml_test_cases is not None:
-        metrics_case_ids = set(sorted(metrics_case_ids)[
-            :cfg.train.max_num_clearml_test_cases])
     has_fine_mask = cfg.data.fine_structure_masks is not None and cfg.data.fine_structure_masks.has_any_masks()
-    has_context_patch = cfg.data.context_patch_scale is not None
+    has_context_patch = cfg.uses_context_patch_input
     has_pleura_edge_map = cfg.data.edt_maps.pleura_edge_distance_map
     has_pleura_signed_edt_map = cfg.data.edt_maps.pleura_signed_edt_distance_map
     has_airway_signed_edt_map = cfg.data.edt_maps.airway_signed_edt_distance_map
@@ -146,7 +196,7 @@ def main(gpu: Annotated[int, Option(prompt=True, min=0)],
     num_output_channels = cfg.num_output_channels
     if is_detection:
         assert cfg.infer.detection is not None and cfg.data.spacing is not None
-        module = CPMNetV2Module(
+        common_detection_kwargs = dict(
             lr=cfg.train.lr,
             weight_decay=cfg.train.weight_decay,
             num_classes=len(cfg.data.segmentation_fnames),
@@ -161,7 +211,13 @@ def main(gpu: Annotated[int, Option(prompt=True, min=0)],
                 else cfg.infer.mask_refinement.model_dump()
             ),
             segmentation_weights=cfg.infer.segmentation_weights,
+            additional_input_channels=cfg.net.additional_input_channels,
+            deep_supervision_weight_mode=cfg.train.deep_supervision_weight_mode,
+        )
+        module = CPMNetV2Module(
             freeze_detection=cfg.train.freeze_detection,
+            using_context_patch_input=False,
+            **common_detection_kwargs,
         )
     else:
         module = SegmentationModule(lr=cfg.train.lr,
@@ -175,7 +231,7 @@ def main(gpu: Annotated[int, Option(prompt=True, min=0)],
                                     augmentations=augmentations,
                                     losses=losses,
                                     additional_input_channels=cfg.net.additional_input_channels,
-                                    using_context_patch_input=has_context_patch,
+                                    using_context_patch_input=False,
                                     smooth_gt_masks=cfg.train.smooth_gt_masks,
                                     binary_mode=cfg.train.binary_mode,
                                     target_segmentation_label_indices=cfg.target_segmentation_label_indices)
@@ -231,15 +287,39 @@ def main(gpu: Annotated[int, Option(prompt=True, min=0)],
         ).set_main_model(cfg, module)
 
         def full_scan_predictor(inp: TensorDict) -> None:
-            source_image_filename = inp.pop('_source_image_filename', None)
+            callback_crop = (
+                _crop_callback_input_to_lung_gt(inp, cfg)
+                if is_detection and cfg.train.use_lung_gt_in_full_scan_clearml_callback else None)
+            predictor_input = inp if callback_crop is None else callback_crop[0]
+            if callback_crop is not None:
+                # Release callback references to the full-volume CT before
+                # the expensive pipeline work begins.
+                inp[IMG] = predictor_input[IMG]
+                inp[AFFINE] = predictor_input[AFFINE]
+            source_image_filename = predictor_input.pop('_source_image_filename', None)
             volumes = {key: tensor for key,
-                       tensor in inp.items() if key != AFFINE}
+                       tensor in predictor_input.items() if key != AFFINE}
             attributes = ({'_source_image_filename': source_image_filename}
                           if source_image_filename is not None else None)
-            sample = PipelineSample(volumes=volumes, affine=inp[AFFINE], attributes=attributes)
+            sample = PipelineSample(volumes=volumes, affine=predictor_input[AFFINE], attributes=attributes)
             seg_module(sample)
-            inp[PRED_SEG_INDICES] = sample.volumes[PRED_SEG_INDICES]
-            inp[PRED_SEG_PROBS] = sample.volumes[PRED_SEG_PROBS]
+
+            prediction = sample.volumes[PRED_SEG_INDICES]
+            inp[PRED_SEG_INDICES] = prediction
+            if callback_crop is not None:
+                # Preserve the crop geometry for callback metrics and ClearML
+                # artifacts. Do not rebuild a full-volume prediction solely
+                # for reporting.
+                inp[AFFINE] = predictor_input[AFFINE]
+                inp['_clearml_callback_crop_slices'] = callback_crop[1]
+            # CPM full-scan inference currently returns discrete detector/semantic
+            # labels.  ClearML's full-scan Dice callback consumes those labels,
+            # while probability volumes are optional.  Keep them when supplied
+            # by a regular segmentation pipeline instead of failing CPM training
+            # after an otherwise successful validation epoch.
+            if PRED_SEG_PROBS in sample.volumes:
+                inp[PRED_SEG_PROBS] = sample.volumes[PRED_SEG_PROBS]
+
 
         # Create callback
         callbacks.append(SegmentationCallback(cfg,
@@ -250,6 +330,7 @@ def main(gpu: Annotated[int, Option(prompt=True, min=0)],
                                               full_scan_filenames,
                                               full_scan_predictor,
                                               binary_mode=cfg.train.binary_mode,
+                                              full_scan_metrics_every_n_epochs=cfg.train.full_scan_metrics_every_n_epochs,
                                               checkpoint_start_epoch=(
                                                   cfg.train.periodic_checkpoints.start_epoch
                                                   if is_detection and cfg.train.periodic_checkpoints is not None else None),
@@ -269,12 +350,13 @@ def main(gpu: Annotated[int, Option(prompt=True, min=0)],
             instance_sampler=cfg.train.instance_sampling[1],
             augmentations=augmentations,
             image_pad_value=cfg.data.preprocessor[1].pad_value,
-            num_workers=0 if cfg.train.num_workers is None else cfg.train.num_workers,
+            num_workers=(multiprocessing.cpu_count() - 1) if cfg.train.num_workers is None else cfg.train.num_workers,
             train_ratio=cfg.train.train_ratio,
             max_num_train_cases=cfg.train.max_num_train_cases,
             training_cases=training_cases,
             validation_cases=validation_cases,
             forbidden_case_ids=held_out_case_ids,
+            use_context_patch=has_context_patch,
         )
     else:
         datamodule = SegmentationDataModule(patch_directory, cfg.data.model_dump(), src_patterns,

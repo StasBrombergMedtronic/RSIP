@@ -387,8 +387,8 @@ def drop_filtered_lesion_pairs(
         print(
             f"  [lesion-filter] case {case_id}: dropped GT labels {sorted(dropped_gt_labels)}; "
             f"matched PRED labels dropped: {sorted(dropped_pred_labels)} "
-            f"(GT {len(gt_lesions)}\u2192{len(kept_gt)}, "
-            f"PRED {len(pred_lesions)}\u2192{len(kept_pred)})"
+            f"(GT {len(gt_lesions)}->{len(kept_gt)}, "
+            f"PRED {len(pred_lesions)}->{len(kept_pred)})"
         )
     return kept_gt, kept_pred
 

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import heapq
+import logging
+import time
 from dataclasses import dataclass, field
 from typing import Any, Optional, Sequence
 
@@ -96,6 +98,7 @@ def reduce_and_reconnect_vessel_mask(
     between nearby surviving components. Accepted paths are added to the filtered
     mask, and the returned stats describe both filtering and bridge creation.
     """
+    total_started = time.perf_counter()
     cfg = config or VesselCCReconnectConfig()
     vessel_mask_3d = _as_3d_bool(vessel_mask, name="vessel_mask")
     lung_mask_3d = _as_3d_bool(lung_mask, name="lung_mask")
@@ -118,7 +121,10 @@ def reduce_and_reconnect_vessel_mask(
         )
 
     lung_roi = lung_mask_3d | vessel_mask_3d
+    closing_started = time.perf_counter()
     lung_mask_closed = close_lung_mask(lung_roi, cfg.lung_closing_iterations)
+    closing_seconds = time.perf_counter() - closing_started
+    filtering_started = time.perf_counter()
     filter_result = _filter_vessel_mask_in_lung_cupy(
         vessel_mask=vessel_mask_3d,
         lung_mask=lung_mask_closed,
@@ -132,6 +138,7 @@ def reduce_and_reconnect_vessel_mask(
         )
     else:
         filtered_mask, cc_after_filter, cc_before = filter_result
+    filtering_seconds = time.perf_counter() - filtering_started
 
     base_stats: dict[str, Any] = {
         "enabled": True,
@@ -157,6 +164,7 @@ def reduce_and_reconnect_vessel_mask(
         )
 
     affine_4x4 = _normalize_affine(affine)
+    gate_started = time.perf_counter()
     try:
         ct_adaptive_gate = adaptive_threshold_ct_gate_3d(
             ct_img=ct_3d,
@@ -175,7 +183,9 @@ def reduce_and_reconnect_vessel_mask(
             base_stats,
             f"ct_gate_failed:{exc}",
         )
+    gate_seconds = time.perf_counter() - gate_started
 
+    reconnect_started = time.perf_counter()
     final_mask, debug = reconnect_cc_gaps_ckdtree_3d(
         pred_seg_img=filtered_mask,
         lung_mask=lung_mask_closed,
@@ -187,6 +197,15 @@ def reduce_and_reconnect_vessel_mask(
         allow_same_cc=cfg.allow_same_cc,
         connection_method=cfg.connection_method,
     )
+    reconnect_seconds = time.perf_counter() - reconnect_started
+    reconnect_timing = debug['stats']['timing_seconds']
+    logging.info(
+        'Vessel reconnect inner timing: setup=%.2fs, candidates=%.2fs, '
+        'path_search=%.2fs, finalization=%.2fs; total=%.2fs.',
+        reconnect_timing['setup'], reconnect_timing['candidate_generation'],
+        reconnect_timing['path_search'], reconnect_timing['finalization'],
+        reconnect_timing['total'],
+    )
     added_bridge_mask = final_mask & (~filtered_mask)
     cc_after_reconnect = _count_connected_components(final_mask)
     stats = {
@@ -195,7 +214,23 @@ def reduce_and_reconnect_vessel_mask(
         "vessel_cc_after_reconnection": cc_after_reconnect,
         "ct_adaptive_gate_voxels": int(np.count_nonzero(ct_adaptive_gate)),
         "fallback_reason": None,
+        "timing_seconds": {
+            "lung_closing": closing_seconds,
+            "small_cc_filter": filtering_seconds,
+            "ct_adaptive_gate": gate_seconds,
+            "reconnect": reconnect_seconds,
+            "total": time.perf_counter() - total_started,
+        },
     }
+    logging.info(
+        'Vessel reconnection timing: closing=%.2fs, filter=%.2fs, gate=%.2fs, '
+        'reconnect=%.2fs, total=%.2fs; components=%d->%d, surfaces=%d, '
+        'candidate_pairs=%d, candidates=%d, accepted=%d.',
+        closing_seconds, filtering_seconds, gate_seconds, reconnect_seconds,
+        stats['timing_seconds']['total'], cc_before, cc_after_filter,
+        stats['surface_voxels'], stats['total_cross_surface_pairs'],
+        stats['nearest_cc_pairs_tested'], stats['accepted_connections'],
+    )
     return VesselCCReconnectResult(
         final_mask=final_mask.astype(bool, copy=False),
         added_bridge_mask=added_bridge_mask.astype(bool, copy=False),
@@ -504,6 +539,7 @@ def reconnect_cc_gaps_ckdtree_3d(
     connection_method: str = "grid_dijkstra",
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Reconnect nearby vessel CCs when the connecting path stays inside the CT gate."""
+    total_started = time.perf_counter()
     pred_bin = _as_3d_bool(pred_seg_img, name="pred_seg_img")
     lung_mask_3d = _as_3d_bool(lung_mask, name="lung_mask")
     ct_gate = _as_3d_bool(ct_adaptive_gate, name="ct_adaptive_gate")
@@ -522,6 +558,7 @@ def reconnect_cc_gaps_ckdtree_3d(
     component_radius_cache: dict[int, float] = {}
     surface_mask = extract_surface_voxels_3d(pred_bin)
     surface_coords = np.argwhere(surface_mask)
+    setup_seconds = time.perf_counter() - total_started
 
     voxel_sizes = affine_voxel_sizes(affine)
     representative_voxel_size_mm = float(np.mean(voxel_sizes))
@@ -541,10 +578,13 @@ def reconnect_cc_gaps_ckdtree_3d(
     tested_nearest_pairs = 0
     total_cross_surface_pairs = 0
 
+    candidate_seconds = 0.0
+    path_search_seconds = 0.0
     if nlab < 2 or surface_coords.shape[0] < 2:
         bridge_skel = np.zeros_like(pred_bin, dtype=bool)
         bridge_volume = np.zeros_like(pred_bin, dtype=bool)
     else:
+        candidate_started = time.perf_counter()
         surface_labels = cc_labels[tuple(surface_coords.T)]
         surface_world = voxel_coords_to_world(surface_coords, affine)
         surface_tree = cKDTree(surface_world)
@@ -614,11 +654,13 @@ def reconnect_cc_gaps_ckdtree_3d(
             key=lambda item: (item[0], item[3], item[4], item[1], item[2]),
         )
         tested_nearest_pairs = len(candidates)
+        candidate_seconds = time.perf_counter() - candidate_started
 
         bridge_skel = np.zeros_like(pred_bin, dtype=bool)
         bridge_volume = np.zeros_like(pred_bin, dtype=bool)
         dsu_parent = list(range(int(nlab) + 1))
         shape = np.asarray(pred_bin.shape, dtype=np.int64)
+        path_search_started = time.perf_counter()
         for distance_mm, i, j, label_i, label_j in candidates:
             if (
                 not allow_same_cc
@@ -704,6 +746,7 @@ def reconnect_cc_gaps_ckdtree_3d(
                     "target_radius_voxels": radius_j,
                 }
             )
+        path_search_seconds = time.perf_counter() - path_search_started
 
     if not bridge_volume.any():
         bridge_volume = bridge_skel.copy()
@@ -720,6 +763,7 @@ def reconnect_cc_gaps_ckdtree_3d(
 
     added_bridge_voxels = int(np.count_nonzero(final_pred & (~pred_bin)))
     final_voxel_count = int(np.count_nonzero(final_pred))
+    finalization_seconds = time.perf_counter() - total_started - setup_seconds - candidate_seconds - path_search_seconds
     stats = {
         "method": f"ckdtree_cc_{connection_method}",
         "connected_components_original": int(nlab),
@@ -739,6 +783,13 @@ def reconnect_cc_gaps_ckdtree_3d(
         "pred_voxels_before": original_voxel_count,
         "pred_voxels_after": final_voxel_count,
         "rejected": rejected,
+        "timing_seconds": {
+            "setup": setup_seconds,
+            "candidate_generation": candidate_seconds,
+            "path_search": path_search_seconds,
+            "finalization": finalization_seconds,
+            "total": time.perf_counter() - total_started,
+        },
     }
     debug = {
         "cc_labels_original": cc_labels,
