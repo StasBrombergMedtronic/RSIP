@@ -10,7 +10,7 @@ from rsip.src.centerlines.enums_and_configs import SliceCenteringMethod, SliceCe
 
 from evo.skeleton_graph.volume_tree_node import VolumeTreeNode
 from evo.skeleton_graph.volume_tree import VolumeTree
-from evo.utils.run_interpolation_tree import bresenham_line_3d
+from evo.skeleton_graph.run_interpolation_tree import bresenham_line_3d
 
 import scipy.ndimage as ndi
 import cv2

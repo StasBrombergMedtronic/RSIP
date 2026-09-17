@@ -10,7 +10,7 @@ from scipy.spatial import cKDTree
 from skimage.measure import label as sk_label
 
 from evo.skeleton_graph.volume_tree import VolumeTree
-from evo.utils.run_interpolation_tree import interp_graph
+from evo.skeleton_graph.run_interpolation_tree import interp_graph
 
 from .metric_base import Metric, MetricResult
 
