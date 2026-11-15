@@ -121,7 +121,14 @@ class SegmentationModule(LightningModule):
             extra_channels = [processor(inp, tensor) for processor in self._additional_input_processors]
             tensor = torch.cat([tensor] + extra_channels, dim=1)
 
-        logits = self._net(tensor)
+        # Limit automatic mixed precision to unmanaged CUDA inference. Training
+        # and caller-provided autocast contexts retain their precision policy.
+        if (tensor.is_cuda and not self.training and not torch.is_grad_enabled()
+                and not torch.is_autocast_enabled('cuda')):
+            with torch.autocast('cuda', dtype=torch.float16):
+                logits = self._net(tensor).float()
+        else:
+            logits = self._net(tensor)
         return logits
 
     def _prepare_context_tensor(self, inp: TensorDict, image_tensor: torch.Tensor) -> torch.Tensor:
@@ -329,7 +336,7 @@ class SegmentationModule(LightningModule):
                 print(f'[SegmentationModule] HU range issue for {sample_name}: min={hu_min:.1f}, max={hu_max:.1f}')
 
             unique_value_count = torch.unique(sample_ct).numel()
-            if unique_value_count <= 1000:
+            if unique_value_count <= 500:
                 print(f'[SegmentationModule] HU quantization suspected for {sample_name}: unique_values={int(unique_value_count)}')
 
             if labels_present:

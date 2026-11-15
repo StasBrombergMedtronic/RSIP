@@ -16,6 +16,7 @@ from scipy.ndimage import generate_binary_structure
 
 _EDT_GPU_AVAILABLE: Optional[bool] = None
 _MIN_CUPY_FILLED_LUNG_MASK_VOXELS = 100_000
+_FILLED_LUNG_MASK_CROP_MARGIN = 8
 
 
 def spacing_from_affine(affine: Optional[torch.Tensor | np.ndarray]) -> Tuple[float, float, float]:
@@ -647,7 +648,9 @@ def create_filled_lung_mask(
 
     The lung region is closed morphologically from ``lung_label`` voxels, then
     internal holes are filled while preserving the label support used to define
-    the thoracic region.
+    the thoracic region. Processing is cropped to the nonzero-label bounding
+    box with an eight-voxel margin, then restored to the original shape. Larger
+    closing radii increase the margin to at least the effective radius.
 
     Args:
         segmentation: Labeled segmentation volume.
@@ -662,30 +665,58 @@ def create_filled_lung_mask(
         cp.ndarray is not np.ndarray
         and isinstance(segmentation, cp.ndarray)
     )
+    xp = cp if input_is_cupy else np
+    segmentation = xp.asarray(segmentation)
+    original_shape = segmentation.shape
+    margin = max(
+        _FILLED_LUNG_MASK_CROP_MARGIN,
+        _effective_closing_radius(original_shape, closing_radius),
+    )
+    foreground = segmentation != 0
+    crop_slices = []
+    for axis, size in enumerate(original_shape):
+        other_axes = tuple(i for i in range(segmentation.ndim) if i != axis)
+        indices = xp.flatnonzero(foreground.any(axis=other_axes))
+        if indices.size == 0:
+            return xp.zeros(original_shape, dtype=xp.uint8)
+        crop_slices.append(slice(
+            max(0, int(indices[0]) - margin),
+            min(size, int(indices[-1]) + 1 + margin),
+        ))
+    del foreground
+    crop_slices = tuple(crop_slices)
+    cropped = any(s.start != 0 or s.stop != size
+                  for s, size in zip(crop_slices, original_shape))
+    if cropped:
+        segmentation = xp.ascontiguousarray(segmentation[crop_slices])
+
     if input_is_cupy:
-        return _create_filled_lung_mask_cupy(
+        result = _create_filled_lung_mask_cupy(
             segmentation,
             lung_label=lung_label,
             preserved_labels=preserved_labels,
             closing_radius=closing_radius,
         )
+    else:
+        result = _try_create_filled_lung_mask_numpy_on_gpu(
+            segmentation,
+            lung_label=lung_label,
+            preserved_labels=preserved_labels,
+            closing_radius=closing_radius,
+        )
+        if result is None:
+            result = _create_filled_lung_mask_cpu(
+                segmentation,
+                lung_label=lung_label,
+                preserved_labels=preserved_labels,
+                closing_radius=closing_radius,
+            )
 
-    segmentation_np = np.asarray(segmentation)
-    gpu_result = _try_create_filled_lung_mask_numpy_on_gpu(
-        segmentation_np,
-        lung_label=lung_label,
-        preserved_labels=preserved_labels,
-        closing_radius=closing_radius,
-    )
-    if gpu_result is not None:
-        return gpu_result
-
-    return _create_filled_lung_mask_cpu(
-        segmentation_np,
-        lung_label=lung_label,
-        preserved_labels=preserved_labels,
-        closing_radius=closing_radius,
-    )
+    if not cropped:
+        return result
+    restored = xp.zeros(original_shape, dtype=xp.uint8)
+    restored[crop_slices] = result
+    return restored
 
 
 def gray_dilation_cupy(volume: np.ndarray, size: int) -> np.ndarray:

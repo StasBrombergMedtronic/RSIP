@@ -42,8 +42,9 @@ def standardize_HU_values(
     ref_p5: int = -1023,
     ref_p95: int = 135,
     device: torch.device | str | None = None,
+    verbose: bool = False,
 ) -> torch.Tensor:
-    """Linearly remap intensities using torch ops (GPU when available/requested)."""
+    """Remap intensities, optionally printing diagnostics with ``verbose=True``."""
 
     if volume.dim() != 3:
         raise ValueError(f"Expected a 3D tensor, received shape {tuple(volume.shape)}")
@@ -59,19 +60,21 @@ def standardize_HU_values(
         raise RuntimeError(f"Requested CUDA device {target_device} but CUDA is unavailable.")
 
     working = volume.to(dtype=torch.float32, device=target_device, non_blocking=True)
-    minimum, maximum = torch.aminmax(working)
-    print(
-        f'HU standardization input: shape={tuple(working.shape)}, dtype={working.dtype}, '
-        f'device={working.device}, min={float(minimum.item())}, max={float(maximum.item())}, '
-        f'torch_seed={torch.initial_seed()}',
-        flush=True,
-    )
-    _print_hu_standardization_gpu_state('before_percentiles', working)
+    if verbose:
+        minimum, maximum = torch.aminmax(working)
+        print(
+            f'HU standardization input: shape={tuple(working.shape)}, dtype={working.dtype}, '
+            f'device={working.device}, min={float(minimum.item())}, max={float(maximum.item())}, '
+            f'torch_seed={torch.initial_seed()}',
+            flush=True,
+        )
+        _print_hu_standardization_gpu_state('before_percentiles', working)
 
-    p5, p95 = _compute_percentiles(working)
+    p5, p95 = _compute_percentiles(working, verbose=verbose)
 
-    print("5th percentile:", p5, "95th percentile:", p95)
-    print("ref 5th percentile:", ref_p5, "ref 95th percentile:", ref_p95)
+    if verbose:
+        print("5th percentile:", p5, "95th percentile:", p95)
+        print("ref 5th percentile:", ref_p5, "ref 95th percentile:", ref_p95)
 
     standardized = _linear_map_to_reference(working, ref_p5, ref_p95, p5, p95)
     return standardized.to(dtype=original_dtype, device=original_device, non_blocking=True)
@@ -119,6 +122,7 @@ def _compute_percentiles(
     data: torch.Tensor,
     crop_fraction: float = 0.9,
     exclude_below_above_hu: Tuple[float, float] = (-1500, 1500),
+    verbose: bool = False,
 ) -> Tuple[float, float]:
     """Compute robust percentiles inside a central cylindrical crop using torch ops."""
 
@@ -130,30 +134,34 @@ def _compute_percentiles(
         raise ValueError("No voxels remain after HU filtering for percentile estimation.")
 
     filtered = filtered.flatten()
-    filtered_min, filtered_max = torch.aminmax(filtered)
-    filtered_zero_count = int(torch.count_nonzero(filtered == 0).item())
-    print(
-        f'HU percentile population: crop_voxels={cropped.numel()}, '
-        f'eligible_voxels={filtered.numel()}, eligible_min={float(filtered_min.item())}, '
-        f'eligible_max={float(filtered_max.item())}, zero_voxels={filtered_zero_count}, '
-        f'zero_fraction={filtered_zero_count / filtered.numel():.8f}',
-        flush=True,
-    )
+    if verbose:
+        filtered_min, filtered_max = torch.aminmax(filtered)
+        filtered_zero_count = int(torch.count_nonzero(filtered == 0).item())
+        print(
+            f'HU percentile population: crop_voxels={cropped.numel()}, '
+            f'eligible_voxels={filtered.numel()}, eligible_min={float(filtered_min.item())}, '
+            f'eligible_max={float(filtered_max.item())}, zero_voxels={filtered_zero_count}, '
+            f'zero_fraction={filtered_zero_count / filtered.numel():.8f}',
+            flush=True,
+        )
+
     if filtered.numel() > _MAX_QUANTILE_SAMPLES:
         idx = torch.randint(0, filtered.numel(), (_MAX_QUANTILE_SAMPLES,), device=filtered.device)
         filtered = filtered.index_select(0, idx)
 
-    sampled_zero_count = int(torch.count_nonzero(filtered == 0).item())
-    print(
-        f'HU percentile sample: sample_voxels={filtered.numel()}, '
-        f'zero_voxels={sampled_zero_count}, '
-        f'zero_fraction={sampled_zero_count / filtered.numel():.8f}',
-        flush=True,
-    )
+    if verbose:
+        sampled_zero_count = int(torch.count_nonzero(filtered == 0).item())
+        print(
+            f'HU percentile sample: sample_voxels={filtered.numel()}, '
+            f'zero_voxels={sampled_zero_count}, '
+            f'zero_fraction={sampled_zero_count / filtered.numel():.8f}',
+            flush=True,
+        )
 
     quantiles = torch.tensor([0.05, 0.95], device=filtered.device, dtype=filtered.dtype)
     p5, p95 = torch.quantile(filtered, quantiles)
-    _print_hu_standardization_gpu_state('after_percentiles', data)
+    if verbose:
+        _print_hu_standardization_gpu_state('after_percentiles', data)
     return float(p5.item()), float(p95.item())
 
 

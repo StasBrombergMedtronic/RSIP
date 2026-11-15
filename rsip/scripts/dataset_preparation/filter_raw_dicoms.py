@@ -10,9 +10,11 @@ Key capabilities:
 - Score and rank series by multiple criteria (voxel count, kernel, spacing)
 - Map studies to valid series with parallel processing
 - Extract tar archives containing DICOM data
+- Optionally filter selected series by minimum acquisition tier
 
 Series Selection Criteria (applied in order):
     - voxels: Prefer series with maximum voxel count
+    - lung_kernel: Prefer series with a LUNG convolution kernel
     - kernel: Prefer higher convolution kernel values (sharper reconstruction)
     - lung_description: Prefer series with 'lung' in description
     - spacing: Prefer series with smaller spacing (higher resolution)
@@ -37,7 +39,7 @@ import stat
 import re
 import sys
 import tarfile
-from collections import Counter
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -50,6 +52,18 @@ from rsip.scripts.dataset_preparation.common import (
     load_json_mapping,
     resolve_series_folder,
     save_json_mapping,
+)
+from rsip.scripts.dataset_preparation.raw_dicom_tiers import (
+    TIER_RANKS,
+    evaluate_mapping_tiers,
+    filter_mapping_by_minimal_tier,
+    normalize_minimal_tier,
+    write_series_tier_csv,
+)
+from rsip.scripts.dataset_preparation.dataset_zip_filter import (
+    DEFAULT_TEST_SET_ZIPS_PATH,
+    DEFAULT_TRAIN_SET_ZIPS_PATH,
+    DatasetZipFilter,
 )
 
 TAR_EXTENSIONS = (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz")
@@ -75,12 +89,19 @@ REQUIRED_IN_PLANE_SIZE = 512
 
 SERIES_HEADER_TAGS = (
     "SeriesDescription",
+    "PatientID",
     "ImageOrientationPatient",
     "ImagePositionPatient",
     "PixelSpacing",
     "Rows",
     "Columns",
     *CONTRAST_TAGS,
+)
+
+PATIENT_ID_METADATA_FILENAME = "dicom_metadata.txt"
+PATIENT_ID_LINE = re.compile(
+    r"^\(0010,\s*0020\)\s+Patient ID:\s*(.+)$",
+    re.IGNORECASE,
 )
 
 SLICE_HEADER_TAGS = (
@@ -125,6 +146,40 @@ def _value_is_non_empty_non_zero(value):
     except TypeError:
         return False
     return any(_value_is_non_empty_non_zero(item) for item in iterator)
+
+
+def _normalize_patient_id(value) -> str | None:
+    """Normalize a Patient ID for exact case-insensitive matching."""
+    if value is None:
+        return None
+    normalized = str(value).strip().casefold()
+    return normalized or None
+
+
+def collect_existing_patient_ids(
+    roots: str | Path | list[str | Path] | tuple[str | Path, ...],
+) -> set[str]:
+    """Collect normalized Patient IDs from ``<root>/<batch>/<case>`` metadata."""
+    root_paths = (Path(roots),) if isinstance(roots, (str, Path)) else tuple(
+        Path(root) for root in roots
+    )
+    patient_ids: set[str] = set()
+    for root in root_paths:
+        if not root.is_dir():
+            raise FileNotFoundError(f"Patient ID root not found: {root}")
+        for metadata_path in root.glob(f"*/*/{PATIENT_ID_METADATA_FILENAME}"):
+            try:
+                with metadata_path.open(encoding="utf-8", errors="ignore") as handle:
+                    for line in handle:
+                        match = PATIENT_ID_LINE.match(line.strip())
+                        if match:
+                            patient_id = _normalize_patient_id(match.group(1))
+                            if patient_id is not None:
+                                patient_ids.add(patient_id)
+                            break
+            except OSError:
+                continue
+    return patient_ids
 
 
 def _series_has_contrast_info(dataset, contrast_tags=CONTRAST_TAGS):
@@ -298,6 +353,7 @@ def _select_by_identical_hu(series_list):
 
 DEFAULT_SERIES_CRITERIA = (
     "voxels",
+    "lung_kernel",
     "kernel",
     "lung_description",
     "spacing",
@@ -312,6 +368,11 @@ SERIES_CRITERIA = {
         prefer="max",
         fallback="drop",
         evaluate_single=True,
+    ),
+    "lung_kernel": lambda series_list: _select_by_score(
+        series_list,
+        _series_has_lung_kernel,
+        prefer="max",
     ),
     "kernel": lambda series_list: _select_by_score(
         series_list,
@@ -401,6 +462,150 @@ def _resolve_manual_series(series_list, manual_value):
     return None
 
 
+def _read_series_patient_id(series_path: Path) -> str | None:
+    """Read PatientID from the first readable header in sorted file order."""
+    try:
+        folder = resolve_series_folder(series_path)
+        if folder is None:
+            return None
+        files = sorted(
+            path for path in folder.iterdir()
+            if path.is_file() and is_dicom_file(path.name)
+        )
+    except OSError:
+        return None
+    for path in files:
+        header = _read_dicom_header(path, ("PatientID",))
+        if header is not None:
+            return _normalize_patient_id(getattr(header, "PatientID", None))
+    return None
+
+
+def _deduplicate_selected_patients(
+    mapping: dict[str, list[Path]],
+    evaluation_cache: dict[Path, dict[str, str]],
+    max_workers: int | None,
+    show_progress: bool,
+    report_output_path: Path | None,
+) -> dict[str, list[Path]]:
+    """Keep one study per patient, comparing tiers only for duplicate patients."""
+    filtered = {study_uid: list(paths) for study_uid, paths in mapping.items()}
+    paths = dict.fromkeys(path for series in filtered.values() for path in series)
+    patient_ids: dict[Path, str | None] = {}
+    if paths:
+        workers = get_max_workers(max_workers, len(paths))
+        if show_progress:
+            _render_progress("Patient ID scan", 0, len(paths))
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = {
+                executor.submit(_read_series_patient_id, path): path for path in paths
+            }
+            for completed, future in enumerate(as_completed(futures), start=1):
+                patient_ids[futures[future]] = future.result()
+                if show_progress:
+                    _render_progress("Patient ID scan", completed, len(paths))
+
+    patients: dict[str, list[str]] = defaultdict(list)
+    studies = {}
+    for study_uid in sorted(filtered):
+        selected = filtered[study_uid]
+        ids = {patient_ids[path] for path in selected}
+        entry = {
+            "patient_id": None,
+            "decision": "excluded",
+            "reason": "",
+            "winner_study_uid": None,
+            "tier_rank": None,
+            "series": [
+                {"series_path": str(path), "patient_id": patient_ids[path]}
+                for path in selected
+            ],
+        }
+        studies[study_uid] = entry
+        if not selected:
+            entry.update(decision="skipped", reason="no_selected_series")
+        elif None in ids:
+            entry["reason"] = "missing_patient_id"
+            filtered[study_uid] = []
+        elif len(ids) > 1:
+            entry["reason"] = "conflicting_patient_ids"
+            filtered[study_uid] = []
+        else:
+            patient_id = next(iter(ids))
+            entry["patient_id"] = patient_id
+            patients[patient_id].append(study_uid)
+
+    duplicate_mapping = {
+        study_uid: filtered[study_uid]
+        for study_uids in patients.values() if len(study_uids) > 1
+        for study_uid in study_uids
+    }
+    evaluate_mapping_tiers(
+        duplicate_mapping, evaluation_cache, max_workers, show_progress,
+    )
+    for study_uids in patients.values():
+        if len(study_uids) == 1:
+            study_uid = study_uids[0]
+            studies[study_uid].update(
+                decision="kept", reason="unique_patient", winner_study_uid=study_uid,
+            )
+            continue
+        for study_uid in study_uids:
+            entry = studies[study_uid]
+            for path, series_entry in zip(filtered[study_uid], entry["series"]):
+                series_entry.update(evaluation_cache[path])
+            entry["tier_rank"] = max(
+                (evaluation_cache[path]["tier_rank"] for path in filtered[study_uid]),
+                key=TIER_RANKS.__getitem__,
+            )
+        winner = min(
+            study_uids,
+            key=lambda uid: (-TIER_RANKS[studies[uid]["tier_rank"]], uid),
+        )
+        tied = sum(
+            studies[uid]["tier_rank"] == studies[winner]["tier_rank"]
+            for uid in study_uids
+        ) > 1
+        for study_uid in study_uids:
+            entry = studies[study_uid]
+            entry["winner_study_uid"] = winner
+            if study_uid == winner:
+                entry.update(
+                    decision="kept",
+                    reason="study_uid_tiebreak" if tied else "highest_tier",
+                )
+            else:
+                entry["reason"] = "duplicate_patient_id"
+                filtered[study_uid] = []
+
+    reasons = Counter(entry["reason"] for entry in studies.values())
+    input_series = sum(len(paths) for paths in mapping.values())
+    kept_series = sum(len(paths) for paths in filtered.values())
+    summary = {
+        "input_cases": len(mapping),
+        "kept_cases": sum(bool(paths) for paths in filtered.values()),
+        "excluded_cases": sum(entry["decision"] == "excluded" for entry in studies.values()),
+        "empty_cases": reasons["no_selected_series"],
+        "duplicate_patient_ids": sum(len(uids) > 1 for uids in patients.values()),
+        "duplicate_cases_excluded": reasons["duplicate_patient_id"],
+        "missing_patient_id_cases": reasons["missing_patient_id"],
+        "conflicting_patient_id_cases": reasons["conflicting_patient_ids"],
+        "input_series": input_series,
+        "kept_series": kept_series,
+        "excluded_series": input_series - kept_series,
+    }
+    if show_progress:
+        print(
+            f"Patient deduplication: {summary['kept_cases']} cases kept, "
+            f"{summary['duplicate_cases_excluded']} duplicate cases excluded, "
+            f"{summary['missing_patient_id_cases']} missing Patient ID, "
+            f"{summary['conflicting_patient_id_cases']} conflicting Patient IDs."
+        )
+    if report_output_path is not None:
+        save_json_mapping({"summary": summary, "studies": studies}, report_output_path)
+    return filtered
+
+
 def select_best_series_by_criteria(
     mapping: dict[str, list[str | Path]],
     criteria: tuple[str, ...] | list[str] | None = None,
@@ -408,27 +613,99 @@ def select_best_series_by_criteria(
     max_workers: int | None = None,
     output_json_path: str | Path | None = None,
     show_progress: bool = True,
+    *,
+    minimal_tier: str | None = None,
+    dataset_split: str | None = None,
+    metadata_folder: str | Path | None = None,
+    test_set_zips_path: str | Path = DEFAULT_TEST_SET_ZIPS_PATH,
+    train_set_zips_path: str | Path = DEFAULT_TRAIN_SET_ZIPS_PATH,
+    prompt_for_new_rules: bool = False,
+    tier_evaluation_cache: dict[Path, dict[str, str]] | None = None,
 ) -> dict[str, list[Path]]:
     """Select the best series per study using an ordered list of criteria.
 
     Order matters; criteria are applied sequentially and ties propagate.
     manual_best_series overrides selection for specified study UIDs and accepts
-    series UIDs or full series paths.
+    series UIDs or full series paths. After selection, keep one study per
+    normalized PatientID, choosing its highest selected-series acquisition tier
+    and breaking ties by study UID. Missing or conflicting PatientIDs exclude
+    the study. Deduplication precedes minimum-tier and geography filtering.
 
     Args:
         mapping: Dictionary mapping study UIDs to lists of series paths.
         criteria: Ordered list of criteria names (default: DEFAULT_SERIES_CRITERIA).
-            Options: voxels, kernel, lung_description, spacing, image_type, identical_hu.
+            Options: voxels, lung_kernel, kernel, lung_description, spacing,
+                image_type, identical_hu.
         manual_best_series: Dict of study_uid -> series to force-select.
         max_workers: Number of parallel workers (None = auto based on CPU count).
-        output_json_path: Optional path to write the best series mapping.
+        output_json_path: Optional path to write the best series mapping and a
+            _patient_dedup_report.json sidecar describing patient deduplication.
         show_progress: Whether to display progress bar.
+        minimal_tier: Optional minimum acquisition tier, applied after selection
+            and before geography filtering. High > Medium > Low > Not evaluated.
+            None disables filtering. Names are case-insensitive. When saving a
+            mapping, stage decisions are saved in a _tier_filter_report.csv.
+        dataset_split: Optional 'train' or 'test' geography filter. ZIP data is
+            required; rules match site, then ZIP, then state. A matching rule
+            forbids the opposite split; conflicting/unmatched cases are excluded.
+        metadata_folder: Folder of CSV/XLSX metadata, required when filtering.
+        test_set_zips_path: CSV containing reserved test sites and ZIP prefixes.
+            When output_json_path is provided, consolidated metadata and a
+            classification report are saved beside the final filtered mapping.
+        train_set_zips_path: CSV containing train site, ZIP, and state rules.
+        prompt_for_new_rules: In an interactive terminal, confirm saving all
+            available site/ZIP/state information for unmatched geography to the
+            CSV selected by dataset_split. False never prompts or edits CSVs.
+        tier_evaluation_cache: Optional run-local cache shared by patient
+            deduplication, minimum-tier filtering, and later tier CSV exports.
 
     Returns:
         Dictionary mapping study UIDs to lists of selected series Paths.
     """
+    minimal_tier = normalize_minimal_tier(minimal_tier)
+    if dataset_split is not None and dataset_split not in {"train", "test"}:
+        raise ValueError("dataset_split must be None, 'train', or 'test'")
+    zip_filter = None
+    if dataset_split is not None:
+        if metadata_folder is None:
+            raise ValueError("metadata_folder is required when dataset_split is enabled")
+        zip_filter = DatasetZipFilter(
+            metadata_folder, test_set_zips_path, train_set_zips_path
+        )
+
+    evaluations = tier_evaluation_cache if tier_evaluation_cache is not None else {}
+
+    def finalize(best_mapping):
+        patient_report_path = None
+        if output_json_path is not None:
+            output_path = Path(output_json_path)
+            patient_report_path = output_path.with_name(
+                f"{output_path.stem}_patient_dedup_report.json"
+            )
+        best_mapping = _deduplicate_selected_patients(
+            best_mapping, evaluations, max_workers, show_progress, patient_report_path,
+        )
+        if minimal_tier is not None:
+            report_path = None
+            if output_json_path is not None:
+                output_path = Path(output_json_path)
+                report_path = output_path.with_name(f"{output_path.stem}_tier_filter_report.csv")
+            best_mapping = filter_mapping_by_minimal_tier(
+                best_mapping, minimal_tier, report_output_path=report_path,
+                max_workers=max_workers, show_progress=show_progress,
+                evaluation_cache=evaluations,
+            )
+        if zip_filter is not None:
+            best_mapping = zip_filter.apply(
+                best_mapping, dataset_split, output_json_path,
+                prompt_for_new_rules=prompt_for_new_rules,
+            )
+        if output_json_path is not None:
+            save_mapping_json(best_mapping, output_json_path)
+        return best_mapping
+
     if not mapping:
-        return {}
+        return finalize({})
 
     study_items = list(mapping.items())
     if not study_items:
@@ -440,9 +717,7 @@ def select_best_series_by_criteria(
             study_uid: _normalize_series_list(series_list)
             for study_uid, series_list in study_items
         }
-        if output_json_path is not None:
-            save_mapping_json(best_mapping, output_json_path)
-        return best_mapping
+        return finalize(best_mapping)
 
     total_studies = len(study_items)
     workers = get_max_workers(max_workers, total_studies)
@@ -485,10 +760,7 @@ def select_best_series_by_criteria(
             if show_progress:
                 _render_progress("Best series", completed, total_studies)
 
-    if output_json_path is not None:
-        save_mapping_json(best_mapping, output_json_path)
-
-    return best_mapping
+    return finalize(best_mapping)
 
 
 def _render_progress(prefix, current, total, width=30):
@@ -602,6 +874,28 @@ def _series_kernel_score(series_folder):
         if numbers:
             return max(numbers)
     return None
+
+
+def _series_has_lung_kernel(series_folder):
+    """Check the first nonempty ConvolutionKernel tag for an exact LUNG value."""
+    series_path = Path(series_folder)
+    if not series_path.exists():
+        return False
+
+    for dicom_file in series_path.iterdir():
+        if not dicom_file.is_file() or not is_dicom_file(dicom_file.name):
+            continue
+        ds = _read_dicom_header(dicom_file, ("ConvolutionKernel",))
+        if ds is None:
+            continue
+        kernel_value = getattr(ds, "ConvolutionKernel", None)
+        if not kernel_value:
+            continue
+        values = kernel_value.split("\\") if isinstance(kernel_value, str) else kernel_value
+        names = [str(value).strip().casefold() for value in values if value is not None]
+        if any(names):
+            return "lung" in names
+    return False
 
 
 def _series_has_lung_description(series_folder):
@@ -960,6 +1254,32 @@ def _contiguous_spacing_from_positions(
     return _slice_spacing_from_positions(positions)
 
 
+def _validate_spacing_bounds(
+    min_spacing: float | None,
+    max_spacing: float | None,
+) -> None:
+    """Validate optional inclusive slice-spacing bounds."""
+    if min_spacing is not None and max_spacing is not None:
+        if min_spacing > max_spacing:
+            raise ValueError(
+                "min_spacing must be less than or equal to max_spacing"
+            )
+
+
+def _spacing_failure_reason(
+    slice_spacing: float,
+    min_spacing: float | None,
+    max_spacing: float | None,
+) -> str | None:
+    """Return the failure reason for a slice spacing outside configured bounds."""
+    _validate_spacing_bounds(min_spacing, max_spacing)
+    if min_spacing is not None and slice_spacing < min_spacing:
+        return "slice_spacing_too_small"
+    if max_spacing is not None and slice_spacing > max_spacing:
+        return "slice_spacing_too_large"
+    return None
+
+
 def _series_slice_spacing_from_positions(dicom_files):
     """
     Estimate a series' slice spacing from slice positions.
@@ -1095,10 +1415,13 @@ def _shape_failure_details(dataset) -> dict:
 def _validate_dicom_series(
     series_folder: str | Path,
     min_slices: int,
-    max_spacing: float,
+    max_spacing: float | None,
     non_axial_terms: tuple[str, ...],
     axial_normal_threshold: float,
+    existing_patient_ids: set[str] | None = None,
+    min_spacing: float | None = None,
 ) -> tuple[Path | None, dict | None]:
+    _validate_spacing_bounds(min_spacing, max_spacing)
     original_series_folder = Path(series_folder)
     resolved_series_folder = resolve_series_folder(original_series_folder)
     if resolved_series_folder is None or not resolved_series_folder.exists():
@@ -1154,6 +1477,17 @@ def _validate_dicom_series(
                 "readable_header_count": readable_header_count,
                 "missing_required_tags_count": missing_required_tags_count,
             },
+        )
+
+    patient_id = _normalize_patient_id(getattr(ds0, "PatientID", None))
+    if (
+        patient_id is not None
+        and existing_patient_ids
+        and patient_id in existing_patient_ids
+    ):
+        return None, _series_failure(
+            resolved_series_folder,
+            "patient_id_already_on_nas",
         )
 
     if _series_has_contrast_info(ds0):
@@ -1277,14 +1611,21 @@ def _validate_dicom_series(
                 "max_spacing": max_spacing,
             },
         )
-    if slice_spacing > max_spacing:
+    spacing_failure_reason = _spacing_failure_reason(
+        slice_spacing,
+        min_spacing=min_spacing,
+        max_spacing=max_spacing,
+    )
+    if spacing_failure_reason is not None:
+        details = {"slice_spacing": slice_spacing}
+        if min_spacing is not None:
+            details["min_spacing"] = min_spacing
+        if max_spacing is not None:
+            details["max_spacing"] = max_spacing
         return None, _series_failure(
             resolved_series_folder,
-            "slice_spacing_too_large",
-            {
-                "slice_spacing": slice_spacing,
-                "max_spacing": max_spacing,
-            },
+            spacing_failure_reason,
+            details,
         )
 
     return resolved_series_folder, None
@@ -1293,10 +1634,13 @@ def _validate_dicom_series(
 def _find_valid_dicom_series_with_failures(
     series_root: str | Path,
     min_slices: int = 150,
-    max_spacing: float = 2.0,
+    max_spacing: float | None = 2.0,
     non_axial_terms: tuple[str, ...] = NON_AXIAL_TERMS,
     axial_normal_threshold: float = 0.9,
+    existing_patient_ids: set[str] | None = None,
+    min_spacing: float | None = None,
 ) -> tuple[list[Path], list[dict]]:
+    _validate_spacing_bounds(min_spacing, max_spacing)
     root_path = Path(series_root)
     if not root_path.exists():
         return [], [_series_failure(root_path, "series_folder_missing")]
@@ -1320,16 +1664,15 @@ def _find_valid_dicom_series_with_failures(
             series_folder,
             min_slices=min_slices,
             max_spacing=max_spacing,
+            existing_patient_ids=existing_patient_ids,
+            min_spacing=min_spacing,
             non_axial_terms=non_axial_terms,
             axial_normal_threshold=axial_normal_threshold,
         )
         if valid_path is not None:
             valid_series.append(valid_path)
         elif failure is not None:
-            if failure["reason"] == "too_few_files": # dont spam report with these
-                pass
-            else:
-                failures.append(failure)
+            failures.append(failure)
 
     return valid_series, failures
 
@@ -1337,9 +1680,10 @@ def _find_valid_dicom_series_with_failures(
 def find_valid_dicom_series(
     series_root: str | Path,
     min_slices: int = 150,
-    max_spacing: float = 2.0,
+    max_spacing: float | None = 2.0,
     non_axial_terms: tuple[str, ...] = NON_AXIAL_TERMS,
     axial_normal_threshold: float = 0.9,
+    min_spacing: float | None = None,
 ) -> list[Path]:
     """Scan series folders and return those that meet the filtering rules.
 
@@ -1347,14 +1691,15 @@ def find_valid_dicom_series(
     series DICOM folder it validates:
     - 512x512 square in-plane slices
     - Axial orientation
-    - Spacing <= max_spacing
+    - Spacing within the configured inclusive bounds
     - Contiguous slice positions
     - Minimum slice count
 
     Args:
         series_root: Path to scan for series folders.
         min_slices: Minimum number of slices required.
-        max_spacing: Maximum allowed slice spacing in mm.
+        max_spacing: Maximum allowed slice spacing in mm, or None for no maximum.
+        min_spacing: Minimum allowed slice spacing in mm, or None for no minimum.
         non_axial_terms: Keywords indicating non-axial scans.
         axial_normal_threshold: Minimum Z-component for axial orientation.
 
@@ -1365,6 +1710,7 @@ def find_valid_dicom_series(
         series_root,
         min_slices=min_slices,
         max_spacing=max_spacing,
+        min_spacing=min_spacing,
         non_axial_terms=non_axial_terms,
         axial_normal_threshold=axial_normal_threshold,
     )
@@ -1374,13 +1720,19 @@ def find_valid_dicom_series(
 def map_studies_to_valid_series(
     dataset_root: str | Path,
     min_slices: int = 150,
-    max_spacing: float = 2.0,
+    max_spacing: float | None = 2.0,
     non_axial_terms: tuple[str, ...] = NON_AXIAL_TERMS,
     axial_normal_threshold: float = 0.9,
     max_workers: int | None = None,
     output_json_path: str | Path | None = None,
     show_progress: bool = True,
     failure_report_json_path: str | Path | None = None,
+    existing_patient_id_roots: str
+    | Path
+    | list[str | Path]
+    | tuple[str | Path, ...]
+    | None = None,
+    min_spacing: float | None = None,
 ) -> dict[str, list[Path]]:
     """Map study UID to list of valid series folders under a dataset root.
 
@@ -1391,7 +1743,8 @@ def map_studies_to_valid_series(
     Args:
         dataset_root: Root directory containing the dataset structure.
         min_slices: Minimum number of slices required per series.
-        max_spacing: Maximum allowed slice spacing in mm.
+        max_spacing: Maximum allowed slice spacing in mm, or None for no maximum.
+        min_spacing: Minimum allowed slice spacing in mm, or None for no minimum.
         non_axial_terms: Keywords indicating non-axial scans.
         axial_normal_threshold: Minimum Z-component for axial orientation.
         max_workers: Number of parallel workers (None = auto based on CPU count).
@@ -1400,10 +1753,18 @@ def map_studies_to_valid_series(
         failure_report_json_path: Optional path to write invalid-study failure
             details. Defaults to output_json_path stem + "_failure_report.json"
             when output_json_path is provided.
+        existing_patient_id_roots: Optional processed-data root or roots used to
+            exclude raw DICOM series whose Patient ID already exists on NAS.
 
     Returns:
         Dictionary mapping study UIDs to lists of valid series Paths.
     """
+    existing_patient_ids = (
+        collect_existing_patient_ids(existing_patient_id_roots)
+        if existing_patient_id_roots is not None
+        else None
+    )
+    _validate_spacing_bounds(min_spacing, max_spacing)
     root_path = Path(dataset_root).resolve()
     if not root_path.exists():
         print(f"Dataset root not found: {root_path}")
@@ -1429,6 +1790,8 @@ def map_studies_to_valid_series(
                 series_folder,
                 min_slices=min_slices,
                 max_spacing=max_spacing,
+                existing_patient_ids=existing_patient_ids,
+                min_spacing=min_spacing,
                 non_axial_terms=non_axial_terms,
                 axial_normal_threshold=axial_normal_threshold,
             ): (study_uid, series_folder)
@@ -1608,14 +1971,26 @@ def extract_tars_in_all_subfolders(
 
 
 datasets_to_run = [
-    r"C:\Users\noaml.Noam_Lerner\Documents\Medtronic_raw\segmed",
+    r"/NAS/Medical/Lungs/Medtronic/lung_seg/raw_data/new_lung_CT_2.0",
 ]
+
+# Optional tier filtering: None (disabled), "High", "Medium", "Low", "Not evaluated".
+minimal_tier = "High"
+
+# Optional geography filtering: None (disabled), "train", or "test".
+dataset_split = "test"
+metadata_folder = Path(
+    "/NAS/Medical/Lungs/Medtronic/lung_seg/metadatas/metadatas_gradient"
+)
+test_set_zips_path = DEFAULT_TEST_SET_ZIPS_PATH
+train_set_zips_path = DEFAULT_TRAIN_SET_ZIPS_PATH
+prompt_for_new_rules = True  # Used only with an enabled split and interactive stdin.
 
 
 if __name__ == "__main__":
     for dataset in datasets_to_run:
-        extract_tars_in_all_subfolders(dataset, delete_tars=True, max_workers=12)
-        valid_matches_mapping_output_name = "valid_series_mapping.json"
+        extract_tars_in_all_subfolders(dataset, delete_tars=False, max_workers=12)
+        valid_matches_mapping_output_name = "valid_series_mapping_new_lung_CT_2.0.json"
 
         output_path = Path("debug") / valid_matches_mapping_output_name
         load_from_debug = True
@@ -1628,12 +2003,18 @@ if __name__ == "__main__":
                 max_spacing=2.0,
                 max_workers=12,
                 output_json_path=output_path,
+                existing_patient_id_roots=[
+                    "/NAS/Medical/Lungs/Medtronic/lung_seg/data_nii",
+                    "/NAS/Medical/Lungs/Medtronic/lung_seg/medtronic_test_cases",
+                    "/NAS/Medical/Lungs/Medtronic/lung_seg/down_the_road",
+                ],
             )
         print_valid_series_stats(mapping)
 
         series_criteria = [
             "voxels",
             "kernel",
+            "lung_kernel",
             "lung_description",
             "spacing",
             "image_type",
@@ -1642,8 +2023,9 @@ if __name__ == "__main__":
 
         manual_best_series = {}
 
-        best_mapping_output_name = "best_series_mapping.json"
+        best_mapping_output_name = "best_series_mapping_new_lung_CT_2.0_test_high.json"
         best_output_path = Path("debug") / best_mapping_output_name
+        tier_evaluation_cache = {}
         best_mapping = select_best_series_by_criteria(
             mapping,
             criteria=series_criteria,
@@ -1651,5 +2033,19 @@ if __name__ == "__main__":
             max_workers=12,
             output_json_path=best_output_path,
             show_progress=True,
+            minimal_tier=minimal_tier,
+            dataset_split=dataset_split,
+            metadata_folder=metadata_folder,
+            test_set_zips_path=test_set_zips_path,
+            train_set_zips_path=train_set_zips_path,
+            prompt_for_new_rules=prompt_for_new_rules,
+            tier_evaluation_cache=tier_evaluation_cache,
+        )
+        write_series_tier_csv(
+            best_mapping,
+            best_output_path.with_name(f"{best_output_path.stem}_tiers.csv"),
+            max_workers=12,
+            evaluation_cache=tier_evaluation_cache,
+            metadata_folder=metadata_folder,
         )
         print_valid_series_stats(best_mapping, label="Best series per study:")

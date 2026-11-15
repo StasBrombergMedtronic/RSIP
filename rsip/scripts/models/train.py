@@ -19,7 +19,7 @@ from typer import Option
 from lightning import Trainer
 
 from rsip.src.typings import TensorDict
-from rsip.src.constants import MAIN, MAIN_CONFIG_FILENAME, TEST_CASES_FOR_CLEARML_FILENAME, TEST_SET_CASES_FILENAME
+from rsip.src.constants import MAIN, MAIN_CONFIG_FILENAME, TUNING_CASES_FOR_CLEARML_FILENAME, TUNING_SET_CASES_FILENAME
 from rsip.src.utils.loggers import set_logger
 from rsip.src.utils.experiment_manager import ClearMLExperiment, LocalExperiment, Experiment, ExperimentManager
 from rsip.src.utils.data_manager import DataManager
@@ -111,17 +111,17 @@ def main(gpu: Annotated[int, Option(prompt=True, min=0)],
 
             Besides the core PyTorch Lightning loop, the script now:
 
-            * Reads the held-out case identifiers from ``TEST_SET_CASES_FILENAME`` and passes them to the
+            * Reads the held-out case identifiers from ``TUNING_SET_CASES_FILENAME`` and passes them to the
                 ``SegmentationDataModule`` as ``forbidden_case_ids`` so prepared patches that contain test-set
                 cases fail fast instead of silently poisoning the train or validation split.
-            * Reads the allow-listed ClearML metrics identifiers from ``TEST_CASES_FOR_CLEARML_FILENAME`` and
+            * Reads the allow-listed ClearML metrics identifiers from ``TUNING_CASES_FOR_CLEARML_FILENAME`` and
                 ensures we only run expensive full-scan evaluation on that reviewed subset.
 
             Args:
                     gpu: Index of GPU to use for training.
                     experiment_manager: The type of experiment manager to use.
                     experiment_name: The name to be given to a new experiment created by the chosen experiment manager. You can leave this empty and training will produce no side-effects, this is useful for debugging.
-                    scan_directory: Directory inside which raw CT image files will be discovered. Test cases may now live alongside all other cases here; only cases listed in ``TEST_CASES_FOR_CLEARML_FILENAME`` are used for full-scan metric computation.
+                    scan_directory: Directory inside which raw CT image files will be discovered. Test cases may now live alongside all other cases here; only cases listed in ``TUNING_CASES_FOR_CLEARML_FILENAME`` are used for full-scan metric computation.
                     patch_directory: Directory inside which CT image patch and vessel segmentation patch file pairs are discovered and used for the actual training and validation. This should be a directory that was used
                             as `dst_data_directory` of the `scripts/models/prepare.py` script, here too, the data configuration will be used to point to a subdirectory under `patch_directory`.
                     config_path: Config JSON to load. Different loss experiment configs can reuse one prepared dataset when their `data` sections match.
@@ -130,8 +130,8 @@ def main(gpu: Annotated[int, Option(prompt=True, min=0)],
     is_detection = cfg.data.pipeline_kind == 'detection-based'
     callbacks = []
     training_cases, validation_cases, test_cases = set(), set(), set()
-    held_out_case_ids = read_case_ids_csv(TEST_SET_CASES_FILENAME)
-    metrics_case_ids = read_case_ids_txt(TEST_CASES_FOR_CLEARML_FILENAME)
+    held_out_case_ids = read_case_ids_csv(TUNING_SET_CASES_FILENAME)
+    metrics_case_ids = read_case_ids_txt(TUNING_CASES_FOR_CLEARML_FILENAME)
     _validate_metrics_case_ids(metrics_case_ids, held_out_case_ids)
     has_fine_mask = cfg.data.fine_structure_masks is not None and cfg.data.fine_structure_masks.has_any_masks()
     has_context_patch = cfg.uses_context_patch_input
@@ -260,7 +260,7 @@ def main(gpu: Annotated[int, Option(prompt=True, min=0)],
                 record[0][CASE_ID]) in metrics_case_ids]
             if not records:
                 raise ValueError(
-                    f'No scan records found in {scan_directory} for cases listed in {TEST_CASES_FOR_CLEARML_FILENAME}.')
+                    f'No scan records found in {scan_directory} for cases listed in {TUNING_CASES_FOR_CLEARML_FILENAME}.')
 
         if is_detection:
             assert cfg.data.instance_annotations is not None
@@ -415,7 +415,7 @@ def _validate_metrics_case_ids(metrics_case_ids: Set[str], held_out_case_ids: Se
     missing_case_ids = metrics_case_ids - held_out_case_ids
     if missing_case_ids:
         raise ValueError(
-            f'Every case listed in {TEST_CASES_FOR_CLEARML_FILENAME} must also appear in {TEST_SET_CASES_FILENAME}. '
+            f'Every case listed in {TUNING_CASES_FOR_CLEARML_FILENAME} must also appear in {TUNING_SET_CASES_FILENAME}. '
             f'Missing case ids: {", ".join(sorted(missing_case_ids))}'
         )
 

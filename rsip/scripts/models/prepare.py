@@ -7,7 +7,7 @@ import typer
 from typer import Option
 from loop import loop_over
 
-from rsip.src.constants import MAIN_CONFIG_FILENAME, TEST_SET_CASES_FILENAME
+from rsip.src.constants import MAIN_CONFIG_FILENAME, TUNING_SET_CASES_FILENAME
 from rsip.src.utils.loggers import set_logger
 from rsip.src.utils.data_manager import DataManager
 from rsip.src.config import Config
@@ -78,7 +78,7 @@ def main(src_data_directory: Annotated[str, Option(prompt=True)] = '/NAS/Medical
         records,
         cfg.data.include_datasets_for_training,
     )
-    held_out_case_ids = read_case_ids_csv(TEST_SET_CASES_FILENAME)
+    held_out_case_ids = read_case_ids_csv(TUNING_SET_CASES_FILENAME)
     records, excluded_case_ids = _split_trainable_records(
         records, held_out_case_ids)
     if not records:
@@ -87,7 +87,7 @@ def main(src_data_directory: Annotated[str, Option(prompt=True)] = '/NAS/Medical
             include_text = f' and restricting to datasets {list(cfg.data.include_datasets_for_training)}'
         raise ValueError(
             'No trainable cases remain after excluding held-out cases from '
-            f'{TEST_SET_CASES_FILENAME}{include_text} while preparing data from {src_data_directory}.'
+            f'{TUNING_SET_CASES_FILENAME}{include_text} while preparing data from {src_data_directory}.'
         )
 
     if actual_dst_directory.is_dir():
@@ -99,7 +99,7 @@ def main(src_data_directory: Annotated[str, Option(prompt=True)] = '/NAS/Medical
         logging.info(
             'Skipping %d held-out cases from %s during preparation.',
             len(excluded_case_ids),
-            TEST_SET_CASES_FILENAME,
+            TUNING_SET_CASES_FILENAME,
         )
     if cfg.data.include_datasets_for_training:
         logging.info(
@@ -245,7 +245,7 @@ def _prepare_cpmnetv2(
     records, excluded_dataset_names = _filter_records_by_included_datasets(
         records, cfg.data.include_datasets_for_training)
     records, excluded_case_ids = _split_trainable_records(
-        records, read_case_ids_csv(TEST_SET_CASES_FILENAME))
+        records, read_case_ids_csv(TUNING_SET_CASES_FILENAME))
     if not records:
         raise ValueError('No trainable CPMNetV2 cases remain after dataset and held-out-case filtering.')
 

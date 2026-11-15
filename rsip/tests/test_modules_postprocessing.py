@@ -238,6 +238,26 @@ def test_lung_mask_fallback_loads_nifti_and_final_fallbacks(tmp_path, monkeypatc
     assert bool(cp.asnumpy(extracted).all())
 
 
+def test_lung_mask_fallback_resamples_to_prediction_spacing(tmp_path):
+    lung = np.zeros((24, 24, 24), dtype=np.uint8)
+    lung[7:17, 7:17, 7:17] = 1
+    nib.save(nib.Nifti1Image(lung, np.diag([2., 2., 2., 1.])),
+             tmp_path / 'lung_tissue_seg.nii.gz')
+    sample = PipelineSample(
+        volumes={
+            PRED_SEG_INDICES: torch.zeros((1, 48, 48, 48), dtype=torch.uint8),
+            FILENAME: str(tmp_path / 'CT.nii.gz'),
+        },
+        affine=torch.eye(4),
+    )
+    processor = SegmentationPostProcessor(sample, ['airway_seg.nii.gz'], False)
+    mask = cp.asnumpy(processor._load_fallback_lung_mask())
+    assert mask.shape == (48, 48, 48)
+    assert mask[30, 30, 30]
+    assert not mask[10, 10, 10]
+    assert not mask[40, 40, 40]
+
+
 def test_largest_central_lung_components_cover_empty_size_and_boundary_fallbacks():
     processor = SegmentationPostProcessor(
         _make_sample(), SEGMENTATION_FNAMES, split_lesions_to_ccs=False)
@@ -315,6 +335,23 @@ def test_postprocessing_helper_empty_and_no_overlap_branches():
     branchy = _filter_tubular_branchy_ccs(
         sparse, min_size=3, tubular_thresh=2.0, branchy_thresh=0.1)
     assert int(cp.asnumpy(branchy).sum()) == 7
+
+
+@pytest.mark.parametrize('spacing', [(1.0, 1.0, 1.0), (0.7, 1.3, 2.0)])
+def test_component_shape_filters_preserve_disjoint_components(spacing):
+    mask = cp.zeros((20, 20, 20), dtype=cp.bool_)
+    mask[2, 2, 2:13] = True  # Tubular component.
+    mask[7:10, 7:10, 7:10] = True  # Compact component.
+    mask[15, 15, 15] = True  # Too small to retain.
+    expected = mask.copy()
+    expected[15, 15, 15] = False
+
+    assert bool(cp.array_equal(_filter_lesion_components(mask, spacing), expected))
+
+    expected[7:10, 7:10, 7:10] = False
+    tubular = _filter_tubular_branchy_ccs(
+        mask, spacing, min_size=5, tubular_thresh=0.9, branchy_thresh=0.9)
+    assert bool(cp.array_equal(tubular, expected))
 
 
 def test_anatomical_structure_processing_covers_vessels_airways_and_split_lesions(monkeypatch):

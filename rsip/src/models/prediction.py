@@ -31,7 +31,17 @@ def predict_on_preprocessed_sample(module: torch.nn.Module,
                                    context_patch_scale: Optional[Tuple[float,
                                                                        float, float]] = None,
                                    context_source: Optional[torch.Tensor] = None,
-                                   context_location_offset: Tuple[int, int, int] = (0, 0, 0)) -> Union[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+                                   context_location_offset: Tuple[int, int, int] = (0, 0, 0),
+                                   stream_patches_from_cpu: bool = False,
+                                   index_chunk_depth: Optional[int] = 16) -> Union[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Predict labels and retain the complete CPU probability map.
+
+    Label selection uses bounded GPU blocks by default. Pass
+    ``index_chunk_depth=None`` to use the full-volume reduction instead.
+    """
+
+    if index_chunk_depth is not None and index_chunk_depth < 1:
+        raise ValueError('index_chunk_depth must be positive')
 
     if not binary_mode:
         _validate_segmentation_weights(
@@ -40,8 +50,9 @@ def predict_on_preprocessed_sample(module: torch.nn.Module,
     infer_keys = [IMG]
 
     with log_duration('Predicting'), evaluating(module):
+        input_device = 'cpu' if stream_patches_from_cpu else device
         sample_for_infer = {key: sample_for_preprocess[key].unsqueeze(
-            0).to(device) for key in infer_keys}
+            0).to(input_device) for key in infer_keys}
         context_source_for_infer = None
         if context_patch_scale is not None:
             context_source_for_infer = sample_for_preprocess[
@@ -49,7 +60,7 @@ def predict_on_preprocessed_sample(module: torch.nn.Module,
             if context_source_for_infer.ndim == 4:
                 context_source_for_infer = context_source_for_infer.unsqueeze(
                     0)
-            context_source_for_infer = context_source_for_infer.to(device)
+            context_source_for_infer = context_source_for_infer.to(input_device)
 
         module = partial(forward_and_discard_deep_supervision_heads, module)
         pred_logits = infer_patchwise(
@@ -61,6 +72,7 @@ def predict_on_preprocessed_sample(module: torch.nn.Module,
             context_source=context_source_for_infer,
             context_location_offset=context_location_offset,
             context_key=CONTEXT_IMG,
+            patch_device=device if stream_patches_from_cpu else None,
         )
         del sample_for_infer
         pred_logits = pred_logits.squeeze(0)
@@ -95,27 +107,40 @@ def predict_on_preprocessed_sample(module: torch.nn.Module,
         cuda_end = torch.cuda.Event(enable_timing=True)
         cuda_start.record()
     wall_start = perf_counter()
+    # Keep the CPU probabilities: index selection does not modify them.
+    cpu_pred_probs = pred_probs.to('cpu')
     with log_duration('Calculating prediction indices'):
-        # Keep the full-volume reduction on the inference device.  In normal
-        # prediction this is already CUDA, but making the transfer explicit
-        # prevents an upstream helper from silently moving this expensive
-        # operation to CPU.
-        pred_probs = pred_probs.to(device, non_blocking=True)
-        if binary_mode:
-            prob_thresh = 0.5
-            pred_indices = (pred_probs > prob_thresh).to(torch.uint8)
+        # Reduce bounded GPU blocks while retaining the complete CPU probability
+        # map for callers that merge confidences from multiple models. None
+        # explicitly selects the legacy full-volume reduction.
+        if index_chunk_depth is not None:
+            output_shape = cpu_pred_probs.shape if binary_mode else (1, *cpu_pred_probs.shape[1:])
+            pred_indices = torch.empty(output_shape, dtype=torch.uint8, device='cpu')
+            weights = None if binary_mode else _channel_prediction_weights(
+                cpu_pred_probs, segmentation_weights).to(device)
+            for start in range(0, cpu_pred_probs.shape[1], index_chunk_depth):
+                block_slice = (slice(None), slice(start, start + index_chunk_depth))
+                block = cpu_pred_probs[block_slice].to(device)
+                labels = (block > .5) if binary_mode else (block * weights).argmax(dim=0, keepdim=True)
+                pred_indices[block_slice] = labels.to(device='cpu', dtype=torch.uint8)
+                del block, labels
         else:
-            weights = _channel_prediction_weights(
-                pred_probs, segmentation_weights)
-            down_weighted_pred_probs = pred_probs * weights
-            pred_indices = torch.argmax(
-                down_weighted_pred_probs, dim=0, keepdim=True).to(torch.uint8)
-            del down_weighted_pred_probs
+            pred_probs = pred_probs.to(device, non_blocking=True)
+            if binary_mode:
+                prob_thresh = 0.5
+                pred_indices = (pred_probs > prob_thresh).to(torch.uint8)
+            else:
+                weights = _channel_prediction_weights(
+                    pred_probs, segmentation_weights)
+                down_weighted_pred_probs = pred_probs * weights
+                pred_indices = torch.argmax(
+                    down_weighted_pred_probs, dim=0, keepdim=True).to(torch.uint8)
+                del down_weighted_pred_probs
 
         if min_blob_size_mmc is not None:
             spacing = affine_to_spacing(sample_for_preprocess[AFFINE])
             pred_indices = remove_small_objects(
-                pred_indices, min_blob_size_mmc, by_measure=True, pixdim=spacing)
+                pred_indices.to(device), min_blob_size_mmc, by_measure=True, pixdim=spacing)
     if use_cuda_timing:
         cuda_end.record()
         torch.cuda.synchronize(index_device)
@@ -133,9 +158,9 @@ def predict_on_preprocessed_sample(module: torch.nn.Module,
         if auxiliary_outputs is None:
             auxiliary_outputs = pred_probs.new_empty(
                 (0,) + tuple(pred_probs.shape[1:]))
-        return pred_indices.to('cpu'), pred_probs.to('cpu'), auxiliary_outputs.to('cpu')
+        return pred_indices.to('cpu'), cpu_pred_probs, auxiliary_outputs.to('cpu')
 
-    return pred_indices.to('cpu'), pred_probs.to('cpu')
+    return pred_indices.to('cpu'), cpu_pred_probs
 
 
 def _validate_segmentation_weights(segmentation_weights: SegmentationWeights,

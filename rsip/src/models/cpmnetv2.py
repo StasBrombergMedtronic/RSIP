@@ -554,24 +554,20 @@ def gate_semantic_segmentation(
     if box_expansion_factor < 1.0:
         raise ValueError('box_expansion_factor must be at least 1.')
 
-    probabilities = F.softmax(semantic_logits.float(), dim=1)
-    weighted_probabilities = probabilities
+    weights = None
     if segmentation_weights is not None:
-        weights = probabilities.new_tensor(segmentation_weights)
-        if weights.numel() != probabilities.shape[1]:
+        weights = semantic_logits.new_tensor(segmentation_weights, dtype=torch.float32)
+        if weights.numel() != semantic_logits.shape[1]:
             raise ValueError(
                 'segmentation_weights must match semantic prediction channels.')
-        weighted_probabilities = probabilities * weights.view(1, -1, 1, 1, 1)
-    # Resolve semantic class competition once, before applying detection boxes.
-    # Consequently, overlapping boxes cannot assign a voxel to multiple classes.
-    semantic_indices = weighted_probabilities.argmax(dim=1)
+        weights = weights.view(-1, 1, 1, 1)
 
     # Outside all accepted proposals the final prediction is certain background.
     output_indices = torch.zeros(
         (semantic_logits.shape[0], 1, *semantic_logits.shape[-3:]),
         dtype=torch.long, device=semantic_logits.device,
     )
-    output_probabilities = torch.zeros_like(probabilities)
+    output_probabilities = torch.zeros_like(semantic_logits, dtype=torch.float32)
     output_probabilities[:, 0] = 1.0
     survival: list[list[bool]] = []
     shape = semantic_logits.new_tensor(semantic_logits.shape[-3:], dtype=torch.long)
@@ -581,11 +577,6 @@ def gate_semantic_segmentation(
     # class per voxel; this loop only decides which of those voxels are allowed
     # through a detection proposal's (expanded) box.
     for batch_index, rows in enumerate(detections):
-        # Union of semantic voxels accepted by any surviving proposal in this
-        # scan. A boolean union means overlapping proposals never overwrite one
-        # another or change the semantic class chosen above.
-        accepted_semantic_voxels = torch.zeros(
-            semantic_logits.shape[-3:], dtype=torch.bool, device=semantic_logits.device)
         detection_survival = []
 
         # Detection counts are ragged across the batch. Processing one proposal
@@ -612,27 +603,19 @@ def gate_semantic_segmentation(
                 detection_survival.append(False)
                 continue
 
-            # Keep only semantic voxels whose class agrees with this proposal.
-            # Same-class overlapping proposals contribute to the same union;
-            # they do not create or split instance masks.
-            matching = semantic_indices[(batch_index, *slices)] == class_label
+            # Softmax and class selection are voxel-local, so only evaluate the
+            # proposal rather than allocating intermediate full-volume maps.
+            probabilities = F.softmax(
+                semantic_logits[(batch_index, slice(None), *slices)].float(), dim=0)
+            weighted = probabilities if weights is None else probabilities * weights
+            matching = weighted.argmax(dim=0) == class_label
             survived = bool(matching.any())
             detection_survival.append(survived)
             if survived:
-                # Add the matching voxels to the scan-wide union. Overlap with
-                # another proposal is harmless: `|=` keeps accepted voxels and
-                # does not create duplicate or competing output labels.
-                accepted_view = accepted_semantic_voxels[slices]
-                accepted_view |= matching
-
-        # Every semantic voxel outside the accepted union becomes background;
-        # voxels inside retain the class selected by the semantic head.
-        selected = semantic_indices[batch_index].where(
-            accepted_semantic_voxels, semantic_indices.new_zeros(()))
-        output_indices[batch_index, 0] = selected
-        if accepted_semantic_voxels.any():
-            output_probabilities[batch_index, :, accepted_semantic_voxels] = probabilities[
-                batch_index, :, accepted_semantic_voxels]
+                index_view = output_indices[(batch_index, 0, *slices)]
+                index_view[matching] = class_label
+                probability_view = output_probabilities[(batch_index, slice(None), *slices)]
+                probability_view[:, matching] = probabilities[:, matching]
         survival.append(detection_survival)
     return output_indices, output_probabilities, survival
 

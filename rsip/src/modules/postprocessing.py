@@ -7,6 +7,7 @@ from typing import Optional, Sequence, Union
 import cupy as cp
 import cupyx.scipy.ndimage as cndi
 import nibabel as nib
+from nibabel.processing import resample_from_to
 import numpy as np
 import torch
 
@@ -185,6 +186,12 @@ class SegmentationPostProcessor:
             if lung_seg_path.exists():
                 try:
                     lung_seg_nib = nib.load(lung_seg_path)
+                    # The mask is stored in scan geometry; postprocessing uses the working grid.
+                    affine = _affine_to_numpy(self.sample.affine)
+                    if (lung_seg_nib.shape != self.pred.shape
+                            or not np.allclose(lung_seg_nib.affine, affine)):
+                        lung_seg_nib = resample_from_to(
+                            lung_seg_nib, (self.pred.shape, affine), order=0)
                     lung_seg_np = np.asanyarray(
                         lung_seg_nib.dataobj, dtype=bool)
                     lung_seg_cp = cp.asarray(lung_seg_np)
@@ -694,8 +701,10 @@ def _filter_lesion_components(
     voxel_volume_mm3 = float(np.prod(spacing_np))
     keep_labels: list[int] = []
 
+    foreground_coords = cp.argwhere(labeled)
+    foreground_labels = labeled[tuple(foreground_coords.T)]
     for label_id in range(1, int(num_features) + 1):
-        coords = cp.argwhere(labeled == label_id)
+        coords = foreground_coords[foreground_labels == label_id]
         if coords.size == 0:
             continue
 
@@ -759,8 +768,10 @@ def _filter_tubular_branchy_ccs(
     sz, sy, sx = spacing
     keep_labels = []
 
+    foreground_coords = cp.argwhere(lbl)
+    foreground_labels = lbl[tuple(foreground_coords.T)]
     for label_id in candidate_labels.tolist():
-        coords = cp.argwhere(lbl == label_id)
+        coords = foreground_coords[foreground_labels == label_id]
         if coords.shape[0] < min_size:
             continue
 

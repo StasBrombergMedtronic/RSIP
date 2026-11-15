@@ -30,11 +30,19 @@ Example:
     ...     max_workers=8,
     ... )
 """
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
-import medio
+from datetime import datetime, timezone
+import json
+import os
 from pathlib import Path
+import re
+import shutil
+import stat
 import sys
+import tempfile
 
+import medio
 import numpy as np
 from skimage import morphology, measure
 
@@ -54,6 +62,120 @@ from rsip.scripts.dataset_preparation.common import (
 
 # Morphological structuring element radius for FOV cleaning
 FOV_CLOSING_RADIUS = 15
+
+CASE_SERIES_MAPPING_PATHS = {
+    target: Path("/NAS/Medical/Lungs/Medtronic/lung_seg/metadatas")
+    / f"metadatas_{target}" / f"case_series_mapping_{target}.json"
+    for target in ("gradient", "segmed")
+}
+
+
+def clean_case_series_choices(mapping: dict) -> tuple[dict[str, str], dict[str, str]]:
+    """Extract one numeric series UID per case from IDs or either raw layout.
+
+    Empty, malformed, mismatched-case and ambiguous entries are reported in the
+    second result. Duplicate representations of the same series are accepted.
+    """
+    choices = {}
+    skipped = {}
+    uid_pattern = r"[0-9]+(?:\.[0-9]+)+"
+    for case_id, values in mapping.items():
+        if not isinstance(case_id, str) or not re.fullmatch(uid_pattern, case_id):
+            skipped[case_id] = "invalid case UID"
+            continue
+        if values is None or values == "" or values == [] or values == ():
+            skipped[case_id] = "empty choice"
+            continue
+        candidates = values if isinstance(values, (list, tuple)) else [values]
+        series_ids = set()
+        for value in candidates:
+            if not isinstance(value, (str, Path)):
+                skipped[case_id] = "invalid series choice"
+                break
+            parts = str(value).strip().replace("\\", "/").rstrip("/").split("/")
+            if parts[-1].lower() == "instances":
+                parts = parts[:-1]
+            if not parts or not re.fullmatch(uid_pattern, parts[-1]):
+                skipped[case_id] = "invalid series UID"
+                break
+            if len(parts) > 1:
+                path_case = parts[-3] if parts[-2].lower() == "series" and len(parts) >= 3 else parts[-2]
+                if path_case != case_id:
+                    skipped[case_id] = "series path does not match case UID"
+                    break
+            series_ids.add(parts[-1])
+        if case_id in skipped:
+            continue
+        if len(series_ids) != 1:
+            skipped[case_id] = "multiple distinct selected series"
+            continue
+        choices[case_id] = next(iter(series_ids))
+    return choices, skipped
+
+
+def merge_case_series_choices(mapping: dict, mapping_path: str | Path) -> dict:
+    """Add clean missing choices, preserving existing entries and saving a backup.
+
+    This helper also supports backfilling selections without converting scans.
+    The destination must already exist and contain string-to-string entries.
+    """
+    mapping_path = Path(mapping_path)
+    original = mapping_path.read_bytes()
+    existing = json.loads(original)
+    if not isinstance(existing, dict) or any(
+        not isinstance(key, str) or not isinstance(value, str)
+        for key, value in existing.items()
+    ):
+        raise ValueError(f"Expected case UID to series UID strings in {mapping_path}")
+    choices, skipped = clean_case_series_choices(mapping)
+    conflicts = {
+        case_id: {"existing": existing[case_id], "selected": series_id}
+        for case_id, series_id in choices.items()
+        if case_id in existing and existing[case_id] != series_id
+    }
+    additions = {key: value for key, value in choices.items() if key not in existing}
+    report = {
+        "added": len(additions),
+        "unchanged": sum(existing.get(key) == value for key, value in choices.items()),
+        "skipped": len(skipped), "conflicts": len(conflicts),
+        "skipped_cases": skipped, "conflicting_cases": conflicts, "backup_path": None,
+    }
+    if additions:
+        merged = {**existing, **additions}
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=mapping_path.parent,
+                prefix=f".{mapping_path.name}.", suffix=".tmp", delete=False,
+            ) as handle:
+                temporary_path = Path(handle.name)
+                os.fchmod(handle.fileno(), stat.S_IMODE(mapping_path.stat().st_mode))
+                json.dump(merged, handle, indent=2)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            if mapping_path.read_bytes() != original:
+                raise RuntimeError(f"Mapping changed during update: {mapping_path}")
+            timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+            backup_path = mapping_path.with_name(f"{mapping_path.name}.bak.{timestamp}")
+            shutil.copy2(mapping_path, backup_path)
+            if backup_path.read_bytes() != original:
+                raise RuntimeError(f"Mapping changed while backing up: {mapping_path}")
+            os.replace(temporary_path, mapping_path)
+            report["backup_path"] = str(backup_path)
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
+    print(
+        f"Mapping {mapping_path}: added={report['added']}, unchanged={report['unchanged']}, "
+        f"skipped={report['skipped']}, conflicts={report['conflicts']}"
+    )
+    for case_id, reason in skipped.items():
+        if reason != "empty choice":
+            print(f"Mapping skipped {case_id}: {reason}")
+    for case_id, values in conflicts.items():
+        print(f"Mapping conflict {case_id}: keeping {values['existing']}; selected {values['selected']}")
+    return report
 
 
 def _find_dataset_name(raw_root: Path, case_id: str) -> str | None:
@@ -198,6 +320,7 @@ def process_dicom_folders(
     max_workers: int | None = None,
     show_progress: bool = True,
     progress_prefix: str = "DICOM convert",
+    case_series_mapping_path: str | Path | None = None,
 ) -> None:
     """Process DICOM folders and convert to normalized NIfTI format.
 
@@ -208,11 +331,29 @@ def process_dicom_folders(
         max_workers: Number of parallel threads; None or 1 runs sequentially.
         show_progress: Whether to display progress bar.
         progress_prefix: Label prefix for progress bar.
+        case_series_mapping_path: Optional existing registry to update after the
+            batch. Successful conversions and existing CT outputs are eligible;
+            conflicting existing choices and ambiguous selections are preserved.
     """
 
     root_dir = Path(root_dir)
     out_dir = Path(out_dir)
     dicom_folders = list(dicom_folders)
+    selected_series = defaultdict(list)
+    completed_cases = set()
+    if case_series_mapping_path is not None:
+        # Keep all selections, including unsuccessful ones, so multiple selected
+        # series for one case cannot become an arbitrary registry choice.
+        for folder in dicom_folders:
+            case_dir = _resolve_case_output_dir(root_dir, out_dir, Path(folder))
+            selected_series[case_dir.name].append(str(folder))
+
+    def _update_mapping():
+        if case_series_mapping_path is not None:
+            merge_case_series_choices(
+                {case_id: selected_series[case_id] for case_id in sorted(completed_cases)},
+                case_series_mapping_path,
+            )
 
     def _process_folder(folder):
         folder_path = resolve_series_folder(Path(folder))
@@ -226,7 +367,7 @@ def process_dicom_folders(
 
         if nifti_output_path.exists():
             print(f"NIfTI already exists: {nifti_output_path}")
-            return
+            return output_dir.name
 
         scan, metadata = medio.read_img(folder_path)
         normalized_scan = normalize_scan_array(scan)
@@ -234,6 +375,7 @@ def process_dicom_folders(
         nifti_output_path.parent.mkdir(parents=True, exist_ok=True)
         medio.save_img(nifti_output_path, normalized_scan, metadata)
         print(f"Saved NIfTI file to: {nifti_output_path}")
+        return output_dir.name
 
     if not dicom_folders:
         return
@@ -248,12 +390,15 @@ def process_dicom_folders(
         completed = 0
         for folder in dicom_folders:
             try:
-                _process_folder(folder)
+                case_id = _process_folder(folder)
+                if case_id is not None:
+                    completed_cases.add(case_id)
             except Exception as exc:
                 print(f"Failed converting {folder}: {exc}")
             completed += 1
             if show_progress:
                 _render_progress(progress_prefix, completed, total_folders)
+        _update_mapping()
         return
 
     with ThreadPoolExecutor(max_workers=workers) as executor:
@@ -263,13 +408,16 @@ def process_dicom_folders(
         completed = 0
         for future in as_completed(future_to_folder):
             try:
-                future.result()
+                case_id = future.result()
+                if case_id is not None:
+                    completed_cases.add(case_id)
             except Exception as exc:
                 folder = future_to_folder[future]
                 print(f"Failed converting {folder}: {exc}")
             completed += 1
             if show_progress:
                 _render_progress(progress_prefix, completed, total_folders)
+    _update_mapping()
 
 
 def extract_cylinder_values(arr: np.ndarray, radius_factor: float = 0.95) -> np.ndarray:
@@ -491,10 +639,14 @@ def main() -> None:
     """
     # NOTE: Update these paths for your environment
     best_series_json_path = Path(
-        r"C:\Users\noaml.Noam_Lerner\Documents\Medtronic_raw\segmed\case_series_mapping_segmed.json"
+        "/workspace/debug/best_series_mapping_new_lung_CT_2.0_test_high.json"
     )
-    root_dir = r"C:\Users\noaml.Noam_Lerner\Documents\Medtronic_raw\segmed"
-    out_dir = r"C:\Users\noaml.Noam_Lerner\Documents\Medtronic_converted"
+    root_dir = "/NAS/Medical/Lungs/Medtronic/lung_seg/raw_data"
+    out_dir = "/NAS/Medical/Lungs/Medtronic/lung_seg/medtronic_500_final_test"
+    mapping_target = "gradient"  # "gradient", "segmed", or None to disable updates.
+    if mapping_target is not None and mapping_target not in CASE_SERIES_MAPPING_PATHS:
+        raise ValueError("mapping_target must be 'gradient', 'segmed', or None")
+    case_series_mapping_path = CASE_SERIES_MAPPING_PATHS.get(mapping_target)
 
     dicom_folders = load_series_folders_from_json(best_series_json_path, root_dir=root_dir)
     if not dicom_folders:
@@ -506,6 +658,7 @@ def main() -> None:
         out_dir=out_dir,
         dicom_folders=dicom_folders,
         max_workers=9,
+        case_series_mapping_path=case_series_mapping_path,
     )
 
 

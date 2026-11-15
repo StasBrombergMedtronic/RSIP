@@ -573,6 +573,28 @@ def test_semantic_gating_unions_overlapping_proposals_without_changing_mask():
     assert indices.eq(1).sum().item() == 8
 
 
+def test_semantic_gating_weighted_classes_overlaps_and_gradients():
+    logits = torch.zeros((1, 3, 4, 4, 4), requires_grad=True)
+    with torch.no_grad():
+        logits[0, 1, :2] = 2.0
+        logits[0, 2, 2:] = 2.0
+    detections = torch.tensor([
+        [0., .9, 2., 2., 2., 4., 4., 4.],
+        [1., .8, 2., 2., 2., 4., 4., 4.],
+        [0., .7, 20., 20., 20., 1., 1., 1.],
+    ])
+    weights = (1.0, 0.5, 1.0)
+    indices, probabilities, survival = gate_semantic_segmentation(
+        [detections], logits, box_expansion_factor=1.0, segmentation_weights=weights)
+    expected_probabilities = torch.softmax(logits, dim=1)
+    expected_indices = (expected_probabilities * torch.tensor(weights).view(1, 3, 1, 1, 1)).argmax(dim=1)
+    assert torch.equal(indices[:, 0], expected_indices)
+    torch.testing.assert_close(probabilities, expected_probabilities)
+    assert survival == [[True, True, False]]
+    probabilities[:, 1].sum().backward()
+    assert logits.grad is not None and torch.isfinite(logits.grad).all()
+
+
 def test_splitcomb_semantic_merge_excludes_high_end_padding():
     accumulator = torch.zeros(3, 5, 5, 5)
     counts = torch.zeros(1, 5, 5, 5)
@@ -603,7 +625,70 @@ def test_lung_roi_overlay_uses_model_input_geometry_and_marks_boundary():
     assert np.any(np.all(overlay == [255, 0, 0], axis=-1))
 
 
-def test_joint_predictor_keeps_mask_rejected_boxes_in_json_records(tmp_path):
+def test_predictor_with_nonempty_lung_mask_restores_original_geometry():
+    payload = json.loads(CONFIG_PATH.read_text())
+    payload['data'].update({
+        'orientation': 'RAS', 'spacing': [1.0, 1.0, 1.0], 'patch_size': [8, 8, 8],
+    })
+    payload['data']['preprocessor'][2].update({
+        'lung_margin_voxels': 0, 'lung_dilation_iterations': 0,
+    })
+    payload['net']['net_kwargs']['first_stride'] = [1, 1, 1]
+    payload['train']['instance_sampling'][2]['crop_grid_overlap'] = [2, 2, 2]
+    payload['infer']['sliding_window'] = {'overlap_size': [0, 0, 0], 'batch_size': 1}
+    cfg = Config(**payload)
+
+    class FixedDetectionModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self._net = SimpleNamespace(has_segmentation_head=False, cls_activation='softmax')
+            self.inputs = []
+
+        def forward(self, image):
+            self.inputs.append(image.clone())
+            # One confident class-0 box, centered in the patch with size 2.
+            return {
+                'Cls': image.new_tensor([-10.0, 10.0, -10.0]).reshape(1, 3, 1, 1, 1),
+                'Shape': image.new_ones((1, 3, 1, 1, 1)),
+                'Offset': image.new_full((1, 3, 1, 1, 1), 0.5),
+            }
+
+    image = torch.full((1, 80, 84, 88), -1200.0)
+    lung = torch.zeros_like(image, dtype=torch.bool)
+    lung[:, 36:44, 38:46, 40:48] = True
+    image[lung] = 600.0
+    affine = torch.eye(4)
+    affine[:3, 3] = torch.tensor([10.0, 20.0, 30.0])
+    sample = PipelineSample(volumes={IMG: image}, affine=affine)
+    model = FixedDetectionModel()
+
+    # The lung is far enough from every edge to exercise both the early
+    # scan crop (30 mm margin) and the preprocessor's tighter lung crop.
+    indices, roi, records, probabilities = CPMNetV2Predictor('cpu').predict(
+        model, cfg, sample, model_name='cpm', preceding_lung_mask=lung,
+        return_probabilities=True,
+    )
+
+    assert len(model.inputs) == 1
+    torch.testing.assert_close(model.inputs[0], torch.ones(1, 1, 8, 8, 8))
+    assert torch.equal(roi, lung)
+    expected_indices = torch.zeros_like(image, dtype=torch.long)
+    expected_indices[:, 39:41, 41:43, 43:45] = 1
+    assert torch.equal(indices, expected_indices)
+    expected_probabilities = torch.zeros((3, *image.shape[-3:]))
+    expected_probabilities[0] = lung[0].float() - expected_indices[0].float()
+    expected_probabilities[1] = expected_indices[0].float()
+    torch.testing.assert_close(probabilities, expected_probabilities)
+    assert len(records) == 1
+    record = records[0]
+    assert record.original_voxel_min == pytest.approx([39, 41, 43])
+    assert record.original_voxel_max == pytest.approx([41, 43, 45])
+    assert record.ras_mm_min == pytest.approx([49, 61, 73])
+    assert record.ras_mm_max == pytest.approx([51, 63, 75])
+    assert record.survived_final_postprocessing
+
+
+def test_joint_predictor_keeps_mask_rejected_boxes_in_detection_records(tmp_path):
     payload = json.loads(JOINT_CONFIG_PATH.read_text())
     payload['data']['orientation'] = 'RAS'
     payload['data']['spacing'] = [1.0, 1.0, 1.0]
@@ -654,7 +739,8 @@ def test_joint_predictor_keeps_mask_rejected_boxes_in_json_records(tmp_path):
         'hyper_parameters': module.hparams,
         'pytorch-lightning_version': '2.0.0',
     }, checkpoint_path)
-    module = CPMNetV2Module.load_from_checkpoint(checkpoint_path, map_location='cpu')
+    module = CPMNetV2Module.load_from_checkpoint(
+        checkpoint_path, map_location='cpu', weights_only=False)
 
     sample = PipelineSample(
         volumes={IMG: torch.zeros(1, 12, 20, 20)},

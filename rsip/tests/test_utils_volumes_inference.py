@@ -71,3 +71,29 @@ def test_infer_patchwise_runs_sliding_window_inference():
 
     expected = 3 * torch.ones((1, 1, 4, 4, 4), dtype=torch.float32)
     assert torch.allclose(result, expected)
+
+
+@pytest.mark.parametrize('device', ['cpu', 'cuda'])
+@pytest.mark.parametrize('with_context', [False, True])
+def test_cpu_patch_streaming_preserves_overlaps_padding_and_context(device, with_context):
+    if device == 'cuda' and not torch.cuda.is_available():
+        pytest.skip('CUDA unavailable')
+    image = torch.arange(7 * 8 * 9, dtype=torch.float32).reshape(1, 1, 7, 8, 9) / 100
+    kwargs = {}
+    if with_context:
+        kwargs = dict(context_patch_scale=(2., 2., 2.), context_key='context')
+    def model(batch):
+        assert batch['image'].device.type == device
+        result = batch['image'].square()
+        if with_context:
+            assert batch['context'].device.type == device
+            result = result + batch['context'] * .25
+        return result
+    reference = infer_patchwise(
+        ['image'], model, {'image': image.to(device)}, (4, 4, 4),
+        context_source=image.to(device) if with_context else None, **kwargs)
+    streamed = infer_patchwise(
+        ['image'], model, {'image': image}, (4, 4, 4), patch_device=device,
+        context_source=image if with_context else None, **kwargs)
+    assert reference.shape == streamed.shape == image.shape
+    assert torch.equal(reference, streamed)

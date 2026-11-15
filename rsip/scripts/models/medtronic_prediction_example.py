@@ -11,6 +11,9 @@ logic while improving readability and maintainability.
 """
 
 from pathlib import Path
+import faulthandler
+import logging
+import sys
 from typing import List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -126,7 +129,7 @@ def predict_from_ctvolume_and_model_path(
     ctvolume_converter = ConvertCtVolumeToSample()
     sample = ctvolume_converter(ctvolume)
 
-    # Run model inference and read the predicted segmentation tensor from the sample.
+    logging.getLogger(__name__).info('starting prediction pipeline')
     prediction_pipeline(sample)
     if debug_output_dir is not None:
         debug_dir = Path(debug_output_dir)
@@ -169,10 +172,12 @@ def predict_from_ctvolume_and_model_path(
 
 
 if __name__ == '__main__':
+    faulthandler.enable(all_threads=True)
+    print(f'Medtronic prediction starting; Python={sys.version}; torch={torch.__version__}', flush=True)
     # Example CT volume and model setup.
     #ctvolume_root = Path(
     #    'C:/Users/Arie/Downloads/mem_check/1.2.826.0.1.3680043.8.498.76950888922917102797276205508006319592/')
-    ctvolume_root = Path('C:/Users/Arie/Downloads/mem_check/1.2.826.0.1.3680043.8.498.24191886235922995496755381656858183388')
+    ctvolume_root = Path(r'C:/Users/Arie/Downloads/big_cases_test/1.2.826.0.1.3680043.8.498.24191886235922995496755381656858183388/')
 
     # Load the serialized CT volume bundle from disk.
     ctvolume = CTVolumeDataLoader().load(ctvolume_root / 'ctvolume')
@@ -180,11 +185,14 @@ if __name__ == '__main__':
 
     # Use the locally downloaded multi-class model and CPM lesion-refinement model.
     model_root = Path(r'C:/Users/Arie/Desktop/mdt_lungs/mdt_lungs_src/rsip/models/')
-    main_model_name = 'vessels_pleura_lesions_edt_skeleton_lower_sampling_v4'
+    main_model_name = 'vessels_pleura_lesions_edt_skeleton_lower_sampling_without_frangi_lesion_bias_v2'
+    #main_model_name = 'vessels_pleura_lesions_edt_skeleton_lower_sampling_v4'
 
     additional_model_name = 'cpm_sampling_s2_balanced_20260910_retry1'
+    #additional_model_name = 'vessels_pleura_lesions_edt_skeleton_lower_sampling_v4'
     additional_model_path = model_root / f'{additional_model_name}.ckpt'
     additional_model_config_path = model_root / f'{additional_model_name}.json'
+    additional_model_segmentation_weights = [0.2, 1.0]
 
     additional_models = [
             (additional_model_path, 
@@ -193,9 +201,12 @@ if __name__ == '__main__':
         ]
 
     perform_postprocessing = True
+    # Channel order: background, lung tissue, vessels, lesions.
+    main_model_segmentation_weights = [0.2, 1.0, 1.0, 1.0]
     compute_centerlines = False
 
     # Run one prediction call and branch only when unpacking outputs.
+    print(f'Main model: {main_model_name}; auxiliary model: {additional_model_name}', flush=True)
     prediction_result = predict_from_ctvolume_and_model_path(
         gpu=gpu_id,
         ctvolume=ctvolume,
@@ -204,11 +215,11 @@ if __name__ == '__main__':
         additional_models=additional_models,
         compute_centerlines=compute_centerlines,
         perform_postprocessing=perform_postprocessing,
-        # Preserve the inference weights packaged with each ClearML config.
-        segmentation_weights=None,
-        additional_segmentation_weights=None,
+        segmentation_weights=main_model_segmentation_weights,
+        additional_segmentation_weights=[additional_model_segmentation_weights],
         debug_output_dir=None#ctvolume_root / 'model_predictions',
     )
+    logging.getLogger(__name__).info('Prediction pipeline complete')
 
     # Persist skeleton graphs only when centerline computation is enabled.
     if compute_centerlines:
@@ -233,3 +244,4 @@ if __name__ == '__main__':
     save_nifti_np(vol, affine, None, ctvolume_root / 'ctvolume.nii.gz')
     save_nifti_np(composite_labelmap, affine, None,
                   ctvolume_root / 'pred_seg.nii.gz')
+    print(f'Medtronic prediction completed successfully. Outputs: {ctvolume_root}', flush=True)

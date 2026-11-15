@@ -24,10 +24,11 @@ from rsip.src.config import Config
 from rsip.src.data import (
     PRED_SEG_INDICES,
     AFFINE,
+    FILENAME,
     IMG,
     PRED_SEG_PROBS,
     normalize_orientation,
-    normalize_spacing,
+    normalize_spacing_for_inference as normalize_spacing,
 )
 from rsip.src.models import SegmentationModule, CPMNetV2Module
 from rsip.src.models.prediction import SegmentationWeights, predict_on_preprocessed_sample
@@ -186,6 +187,8 @@ class SegmentationPipeline:
         work_sample = PipelineSample(
             volumes={
                 IMG: working[IMG],
+                FILENAME: (sample.volumes.get(FILENAME)
+                           or (sample.attributes or {}).get('_source_image_filename')),
                 PRED_SEG_INDICES: merged,
                 # Postprocessing uses the foreground confidence map for lesion
                 # filtering.  CPM inference keeps that map separately while
@@ -485,11 +488,13 @@ class SegmentationPipeline:
 
         pred_indices = torch.zeros_like(
             preprocessed_sample[IMG], dtype=cropped_indices.dtype)
-        pred_probs = torch.zeros((cropped_probs.size(
-            0),) + tuple(preprocessed_sample[IMG].shape[1:]), dtype=cropped_probs.dtype)
-
         pred_indices[(slice(None),) + bbox_slices] = cropped_indices
-        pred_probs[(slice(None),) + bbox_slices] = cropped_probs
+        if cropped_probs.shape[1:] == preprocessed_sample[IMG].shape[1:]:
+            pred_probs = cropped_probs
+        else:
+            pred_probs = torch.zeros((cropped_probs.size(
+                0),) + tuple(preprocessed_sample[IMG].shape[1:]), dtype=cropped_probs.dtype)
+            pred_probs[(slice(None),) + bbox_slices] = cropped_probs
 
         pred_edt_maps: TensorDict = {}
         if signed_edt_output_specs:

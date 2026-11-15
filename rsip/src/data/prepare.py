@@ -316,7 +316,7 @@ def _write_reference_sized_empty_mask(target_path: Path, lesion_sources: Sequenc
 def normalize_orientation(sample: TensorDict, orientation: str) -> Tuple[TensorDict, Callable[[torch.Tensor], torch.Tensor]]:
     """Reorient the sample to the requested axis order and return an inverter for later use."""
     sample = _volumes_and_affine_to_metatensors(sample, affine_key=AFFINE)
-    transform = Orientationd(IMG_AND_SEGS, orientation,
+    transform = Orientationd(IMG_AND_SEGS, orientation, labels=None,
                              allow_missing_keys=True)
     # Orientationd requires float input
     sample['image'] = sample['image'].to(torch.float32)
@@ -327,13 +327,15 @@ def normalize_orientation(sample: TensorDict, orientation: str) -> Tuple[TensorD
     return sample, inverter
 
 
-def normalize_spacing(sample: TensorDict, spacing: Optional[Tuple[float, float, float]]) -> Tuple[TensorDict, Callable[[torch.Tensor], torch.Tensor]]:
+def normalize_spacing(sample: TensorDict, spacing: Optional[Tuple[float, float, float]], *,
+                      dtype: torch.dtype = torch.float64) -> Tuple[TensorDict, Callable[[torch.Tensor], torch.Tensor]]:
     """Resample the sample to ``spacing`` (if provided) and return an inverter for later use."""
     sample = _volumes_and_affine_to_metatensors(sample, affine_key=AFFINE)
 
     if spacing:
         transform = Spacingd(
-            IMG_AND_SEGS, spacing, mode=IMG_AND_SEGS_SPACING_MODES, allow_missing_keys=True)
+            IMG_AND_SEGS, spacing, mode=IMG_AND_SEGS_SPACING_MODES,
+            allow_missing_keys=True, dtype=dtype)
     else:
         transform = Identityd(IMG_AND_SEGS, allow_missing_keys=True)
 
@@ -342,6 +344,11 @@ def normalize_spacing(sample: TensorDict, spacing: Optional[Tuple[float, float, 
     sample = _metatensors_to_volumes_and_affine(sample, affine_key=AFFINE)
 
     return sample, inverter
+
+
+def normalize_spacing_for_inference(sample: TensorDict, spacing: Optional[Tuple[float, float, float]]) -> Tuple[TensorDict, Callable[[torch.Tensor], torch.Tensor]]:
+    """Use FP32 resampling buffers and preserve that dtype during inversion."""
+    return normalize_spacing(sample, spacing, dtype=torch.float32)
 
 
 def _filter_lesion_labels(true_seg: torch.Tensor,

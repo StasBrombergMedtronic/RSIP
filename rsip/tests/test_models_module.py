@@ -24,6 +24,46 @@ class _AdditionalCfg:
         return torch.ones_like(tensor)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
+@pytest.mark.parametrize('mode', ['inference', 'training', 'eval_with_grad', 'external_bfloat16'])
+def test_inference_amp_is_backbone_only_and_respects_caller_precision(monkeypatch, mode):
+    captured = {}
+    class Processor(_AdditionalCfg):
+        def build(self, batch, tensor):
+            captured['preprocess'] = (tensor.dtype, torch.is_autocast_enabled('cuda'))
+            return super().build(batch, tensor)
+    class Backbone(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = torch.nn.Conv3d(2, 2, 1)
+        def forward(self, tensor):
+            captured['backbone_autocast'] = torch.is_autocast_enabled('cuda')
+            output = self.conv(tensor)
+            captured['backbone_dtype'] = output.dtype
+            return output
+    monkeypatch.setattr(SegmentationModule, '_build_network', lambda *a, **kw: Backbone())
+    module = SegmentationModule(lr=.001, num_output_channels=2, net_type=NetType.UNEXT_SMALL,
+                                ignore_empty_channels=False, deep_supervision_weight_mode=None,
+                                additional_input_channels=[Processor()]).cuda()
+    module.train(mode == 'training')
+    batch = {IMG: torch.linspace(-1000, 100, 64, device='cuda').reshape(1, 1, 4, 4, 4)}
+    with torch.set_grad_enabled(mode in ('training', 'eval_with_grad')):
+        if mode == 'external_bfloat16':
+            with torch.autocast('cuda', dtype=torch.bfloat16):
+                output = module(batch)
+        else:
+            output = module(batch)
+    assert captured['preprocess'][0] == torch.float32
+    assert captured['preprocess'][1] == (mode == 'external_bfloat16')
+    assert captured['backbone_autocast'] == (mode in ('inference', 'external_bfloat16'))
+    assert captured['backbone_dtype'] == (torch.float16 if mode == 'inference' else
+                                         torch.bfloat16 if mode == 'external_bfloat16' else torch.float32)
+    assert output.dtype == (torch.bfloat16 if mode == 'external_bfloat16' else torch.float32)
+    if mode in ('training', 'eval_with_grad'):
+        output.sum().backward()
+        assert torch.isfinite(module._net.conv.weight.grad).all()
+
+
 def _module_for_direct_methods():
     module = SegmentationModule.__new__(SegmentationModule)
     torch.nn.Module.__init__(module)

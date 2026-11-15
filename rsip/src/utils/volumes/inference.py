@@ -142,8 +142,13 @@ def infer_patchwise(
     context_source: Optional[torch.Tensor] = None,
     context_location_offset: Tuple[int, int, int] = (0, 0, 0),
     context_key: Optional[str] = None,
+    patch_device: Optional[str] = None,
 ) -> torch.Tensor:
-    """Run patch inference using the only supported sliding-window strategy."""
+    """Run sliding-window inference, optionally transferring only each patch.
+
+    With CPU inputs and ``patch_device='cuda:0'``, the volume and merger remain
+    on CPU while the network receives CUDA patches. Context uses the same grid.
+    """
 
     channels = []
     inputs_ = []
@@ -177,6 +182,8 @@ def infer_patchwise(
         )
 
     def network_tensor_to_tensordict_adapter(patch, *args_, **kwargs_):
+        if patch_device is not None:
+            patch = patch.to(patch_device)
         patch = torch.split(patch, channels, dim=1)
         patch = dict(zip(infer_keys, patch))
         return model(patch, *args_, **kwargs_)

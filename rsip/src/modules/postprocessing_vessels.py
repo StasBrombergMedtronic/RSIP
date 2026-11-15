@@ -207,7 +207,11 @@ def reduce_and_reconnect_vessel_mask(
         reconnect_timing['total'],
     )
     added_bridge_mask = final_mask & (~filtered_mask)
-    cc_after_reconnect = _count_connected_components(final_mask)
+    cc_after_reconnect = (
+        _count_connected_components(final_mask)
+        if debug['stats']['bridge_voxels_added']
+        else debug['stats']['connected_components_original']
+    )
     stats = {
         **base_stats,
         **debug["stats"],
@@ -618,23 +622,37 @@ def reconnect_cc_gaps_ckdtree_3d(
                 axis=1,
             )
 
-            for distance_mm, pair, label_i_raw, label_j_raw in zip(
-                distances_mm,
-                cross_pairs,
-                cross_labels_i,
-                cross_labels_j,
-            ):
+            # Reduce in NumPy, retaining the first pair on distance ties and
+            # the original label insertion order used by candidate deduplication.
+            pair_labels = np.column_stack((cross_labels_i, cross_labels_j)).ravel()
+            pair_distances = np.repeat(distances_mm, 2)
+            minima = np.full(int(nlab) + 1, np.inf)
+            np.minimum.at(minima, pair_labels, pair_distances)
+            positions = np.arange(pair_labels.size)
+            first = np.full(int(nlab) + 1, pair_labels.size, dtype=np.int64)
+            best = first.copy()
+            np.minimum.at(first, pair_labels, positions)
+            is_best = pair_distances == minima[pair_labels]
+            np.minimum.at(best, pair_labels[is_best], positions[is_best])
+            present = np.flatnonzero(first < pair_labels.size)
+            for label in present[np.argsort(first[present])]:
+                position = int(best[label])
+                pair_index, reverse = divmod(position, 2)
+                pair = cross_pairs[pair_index]
+                distance_mm = distances_mm[pair_index]
+                label_i_raw = cross_labels_i[pair_index]
+                label_j_raw = cross_labels_j[pair_index]
                 i = int(pair[0])
                 j = int(pair[1])
                 label_i = int(label_i_raw)
                 label_j = int(label_j_raw)
                 distance = float(distance_mm)
+                if reverse:
+                    i, j = j, i
+                    label_i, label_j = label_j, label_i
                 candidate = (distance, i, j, label_i, label_j)
                 if label_i not in nearest_by_label or distance < nearest_by_label[label_i][0]:
                     nearest_by_label[label_i] = candidate
-                reverse_candidate = (distance, j, i, label_j, label_i)
-                if label_j not in nearest_by_label or distance < nearest_by_label[label_j][0]:
-                    nearest_by_label[label_j] = reverse_candidate
 
         deduped_candidates: dict[
             tuple[tuple[int, int], tuple[tuple[int, int, int], tuple[int, int, int]]],
@@ -674,20 +692,25 @@ def reconnect_cc_gaps_ckdtree_3d(
             if connection_method == "straight_line":
                 path_coords = rasterize_straight_line_zyx(p0, p1)
             elif connection_method == "grid_dijkstra":
+                lo = np.maximum(np.minimum(p0, p1) - int(max_bridge_voxels), 0)
+                hi = np.minimum(np.maximum(p0, p1) + int(max_bridge_voxels) + 1, shape)
+                region = tuple(slice(int(a), int(b)) for a, b in zip(lo, hi))
+                local_labels = cc_labels[region]
                 passable_mask = (
-                    ct_gate | (cc_labels == label_i) | (cc_labels == label_j)
-                ) & lung_mask_3d
+                    ct_gate[region] | (local_labels == label_i) | (local_labels == label_j)
+                ) & lung_mask_3d[region]
                 path_coords = dijkstra_grid_path_between_masks(
                     passable_mask=passable_mask,
-                    source_mask=surface_mask & (cc_labels == label_i),
-                    target_mask=surface_mask & (cc_labels == label_j),
-                    p0=p0,
-                    p1=p1,
+                    source_mask=surface_mask[region] & (local_labels == label_i),
+                    target_mask=surface_mask[region] & (local_labels == label_j),
+                    p0=p0 - lo,
+                    p1=p1 - lo,
                     search_pad=int(max_bridge_voxels),
                 )
                 if path_coords is None:
                     rejected["no_grid_path"] += 1
                     continue
+                path_coords += lo
             else:
                 raise ValueError(
                     f"Unknown connection_method {connection_method}")
@@ -696,20 +719,19 @@ def reconnect_cc_gaps_ckdtree_3d(
                 rejected["line_outside_volume"] += 1
                 continue
 
-            line_mask = np.zeros_like(pred_bin, dtype=bool)
-            line_mask[tuple(path_coords.T)] = True
-            added_line = line_mask & (~pred_bin)
-            if not added_line.any():
+            added_coords = path_coords[~pred_bin[tuple(path_coords.T)]]
+            added_count = int(added_coords.shape[0])
+            if not added_count:
                 rejected["no_added_voxels"] += 1
                 continue
-            if connection_method == "grid_dijkstra" and int(np.count_nonzero(added_line)) > int(max_bridge_voxels):
+            if connection_method == "grid_dijkstra" and added_count > int(max_bridge_voxels):
                 rejected["grid_path_too_long"] += 1
                 continue
-            if not np.all(ct_gate[added_line]):
+            if not np.all(ct_gate[tuple(added_coords.T)]):
                 rejected["line_outside_adaptive_gate"] += 1
                 continue
 
-            bridge_skel |= added_line
+            bridge_skel[tuple(added_coords.T)] = True
             radius_i = int(np.floor(_max_component_radius(
                 cc_labels,
                 component_slices,
@@ -741,7 +763,7 @@ def reconnect_cc_gaps_ckdtree_3d(
                     "label_j": int(label_j),
                     "distance_mm": float(distance_mm),
                     "path_voxels": int(path_coords.shape[0]),
-                    "added_line_voxels": int(np.count_nonzero(added_line)),
+                    "added_line_voxels": added_count,
                     "source_radius_voxels": radius_i,
                     "target_radius_voxels": radius_j,
                 }
@@ -750,19 +772,24 @@ def reconnect_cc_gaps_ckdtree_3d(
 
     if not bridge_volume.any():
         bridge_volume = bridge_skel.copy()
-    bridge_volume &= lung_mask_3d
-
-    candidate_final = (pred_bin | bridge_volume) & lung_mask_3d
-    final_pred, bridge_island_voxels_removed = _keep_components_touching_original(
-        candidate_final,
-        pred_bin,
-        cc_structure,
-    )
-    bridge_volume = final_pred & (~pred_bin)
-    bridge_skel &= bridge_volume
-
-    added_bridge_voxels = int(np.count_nonzero(final_pred & (~pred_bin)))
-    final_voxel_count = int(np.count_nonzero(final_pred))
+    if bridge_volume.any():
+        bridge_volume &= lung_mask_3d
+        candidate_final = (pred_bin | bridge_volume) & lung_mask_3d
+        final_pred, bridge_island_voxels_removed = _keep_components_touching_original(
+            candidate_final,
+            pred_bin,
+            cc_structure,
+        )
+        bridge_volume = final_pred & (~pred_bin)
+        bridge_skel &= bridge_volume
+        added_bridge_voxels = int(np.count_nonzero(bridge_volume))
+        final_voxel_count = original_voxel_count + added_bridge_voxels
+    else:
+        # With no bridge, every component already touches the original mask.
+        final_pred = pred_bin
+        bridge_island_voxels_removed = 0
+        added_bridge_voxels = 0
+        final_voxel_count = original_voxel_count
     finalization_seconds = time.perf_counter() - total_started - setup_seconds - candidate_seconds - path_search_seconds
     stats = {
         "method": f"ckdtree_cc_{connection_method}",
@@ -839,6 +866,7 @@ def dijkstra_grid_path_between_masks(
         heapq.heappush(heap, (0.0, int(flat)))
 
     target_flat = -1
+    plane_size = local_shape[1] * local_shape[2]
     while heap:
         current_dist, current_flat = heapq.heappop(heap)
         if visited.flat[current_flat]:
@@ -847,7 +875,8 @@ def dijkstra_grid_path_between_masks(
             target_flat = int(current_flat)
             break
         visited.flat[current_flat] = True
-        z, y, x = np.unravel_index(current_flat, local_shape)
+        z, remainder = divmod(current_flat, plane_size)
+        y, x = divmod(remainder, local_shape[2])
         for dz, dy, dx, step_len in NEIGHBOR_OFFSETS_3D:
             nz = z + dz
             ny = y + dy
@@ -862,8 +891,7 @@ def dijkstra_grid_path_between_masks(
                 or not local_passable[nz, ny, nx]
             ):
                 continue
-            neighbor_flat = int(np.ravel_multi_index(
-                (nz, ny, nx), local_shape))
+            neighbor_flat = nz * plane_size + ny * local_shape[2] + nx
             if visited.flat[neighbor_flat]:
                 continue
             new_dist = current_dist + float(step_len)

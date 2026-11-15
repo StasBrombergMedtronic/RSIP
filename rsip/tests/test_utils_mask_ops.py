@@ -208,6 +208,42 @@ def _filled_lung_mask_test_segmentation() -> np.ndarray:
     return segmentation
 
 
+@pytest.mark.parametrize("backend", ["cpu", "numpy_gpu", "cupy"])
+@pytest.mark.parametrize("touches_boundary", [False, True])
+def test_filled_lung_crop_matches_full_volume(backend, touches_boundary, monkeypatch):
+    segmentation = np.zeros((54, 50, 46), dtype=np.uint8)
+    start = 0 if touches_boundary else 18
+    segmentation[start:start + 16, 17:33, 15:31] = 1
+    segmentation[start + 5:start + 10, 22:27, 20:25] = 0
+    segmentation[start + 7, 24, 22] = 2
+    # Include labels outside the lung when computing the crop bounds.
+    segmentation[start + 18, 35, 33] = 2
+    expected = mask_ops._create_filled_lung_mask_cpu(
+        segmentation, lung_label=1, preserved_labels=(1, 2), closing_radius=2)
+    monkeypatch.setattr(mask_ops, "_MIN_CUPY_FILLED_LUNG_MASK_VOXELS",
+                        segmentation.size + 1 if backend == "cpu" else 0)
+    source = cp.asarray(segmentation) if backend == "cupy" else segmentation
+    actual = mask_ops.create_filled_lung_mask(
+        source, lung_label=1, preserved_labels=(1, 2), closing_radius=2)
+    assert isinstance(actual, cp.ndarray if backend == "cupy" else np.ndarray)
+    if backend == "cupy":
+        actual = cp.asnumpy(actual)
+    assert actual.shape == segmentation.shape
+    assert actual.dtype == np.uint8
+    assert np.array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("use_cupy", [False, True])
+def test_filled_lung_crop_empty_input(use_cupy):
+    segmentation = np.zeros((30, 32, 34), dtype=np.uint8)
+    source = cp.asarray(segmentation) if use_cupy else segmentation
+    actual = mask_ops.create_filled_lung_mask(source)
+    assert isinstance(actual, cp.ndarray if use_cupy else np.ndarray)
+    assert actual.shape == segmentation.shape
+    assert actual.dtype == np.uint8
+    assert not bool(actual.any())
+
+
 def test_create_filled_lung_mask_numpy_uses_gpu_fast_path_for_large_inputs(monkeypatch):
     segmentation = _filled_lung_mask_test_segmentation()
     calls = {"count": 0}

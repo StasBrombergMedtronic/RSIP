@@ -68,6 +68,52 @@ def _identity_normalizers(monkeypatch):
                         "standardize_HU_values", lambda tensor, device: tensor)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CuPy/CUDA')
+@pytest.mark.parametrize('orientation', ['RAS', 'LPS', 'IPL'])
+@pytest.mark.parametrize('source_location', ['volumes', 'attributes'])
+def test_airway_pipeline_filters_edges_with_sibling_lung_mask(
+        tmp_path, monkeypatch, orientation, source_location):
+    import nibabel as nib
+    import numpy as np
+    from rsip.src.data import FILENAME
+
+    shape = (48, 48, 128)
+    lung = np.zeros(shape, dtype=np.uint8)
+    lung[8:18, 14:30, 10:118] = 1
+    nib.save(nib.Nifti1Image(lung, np.eye(4)), tmp_path / 'lung_tissue_seg.nii.gz')
+    airway = torch.zeros((1, *shape), dtype=torch.uint8)
+    airway[0, 12, 20, 20:100] = 1
+    airway[0, 0, 0, 20:100] = 1  # Tubular edge artifact passes shape filtering.
+    sample = PipelineSample(volumes={IMG: torch.zeros((1, *shape))}, affine=torch.eye(4))
+    sample.volumes[IMG][0, 0, 0, 0] = 1
+    source = str(tmp_path / 'CT.nii.gz')
+    if source_location == 'volumes':
+        sample.volumes[FILENAME] = source
+    else:
+        sample.attributes = {'_source_image_filename': source}
+
+    pipeline = SegmentationPipeline(0, compute_centerlines=False)
+    pipeline._device = 'cpu'
+    cfg = _cfg(orientation=orientation, names=('airway_seg.nii.gz',))
+    cfg.uses_context_patch_input = False
+    pipeline._model_entries = [(object(), cfg, 'main')]
+    pipeline._ensure_models_loaded = lambda: None
+    pipeline._ensure_models_on_device = lambda: None
+    pipeline._validate_reoriented_shape = lambda _image: None
+    monkeypatch.setattr(segmentation_module.torch.cuda, 'is_available', lambda: False)
+    monkeypatch.setattr(segmentation_module, 'standardize_HU_values', lambda image, **_: image)
+    oriented, _ = segmentation_module.normalize_orientation(
+        {IMG: airway, AFFINE: sample.affine}, orientation)
+    pipeline._predict_on_bbox = lambda *_args, **_kwargs: (oriented[IMG].to(torch.uint8), None)
+
+    pipeline(sample)
+
+    result = sample.volumes[PRED_SEG_INDICES]
+    assert int(result.sum()) == 80
+    assert bool(result[0, 12, 20, 20:100].all())
+    assert not bool(result[0, 0, 0].any())
+
+
 class DummyMemoryTracker:
     def __init__(self, _device):
         self.notes = 0
@@ -124,6 +170,37 @@ def test_input_validation_rejects_non_numeric_ct_dtype():
 
     with pytest.raises(TypeError, match='integer or floating-point dtype'):
         SegmentationPipeline._validate_input_sample(sample)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("with_auxiliary", [False, True])
+def test_predict_on_bbox_reuses_full_volume_probabilities(monkeypatch, device, with_auxiliary):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA is required to check the output device")
+    pipeline = SegmentationPipeline(0, perform_postprocessing=False)
+    pipeline._device = device
+    sample = {IMG: torch.zeros((1, 4, 4, 4), device=device), AFFINE: torch.eye(4)}
+    indices = torch.arange(64).reshape(1, 4, 4, 4).remainder(2).to(torch.uint8)
+    probs = torch.arange(128, dtype=torch.float32).reshape(2, 4, 4, 4) / 128
+    auxiliary = torch.full((1, 4, 4, 4), -2.0)
+    monkeypatch.setattr(
+        segmentation_module, "predict_on_preprocessed_sample",
+        lambda *args, **kwargs: (indices, probs, auxiliary) if with_auxiliary else (indices, probs),
+    )
+    result_indices, result_probs, edt_maps = pipeline._predict_on_bbox(
+        object(), sample, (slice(None),) * 3, patch_size=(2, 2, 2),
+        context_patch_scale=None, min_blob_size_mmc=None,
+        segmentation_weights=[1.0, 1.0], binary_mode=False,
+        num_segmentation_channels=2,
+        signed_edt_output_specs=((2, PRED_PLEURA_SIGNED_EDT_DISTANCE_MAP),) if with_auxiliary else (),
+    )
+    assert result_indices.device == sample[IMG].device
+    assert torch.equal(result_indices.cpu(), indices)
+    assert result_probs is probs
+    if with_auxiliary:
+        assert torch.equal(edt_maps[PRED_PLEURA_SIGNED_EDT_DISTANCE_MAP], auxiliary)
+    else:
+        assert edt_maps == {}
 
 
 def test_predict_on_bbox_places_cropped_prediction_back_into_full_volume(monkeypatch):

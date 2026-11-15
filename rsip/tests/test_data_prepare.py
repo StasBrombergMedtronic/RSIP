@@ -1,5 +1,6 @@
 import pytest
 import torch
+import monai.transforms.spatial.array as spatial_array
 
 from rsip.src.data.keys import AFFINE, AIRWAY_SIGNED_EDT_DISTANCE_MAP, CONTEXT_IMG, IMG, PLEURA_SIGNED_EDT_DISTANCE_MAP, TRUE_SEG_INDICES, VESSEL_SIGNED_EDT_DISTANCE_MAP
 from rsip.src.data.prepare import (
@@ -9,7 +10,33 @@ from rsip.src.data.prepare import (
     compute_pleura_edge_distance_map,
     compute_pleura_signed_edt_distance_map,
     compute_vessel_signed_edt_distance_map,
+    normalize_spacing,
+    normalize_spacing_for_inference,
 )
+
+
+@pytest.mark.parametrize('inference', [False, True])
+def test_spacing_precision_is_preserved_through_inverse_and_labels_remain_discrete(monkeypatch, inference):
+    original = spatial_array.spatial_resample
+    dtypes = []
+    def resample(*args, **kwargs):
+        dtypes.append(args[6] if len(args) > 6 else kwargs['dtype_pt'])
+        return original(*args, **kwargs)
+    monkeypatch.setattr(spatial_array, 'spatial_resample', resample)
+    shape = (1, 6, 8, 10)
+    labels = torch.zeros(shape, dtype=torch.uint8)
+    labels[:, 2:5, 2:5, 2:5] = 3
+    sample = {IMG: torch.arange(480, dtype=torch.float32).reshape(shape),
+              TRUE_SEG_INDICES: labels, AFFINE: torch.eye(4)}
+    normalize = normalize_spacing_for_inference if inference else normalize_spacing
+    resized, inverse = normalize(sample, (.9, 1.1, 1.3))
+    restored_image = inverse(resized[IMG])
+    restored_labels = inverse(resized[TRUE_SEG_INDICES], key=TRUE_SEG_INDICES)
+    assert restored_image.shape == restored_labels.shape == shape
+    assert torch.isfinite(restored_image).all()
+    assert set(torch.unique(restored_labels).tolist()) == {0., 3.}
+    assert len(dtypes) >= 4
+    assert set(dtypes) == {torch.float32 if inference else torch.float64}
 
 
 def test_compute_pleura_edge_distance_map_empty_pleura_returns_zero_map():
