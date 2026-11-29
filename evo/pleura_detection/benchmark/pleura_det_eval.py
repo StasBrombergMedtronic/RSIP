@@ -1,15 +1,12 @@
-from typing import Tuple
-
 import numpy as np
+from typing import Optional, Sequence, Tuple
 
 from evo.utils import eval_utils
+from evo.constants import MM_SUFFIX
+from evo.data_types import ZoneStats
 from evo.pleura_detection.mediastinum_zone import MediastinumZoneBuilder
 from evo.pleura_detection.benchmark.pleura_det_eval_params import PleuraDetEvalParams
 from evo.pleura_detection.benchmark.pleura_det_eval_result import PleuraDetEvalResult
-
-
-_StatTriple = Tuple[float | str, float | str, float | str]
-_ZoneStats = Tuple[_StatTriple, _StatTriple]  # (fp_stats, fn_stats)
 
 
 class PleuraDetEval:
@@ -17,27 +14,27 @@ class PleuraDetEval:
         self.params = params
 
     @staticmethod
-    def _compute_excluded_zone_stats(pred_mask: np.ndarray, gt_mask: np.ndarray,
-                                     mediastinum_zone: np.ndarray) -> _ZoneStats:
+    def _compute_excluded_zone_stats(pred_mask: np.ndarray, gt_mask: np.ndarray, mediastinum_zone: np.ndarray,
+                                     spacing: Optional[Sequence[float]]) -> ZoneStats:
         """Strategy 1: exclude zone voxels from both masks (mask & ~zone)."""
         fp_dist, fn_dist = eval_utils.compute_error_distances_from_masks(
-            pred_mask & ~mediastinum_zone, gt_mask & ~mediastinum_zone)
+            pred_mask & ~mediastinum_zone, gt_mask & ~mediastinum_zone, spacing)
         return (eval_utils.compute_distance_stats(fp_dist),
                 eval_utils.compute_distance_stats(fn_dist))
 
     @staticmethod
-    def _compute_filled_zone_stats(pred_mask: np.ndarray, gt_mask: np.ndarray,
-                                   mediastinum_zone: np.ndarray) -> _ZoneStats:
+    def _compute_filled_zone_stats(pred_mask: np.ndarray, gt_mask: np.ndarray, mediastinum_zone: np.ndarray,
+                                   spacing: Optional[Sequence[float]]) -> ZoneStats:
         """Strategy 2: fill zone in both masks (zone becomes perfect agreement)."""
         fp_dist, fn_dist = eval_utils.compute_error_distances_from_masks(
-            pred_mask | mediastinum_zone, gt_mask | mediastinum_zone)
+            pred_mask | mediastinum_zone, gt_mask | mediastinum_zone, spacing)
         return (eval_utils.compute_distance_stats(fp_dist),
                 eval_utils.compute_distance_stats(fn_dist))
 
     @staticmethod
     def _compute_zeroed_zone_stats(pred_mask: np.ndarray, gt_mask: np.ndarray,
                                    mediastinum_zone: np.ndarray,
-                                   fp_distances: np.ndarray, fn_distances: np.ndarray) -> _ZoneStats:
+                                   fp_distances: np.ndarray, fn_distances: np.ndarray) -> ZoneStats:
         """Strategy 3: drop in-zone error voxels from the distance distribution.
 
         Counts are unchanged; only the distance distribution is restricted to errors
@@ -59,31 +56,51 @@ class PleuraDetEval:
         )
         return builder.process(gt_mask)
 
-    def _compute_mediastinum_stats(self, case_id: str, gt_mask: np.ndarray, pred_mask: np.ndarray,
-                                   fp_distances: np.ndarray, fn_distances: np.ndarray
-                                   ) -> Tuple[_ZoneStats, _ZoneStats, _ZoneStats]:
-        """Compute FP/FN stats under the three mediastinum-zone strategies.
+    def _try_build_mediastinum_zone(self, case_id: str, gt_mask: np.ndarray) -> Optional[np.ndarray]:
+        """Mediastinum zone, or None if filtering is disabled or zone construction fails."""
+        mediastinum_zone = None
+        if self.params.enable_mediastinum_filtering:
+            try:
+                mediastinum_zone = self._build_mediastinum_zone(gt_mask)
+            except Exception as e:
+                print(f"  WARNING: Could not compute mediastinum zone for case {case_id}: {e}")
+        return mediastinum_zone
 
-        Returns (excluded_stats, filled_stats, zeroed_stats). Falls back to empty
-        stats for all three if filtering is disabled or zone construction fails.
-        """
+    def _compute_mediastinum_stats(self, gt_mask: np.ndarray, pred_mask: np.ndarray,
+                                   mediastinum_zone: Optional[np.ndarray],
+                                   fp_distances: np.ndarray, fn_distances: np.ndarray,
+                                   spacing: Optional[Sequence[float]]) -> Tuple[ZoneStats, ZoneStats, ZoneStats]:
+        """(excluded, filled, zeroed) FP/FN stats; empty stats for all three if there is no zone."""
         empty = eval_utils.compute_distance_stats(np.array([]))
-        default: _ZoneStats = (empty, empty)
-        if not self.params.enable_mediastinum_filtering:
-            return default, default, default
-
-        try:
-            mediastinum_zone = self._build_mediastinum_zone(gt_mask)
-            excluded = self._compute_excluded_zone_stats(pred_mask, gt_mask, mediastinum_zone)
-            filled = self._compute_filled_zone_stats(pred_mask, gt_mask, mediastinum_zone)
+        excluded = filled = zeroed = (empty, empty)
+        if mediastinum_zone is not None:
+            excluded = self._compute_excluded_zone_stats(pred_mask, gt_mask, mediastinum_zone, spacing)
+            filled = self._compute_filled_zone_stats(pred_mask, gt_mask, mediastinum_zone, spacing)
             zeroed = self._compute_zeroed_zone_stats(
                 pred_mask, gt_mask, mediastinum_zone, fp_distances, fn_distances)
-            return excluded, filled, zeroed
-        except Exception as e:
-            print(f"  WARNING: Could not compute mediastinum zone for case {case_id}: {e}")
-            return default, default, default
+        return excluded, filled, zeroed
 
-    def process(self, case_id: str, gt_pleura_mask: np.ndarray, pred_pleura_mask: np.ndarray) -> PleuraDetEvalResult:
+    def _compute_distance_fields(self, gt_mask: np.ndarray, pred_mask: np.ndarray,
+                                 mediastinum_zone: Optional[np.ndarray],
+                                 spacing: Optional[Sequence[float]], unit_suffix: str) -> dict[str, float | str]:
+        """All distance columns (overall + mediastinum strategies) in voxels (spacing=None) or mm."""
+        fp_distances, fn_distances = eval_utils.compute_error_distances_from_masks(pred_mask, gt_mask, spacing)
+        overall_stats: ZoneStats = (eval_utils.compute_distance_stats(fp_distances),
+                                    eval_utils.compute_distance_stats(fn_distances))
+        excluded, filled, zeroed = self._compute_mediastinum_stats(
+            gt_mask, pred_mask, mediastinum_zone, fp_distances, fn_distances, spacing)
+
+        stats_by_suffix = {"": overall_stats, "_no_mediastinum": excluded,
+                           "_zone_filled": filled, "_zone_zeroed": zeroed}
+        distance_fields = {}
+        for zone_suffix, (fp_stats, fn_stats) in stats_by_suffix.items():
+            distance_fields |= eval_utils.distance_stats_to_fields("fp", zone_suffix + unit_suffix, fp_stats)
+            distance_fields |= eval_utils.distance_stats_to_fields("fn", zone_suffix + unit_suffix, fn_stats)
+        return distance_fields
+
+    def process(self, case_id: str, gt_pleura_mask: np.ndarray, pred_pleura_mask: np.ndarray,
+                spacing_mm: Optional[Sequence[float]] = None) -> PleuraDetEvalResult:
+        """`spacing_mm` is per array axis; without it the *_mm columns stay N/A."""
         gt_mask = gt_pleura_mask.astype(bool)
         pred_mask = pred_pleura_mask.astype(bool)
 
@@ -94,29 +111,14 @@ class PleuraDetEval:
         recall = eval_utils.calculate_recall(tp, fn)
         dice = eval_utils.calculate_dice(tp, tp + fp, tp + fn)
 
-        fp_distances, fn_distances = eval_utils.compute_error_distances_from_masks(pred_mask, gt_mask)
-        fp_max_dist, fp_mean_dist, fp_std_dist = eval_utils.compute_distance_stats(fp_distances)
-        fn_max_dist, fn_mean_dist, fn_std_dist = eval_utils.compute_distance_stats(fn_distances)
-
-        # Mediastinum zone filtering: FP/FN distances under three strategies.
-        ((fp_max_no_med, fp_mean_no_med, fp_std_no_med),
-         (fn_max_no_med, fn_mean_no_med, fn_std_no_med)), \
-        ((fp_max_filled, fp_mean_filled, fp_std_filled),
-         (fn_max_filled, fn_mean_filled, fn_std_filled)), \
-        ((fp_max_zeroed, fp_mean_zeroed, fp_std_zeroed),
-         (fn_max_zeroed, fn_mean_zeroed, fn_std_zeroed)) = self._compute_mediastinum_stats(
-            case_id, gt_mask, pred_mask, fp_distances, fn_distances)
+        mediastinum_zone = self._try_build_mediastinum_zone(case_id, gt_mask)
+        distance_fields = self._compute_distance_fields(gt_mask, pred_mask, mediastinum_zone, None, "")
+        if spacing_mm is not None:
+            distance_fields |= self._compute_distance_fields(gt_mask, pred_mask, mediastinum_zone, spacing_mm, MM_SUFFIX)
 
         return PleuraDetEvalResult(
             case_id=case_id,
             overall_coverage=overall_coverage,
             precision=precision, recall=recall, dice=dice,
-            fp_max_dist=fp_max_dist, fp_mean_dist=fp_mean_dist, fp_std_dist=fp_std_dist,
-            fn_max_dist=fn_max_dist, fn_mean_dist=fn_mean_dist, fn_std_dist=fn_std_dist,
-            fp_max_dist_no_mediastinum=fp_max_no_med, fp_mean_dist_no_mediastinum=fp_mean_no_med, fp_std_dist_no_mediastinum=fp_std_no_med,
-            fn_max_dist_no_mediastinum=fn_max_no_med, fn_mean_dist_no_mediastinum=fn_mean_no_med, fn_std_dist_no_mediastinum=fn_std_no_med,
-            fp_max_dist_zone_filled=fp_max_filled, fp_mean_dist_zone_filled=fp_mean_filled, fp_std_dist_zone_filled=fp_std_filled,
-            fn_max_dist_zone_filled=fn_max_filled, fn_mean_dist_zone_filled=fn_mean_filled, fn_std_dist_zone_filled=fn_std_filled,
-            fp_max_dist_zone_zeroed=fp_max_zeroed, fp_mean_dist_zone_zeroed=fp_mean_zeroed, fp_std_dist_zone_zeroed=fp_std_zeroed,
-            fn_max_dist_zone_zeroed=fn_max_zeroed, fn_mean_dist_zone_zeroed=fn_mean_zeroed, fn_std_dist_zone_zeroed=fn_std_zeroed,
+            **distance_fields,
         )

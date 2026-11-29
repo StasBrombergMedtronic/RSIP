@@ -34,7 +34,7 @@ from typing import Iterable
 import numpy as np
 from scipy import ndimage
 
-from evo.lesion_detection.benchmark.extract_maybe_and_not_a_nodule_masks import (
+from rsip.benchmarks.lesion_detection.benchmark.extract_maybe_and_not_a_nodule_masks import (
     extract_maybe_and_not_a_nodule_masks,
 )
 

@@ -90,3 +90,77 @@ class Pose3D(np.ndarray):
         flipped = self.copy()
         flipped[:3, axis] *= -1
         return flipped
+
+    def is_rigid(self, atol: float = 1e-3) -> bool:
+        """True if this is a valid 4x4 rigid transform (R orthonormal, det=+1, finite)."""
+        mat = np.asarray(self, dtype=np.float64)
+        rigid = mat.shape == (4, 4) and bool(np.all(np.isfinite(mat)))
+        if rigid:
+            rot = mat[:3, :3]
+            rigid = bool(np.allclose(rot.T @ rot, np.eye(3), atol=atol)
+                         and np.isclose(np.linalg.det(rot), 1.0, atol=atol)
+                         and np.allclose(mat[3, :], [0, 0, 0, 1], atol=atol))
+        return rigid
+
+    def position_error(self, other: np.ndarray) -> float:
+        """Euclidean distance between the two translations [mm]."""
+        return float(np.linalg.norm(np.asarray(self.xyz, dtype=np.float64) - np.asarray(other)[:3, 3]))
+
+    def rotation_error_deg(self, other: np.ndarray) -> float:
+        """Geodesic (axis-angle) angle of the relative rotation [deg], in [0, 180]."""
+        rel_rot = np.asarray(self.rot, dtype=np.float64) @ np.asarray(other)[:3, :3].T
+        cos_angle = (np.trace(rel_rot) - 1.0) / 2.0
+        return float(np.degrees(np.arccos(np.clip(cos_angle, -1.0, 1.0))))
+
+    @property
+    def quaternion_wxyz(self) -> np.ndarray:
+        """Rotation as a unit quaternion [qw, qx, qy, qz], with qw >= 0."""
+        quat_xyzw = Rotation.from_matrix(np.asarray(self.rot, dtype=np.float64)).as_quat()
+        quat_wxyz = np.roll(quat_xyzw, 1)
+        return -quat_wxyz if quat_wxyz[0] < 0 else quat_wxyz    # q and -q are the same rotation
+
+    def paired_pose_errors(self, source_poses: np.ndarray,
+                           target_poses: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Per-PAIR error of this transform, in translation [mm] and rotation [deg]."""
+        source_poses = np.asarray(source_poses, dtype=np.float64).reshape(-1, 4, 4)
+        target_poses = np.asarray(target_poses, dtype=np.float64).reshape(-1, 4, 4)
+        pos_mm, rot_deg = np.zeros(0), np.zeros(0)
+        if len(source_poses) and len(source_poses) == len(target_poses):
+            mapped = np.asarray(self, dtype=np.float64) @ source_poses
+            pos_mm = np.linalg.norm(mapped[:, :3, 3] - target_poses[:, :3, 3], axis=1)
+            rel_rot = mapped[:, :3, :3] @ np.swapaxes(target_poses[:, :3, :3], 1, 2)
+            cos_angle = (np.trace(rel_rot, axis1=1, axis2=2) - 1.0) / 2.0
+            rot_deg = np.degrees(np.arccos(np.clip(cos_angle, -1.0, 1.0)))
+        return pos_mm, rot_deg
+
+    @staticmethod
+    def average_rotations(rotations: list[np.ndarray]) -> np.ndarray:
+        """Chordal L2 mean of rotations: average, then project back onto SO(3)."""
+        mean = np.mean([np.asarray(r, dtype=np.float64) for r in rotations], axis=0)
+        u_mat, _, vt_mat = np.linalg.svd(mean)
+        rot = u_mat @ vt_mat
+        if np.linalg.det(rot) < 0:            # reflection -> flip the smallest singular vector
+            u_mat[:, -1] *= -1
+            rot = u_mat @ vt_mat
+        return rot
+
+    @classmethod
+    def average_poses(cls, poses: list[np.ndarray]) -> "Pose3D":
+        """Consensus pose: mean translation + chordal mean rotation."""
+        poses = [np.asarray(p, dtype=np.float64) for p in poses]
+        mean_pose = cls(np.eye(4))
+        mean_pose.rot = cls.average_rotations([p[:3, :3] for p in poses])
+        mean_pose.xyz = np.mean([p[:3, 3] for p in poses], axis=0)
+        return mean_pose
+
+    @classmethod
+    def pose_spread(cls, poses: list[np.ndarray]) -> tuple[float, float]:
+        """RMS spread [mm], [deg] of a set of poses around their consensus; NaN for < 2 poses."""
+        pos_rms, rot_rms = float('nan'), float('nan')
+        if poses is not None and len(poses) >= 2:
+            mean_pose = cls.average_poses(poses)
+            pos = [cls(p).position_error(mean_pose) for p in poses]
+            rot = [cls(p).rotation_error_deg(mean_pose) for p in poses]
+            pos_rms = float(np.sqrt(np.mean(np.square(pos))))
+            rot_rms = float(np.sqrt(np.mean(np.square(rot))))
+        return pos_rms, rot_rms

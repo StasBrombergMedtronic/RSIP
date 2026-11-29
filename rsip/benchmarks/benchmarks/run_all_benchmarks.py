@@ -23,7 +23,7 @@ from evo.blood_vessel_segmentation.benchmark.blood_vessel_det_eval_params import
 from evo.lesion_detection.benchmark.lesion_det_eval import LesionDetEval
 from evo.lesion_detection.benchmark.lesion_det_eval_params import LesionDetEvalParams
 
-from evo.lesion_detection.benchmark.lesion_nrrd_filter import drop_filtered_lesion_pairs
+from rsip.benchmarks.lesion_detection.benchmark.lesion_nrrd_filter import drop_filtered_lesion_pairs
 
 # from evo.lung_tree.benchmark.lung_tree_seg_eval import LungTreeSegEval
 # from evo.lung_tree.benchmark.lung_tree_seg_eval_params import LungTreeSegEvalParams
@@ -75,7 +75,12 @@ _LESION_CFG_PATH = (
     / "lesion_detection" / "benchmark" / "lesion_det_eval_cfg.json"
 )
 with open(_LESION_CFG_PATH, "r", encoding="utf-8") as _f:
-    LESION_PARAMS = LesionDetEvalParams(**json.load(_f))
+    _lesion_cfg = json.load(_f)
+# NRRD filter options are runner-level here; they are not LesionDetEvalParams fields.
+LESION_FILTER_BY_NRRD_MASKS = _lesion_cfg.pop("filter_by_nrrd_masks", False)
+LESION_NRRD_ROOT = _lesion_cfg.pop("nrrd_root", None)
+_lesion_cfg.setdefault("iou_threshold", 0.70)
+LESION_PARAMS = LesionDetEvalParams.init_from_dict(_lesion_cfg)
 
 
 def _run_blood_vessel(case_id, gt_seg, pred_seg, gt_content, pred_content):
@@ -106,8 +111,8 @@ def _run_lesion(case_id, gt_seg, pred_seg, gt_content, pred_content):
         max_label=LESION_PARAMS.pred_lesion_label_max,
     )
 
-    if LESION_PARAMS.filter_by_nrrd_masks and LESION_PARAMS.nrrd_root:
-        nrrd_path = Path(LESION_PARAMS.nrrd_root) / case_id / LESION_PARAMS.nrrd_relative
+    if LESION_FILTER_BY_NRRD_MASKS and LESION_NRRD_ROOT:
+        nrrd_path = Path(LESION_NRRD_ROOT) / case_id / LESION_PARAMS.nrrd_relative
         gt_lesions, pred_lesions = drop_filtered_lesion_pairs(
             case_id, gt_seg, gt_lesions, pred_lesions,
             nrrd_path, LESION_PARAMS.dice_threshold,

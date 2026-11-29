@@ -4,7 +4,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parents[2]))
-from evo.lesion_detection.benchmark.extract_maybe_and_not_a_nodule_masks import (
+from rsip.benchmarks.lesion_detection.benchmark.extract_maybe_and_not_a_nodule_masks import (
 	_SegmentDefinition,
 	_merge_segment_masks,
 )

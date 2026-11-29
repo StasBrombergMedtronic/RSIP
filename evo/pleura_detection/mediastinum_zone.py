@@ -1,9 +1,11 @@
 import numpy as np
 from typing import Tuple
-from scipy.ndimage import binary_erosion, binary_closing, distance_transform_edt, label
+from scipy.ndimage import binary_erosion, binary_closing, distance_transform_edt, generate_binary_structure, label
 
 
 class MediastinumZoneBuilder:
+    # 26-connectivity: voxels touching only by an edge or corner still belong to the same component.
+    FULL_CONNECTIVITY_3D = generate_binary_structure(rank=3, connectivity=3)
 
     def __init__(self, max_gap_vox: float, horizontal_buffer_vox: float,
                  clean: bool = True, adaptive_mad_multiplier: float = 3.0):
@@ -20,8 +22,7 @@ class MediastinumZoneBuilder:
     @staticmethod
     def _split_left_right_by_cc(pleura_mask: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         """Split pleura mask into left/right by connected-component X-centroid."""
-        labels, num_components = label(
-            pleura_mask, structure=np.ones((3, 3, 3), dtype=bool))
+        labels, num_components = label(pleura_mask, MediastinumZoneBuilder.FULL_CONNECTIVITY_3D)
         assert num_components >= 2, f'Expected >=2 components in pleura mask, found {num_components}'
         sizes = np.bincount(labels.ravel())[1:]
         order = np.argsort(sizes)[::-1]
@@ -37,8 +38,7 @@ class MediastinumZoneBuilder:
         id1, id2 = int(order[0]) + 1, int(order[1]) + 1
         centroid1 = np.mean(np.argwhere(labels == id1), axis=0)
         centroid2 = np.mean(np.argwhere(labels == id2), axis=0)
-        left_id, right_id = (
-            id1, id2) if centroid1[2] < centroid2[2] else (id2, id1)
+        left_id, right_id = (id1, id2) if centroid1[2] < centroid2[2] else (id2, id1)
         return (labels == left_id), (labels == right_id)
 
     def _adaptive_gap_threshold(self, gaps: np.ndarray, ordered: np.ndarray) -> float:
@@ -46,8 +46,7 @@ class MediastinumZoneBuilder:
         ordered_gaps = gaps[ordered]
         median_gap = np.median(ordered_gaps)
         median_abs_dev = np.median(np.abs(ordered_gaps - median_gap))
-        adaptive_thresh = median_gap + self.mad_multiplier * \
-            median_abs_dev if np.isfinite(self.mad_multiplier) else np.inf
+        adaptive_thresh = median_gap + self.mad_multiplier * median_abs_dev if np.isfinite(self.mad_multiplier) else np.inf
         return min(adaptive_thresh, self.max_gap)
 
     @staticmethod
@@ -56,8 +55,7 @@ class MediastinumZoneBuilder:
                        valid: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Compute innermost L/R column edges per row and validity (left < right)."""
         left_edge = np.where(boundary_left_slice, col_indices, -1).max(axis=1)
-        right_edge = np.where(boundary_right_slice,
-                              col_indices, num_cols).min(axis=1)
+        right_edge = np.where(boundary_right_slice, col_indices, num_cols).min(axis=1)
         ordered = valid & (left_edge < right_edge)
         return left_edge, right_edge, ordered
 
@@ -81,14 +79,12 @@ class MediastinumZoneBuilder:
         fill = np.zeros((num_rows, num_cols), dtype=bool)
         col_indices = np.arange(num_cols, dtype=np.int32)[np.newaxis, :]
 
-        valid = boundary_left_slice.any(
-            axis=1) & boundary_right_slice.any(axis=1)
+        valid = boundary_left_slice.any(axis=1) & boundary_right_slice.any(axis=1)
         if valid.any():
             left_edge, right_edge, ordered = self._compute_edges(
                 boundary_left_slice, boundary_right_slice, col_indices, num_cols, valid)
             if ordered.any():
-                self._fill_accepted_rows(
-                    fill, left_edge, right_edge, ordered, col_indices)
+                self._fill_accepted_rows(fill, left_edge, right_edge, ordered, col_indices)
 
         return fill
 
@@ -98,8 +94,7 @@ class MediastinumZoneBuilder:
 
         zone = np.zeros_like(corridor_mask, dtype=bool)
         if corridor_mask.any():
-            distance = distance_transform_edt(
-                ~corridor_mask).astype(np.float32)
+            distance = distance_transform_edt(~corridor_mask).astype(np.float32)
             zone = distance <= self.horizontal_buffer_vox
 
         return zone
@@ -115,8 +110,7 @@ class MediastinumZoneBuilder:
 
         corridor_mask = np.zeros_like(left_vol, dtype=bool)
         for z in range(num_slices):
-            corridor_mask[z] = self._compute_slice_fill(
-                boundary_left[z], boundary_right[z], num_cols)
+            corridor_mask[z] = self._compute_slice_fill(boundary_left[z], boundary_right[z], num_cols)
 
         corridor_mask &= ~(left_vol | right_vol)
 

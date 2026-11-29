@@ -58,7 +58,7 @@ lesion_viz = _load_module(
                  "visualize_comparison.py"))
 
 # Reuse VTK loader from the benchmark runner so we get correct dtype handling.
-from evo.benchmarks.run_all_benchmarks import _load_vtk_volume_any_dtype
+from rsip.benchmarks.benchmarks.run_all_benchmarks import _load_vtk_volume_any_dtype
 from evo.pleura_detection.mediastinum_zone import MediastinumZoneBuilder
 from evo.pleura_detection.benchmark.pleura_det_eval_params import PleuraDetEvalParams
 

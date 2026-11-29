@@ -642,7 +642,7 @@ def test_lesion_evaluation_applies_nrrd_filter_before_processing(monkeypatch, tm
     lesion_result_module = importlib.import_module(
         'evo.lesion_detection.benchmark.lesion_det_eval_result')
     lesion_filter_module = importlib.import_module(
-        'evo.lesion_detection.benchmark.lesion_nrrd_filter')
+        'rsip.benchmarks.lesion_detection.benchmark.lesion_nrrd_filter')
     eval_utils_module = importlib.import_module('evo.utils.eval_utils')
     io_module = importlib.import_module('evo.utils.io')
 

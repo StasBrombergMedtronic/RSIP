@@ -15,10 +15,24 @@ class VesselSegEvalResult(BaseEvalResult):
                                               "dice": "dice",
                                               "fp_max_dist": "fp_max_dist[voxels]",
                                               "fp_mean_dist": "fp_mean_dist[voxels]",
+                                              "fp_95_dist": "fp_95_dist[voxels]",
+                                              "fp_99_dist": "fp_99_dist[voxels]",
                                               "fp_std_dist": "fp_std_dist[voxels]",
                                               "fn_max_dist": "fn_max_dist[voxels]",
                                               "fn_mean_dist": "fn_mean_dist[voxels]",
+                                              "fn_95_dist": "fn_95_dist[voxels]",
+                                              "fn_99_dist": "fn_99_dist[voxels]",
                                               "fn_std_dist": "fn_std_dist[voxels]",
+                                              "fp_max_dist_mm": "fp_max_dist[mm]",
+                                              "fp_mean_dist_mm": "fp_mean_dist[mm]",
+                                              "fp_95_dist_mm": "fp_95_dist[mm]",
+                                              "fp_99_dist_mm": "fp_99_dist[mm]",
+                                              "fp_std_dist_mm": "fp_std_dist[mm]",
+                                              "fn_max_dist_mm": "fn_max_dist[mm]",
+                                              "fn_mean_dist_mm": "fn_mean_dist[mm]",
+                                              "fn_95_dist_mm": "fn_95_dist[mm]",
+                                              "fn_99_dist_mm": "fn_99_dist[mm]",
+                                              "fn_std_dist_mm": "fn_std_dist[mm]",
                                               "fp_cc_count": "fp_cc_count",
                                               "fp_cc_count_above_thresh": "fp_cc_count(diam>5)",
                                               "fp_mean_cc_diameter": "fp_mean_cc_diameter[voxels](diam>5)",
@@ -43,10 +57,24 @@ class VesselSegEvalResult(BaseEvalResult):
     dice: Union[float, str] = N_A
     fp_max_dist: Union[float, str] = N_A
     fp_mean_dist: Union[float, str] = N_A
+    fp_95_dist: Union[float, str] = N_A
+    fp_99_dist: Union[float, str] = N_A
     fp_std_dist: Union[float, str] = N_A
     fn_max_dist: Union[float, str] = N_A
     fn_mean_dist: Union[float, str] = N_A
+    fn_95_dist: Union[float, str] = N_A
+    fn_99_dist: Union[float, str] = N_A
     fn_std_dist: Union[float, str] = N_A
+    fp_max_dist_mm: Union[float, str] = N_A
+    fp_mean_dist_mm: Union[float, str] = N_A
+    fp_95_dist_mm: Union[float, str] = N_A
+    fp_99_dist_mm: Union[float, str] = N_A
+    fp_std_dist_mm: Union[float, str] = N_A
+    fn_max_dist_mm: Union[float, str] = N_A
+    fn_mean_dist_mm: Union[float, str] = N_A
+    fn_95_dist_mm: Union[float, str] = N_A
+    fn_99_dist_mm: Union[float, str] = N_A
+    fn_std_dist_mm: Union[float, str] = N_A
     fp_cc_count: Union[int, str] = N_A
     fp_cc_count_above_thresh: Union[int, str] = N_A
     fp_mean_cc_diameter: Union[float, str] = N_A

@@ -1,6 +1,8 @@
 import numpy as np
+from typing import Optional, Sequence
 
 from evo.utils import eval_utils
+from evo.constants import MM_SUFFIX
 from evo.utils.eval_utils import mean_max_nonzero
 from evo.blood_vessel_segmentation.benchmark.blood_vessel_det_eval_params import VesselSegEvalParams
 from evo.blood_vessel_segmentation.benchmark.blood_vessel_det_eval_result import VesselSegEvalResult
@@ -13,7 +15,9 @@ class VesselSegEval:
     def __init__(self, params: VesselSegEvalParams):
         self.params = params
 
-    def process(self, case_id: str, gt_vessel_mask: np.ndarray, pred_vessel_mask: np.ndarray) -> VesselSegEvalResult:
+    def process(self, case_id: str, gt_vessel_mask: np.ndarray, pred_vessel_mask: np.ndarray,
+                spacing_mm: Optional[Sequence[float]] = None) -> VesselSegEvalResult:
+        """`spacing_mm` is per array axis; without it the *_mm columns stay N/A."""
         gt_mask = gt_vessel_mask.astype(bool)
         pred_mask = pred_vessel_mask.astype(bool)
 
@@ -25,8 +29,10 @@ class VesselSegEval:
         dice = eval_utils.calculate_dice(tp, tp + fp, tp + fn)
 
         fp_distances, fn_distances = eval_utils.compute_error_distances_from_masks(pred_mask, gt_mask)
-        fp_max_dist, fp_mean_dist, fp_std_dist = eval_utils.compute_distance_stats(fp_distances)
-        fn_max_dist, fn_mean_dist, fn_std_dist = eval_utils.compute_distance_stats(fn_distances)
+        fp_max_dist, fp_mean_dist, fp_std_dist, fp_95_dist, fp_99_dist = eval_utils.compute_distance_stats(fp_distances)
+        fn_max_dist, fn_mean_dist, fn_std_dist, fn_95_dist, fn_99_dist = eval_utils.compute_distance_stats(fn_distances)
+        mm_distance_fields = (eval_utils.compute_distance_fields(gt_mask, pred_mask, spacing_mm, MM_SUFFIX)
+                              if spacing_mm is not None else {})
 
         fp_cc_count, fp_cc_sizes = eval_utils.compute_cc_count_and_sizes(pred_mask & ~gt_mask)
         fn_cc_count, fn_cc_sizes = eval_utils.compute_cc_count_and_sizes(gt_mask & ~pred_mask)
@@ -65,7 +71,10 @@ class VesselSegEval:
             overall_coverage=overall_coverage,
             precision=precision, recall=recall, dice=dice,
             fp_max_dist=fp_max_dist, fp_mean_dist=fp_mean_dist, fp_std_dist=fp_std_dist,
+            fp_95_dist=fp_95_dist, fp_99_dist=fp_99_dist,
             fn_max_dist=fn_max_dist, fn_mean_dist=fn_mean_dist, fn_std_dist=fn_std_dist,
+            fn_95_dist=fn_95_dist, fn_99_dist=fn_99_dist,
+            **mm_distance_fields,
             fp_cc_count=fp_cc_count, fp_cc_sizes=fp_cc_sizes,
             fp_cc_count_above_thresh=fp_cc_count_above_thresh,
             fp_mean_cc_diameter=fp_mean_cc_diameter,

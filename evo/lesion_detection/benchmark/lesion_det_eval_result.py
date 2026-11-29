@@ -32,7 +32,8 @@ class LesionDetEvalResult(BaseEvalResult):
                                               "dice_mean": "dice_mean",
                                               "dice_max": "dice_max",
                                               "dice_mean_above_thr": "dice_mean_>=0.5",
-                                              "dice_max_above_thr": "dice_max_>=0.5"}
+                                              "dice_max_above_thr": "dice_max_>=0.5",
+                                              "pct_iou_ge_070": "pct_iou>=0.70[%]"}
 
     case_id: str
     overall_coverage: Union[float, str] = N_A
@@ -50,6 +51,7 @@ class LesionDetEvalResult(BaseEvalResult):
     dice_max: Union[float, str] = N_A
     dice_mean_above_thr: Union[float, str] = N_A
     dice_max_above_thr: Union[float, str] = N_A
+    pct_iou_ge_070: Union[float, str] = N_A
     lesion_pair_metrics: Optional[list[LesionPairMetrics]] = None
 
     @classmethod

@@ -1,4 +1,4 @@
-from typing import Tuple, List
+from typing import Dict, Tuple, List
 
 import numpy as np
 import numpy.typing as npt
@@ -46,3 +46,7 @@ ZYXCoordinateFloat = Tuple[float, float, float]
 
 XYZCoordinateInt = Tuple[int, int, int]
 ZYXCoordinateInt = Tuple[int, int, int]
+
+DistanceStats = Tuple[float | str, float | str, float | str, float | str, float | str]  # (max, mean, std, p95, p99)
+ZoneStats = Tuple[DistanceStats, DistanceStats]  # (fp_stats, fn_stats)
+ExtraColumns = Dict[str, int]  # per-case columns a benchmark appends after its result columns

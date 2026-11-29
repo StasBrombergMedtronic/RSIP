@@ -33,7 +33,7 @@ def load_optional_np_file(filepath: str):
         return None
 
 def read_json(file_path: str):
-    with open(file_path, "r") as fp:
+    with open(file_path, "r", encoding="utf-8-sig") as fp:
         d = json.load(fp)
     return d
 
@@ -41,6 +41,14 @@ def read_json(file_path: str):
 def write_json(args: Dict, file_path: str):
     with open(file_path, "w") as file:
         json.dump(args, file, indent='\t')
+
+
+def read_tracker_log(file_path: str, column_counts: Tuple[int, ...], used_columns: int) -> np.ndarray:
+    with open(file_path, encoding="utf-8", errors="ignore") as log_file:
+        rows = [values[:used_columns] for values in map(str.split, log_file)
+                if len(values) in column_counts and not values[0].startswith("%")]
+    samples = pd.to_numeric(np.ravel(rows), errors="coerce").astype(np.float64).reshape(-1, used_columns)
+    return samples[np.isfinite(samples).all(axis=1)]
 
 
 def get_image_names(dir_path: str, exts=IMG_EXTS):

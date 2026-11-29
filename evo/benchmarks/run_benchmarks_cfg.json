@@ -1,0 +1,15 @@
+{
+    "data_dir": "/path/to/data",
+    "gt_dir": null,
+    "pred_dir": "/path/to/predictions",
+    "output_dir": "/path/to/output",
+    "cases_ids": null,
+
+    "gt_seg_filename": "correctred_annotation",
+    "gt_subfolder": "correctedGT",
+    "pred_seg_filename": "seg",
+
+    "enabled_benchmarks": ["pleura", "blood_vessel", "lesion"],
+    "include_maybe": false,
+    "include_not_a_nodule": false
+}
